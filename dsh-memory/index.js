@@ -31,6 +31,7 @@ import { createHash } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { Ledger } from './lib/store.mjs'
 import { caseSource, caseResult, caseRead, startCaseSync } from './lib/memory-case-index.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
@@ -154,19 +155,25 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     diag(`按住 ${sid}（${cwd}）：这个文件夹是多线的，但它没登记在任一 lines 里。要给它记忆，把它加进 config.lines 的某个 members。`)
   }
 
+  function syncCases(key) {
+    let worker = caseWorkers.get(key)
+    if (!worker) {
+      worker = startCaseSync('dsh', key)
+      if (worker) {
+        caseWorkers.set(key, worker)
+        worker.once('close', () => caseWorkers.delete(key))
+      }
+    }
+    return worker
+  }
+
   function settleSoon(l) {
     const key = l.dir
     if (settleTimers.has(key)) return
     const t = setTimeout(() => {
       settleTimers.delete(key)
       try { l.seal(); l.saveState() } catch (e) { diag('settle 出错：' + (e && e.message)) }
-      if (!caseWorkers.has(key)) {
-        const worker = startCaseSync('dsh', key)
-        if (worker) {
-          caseWorkers.set(key, worker)
-          worker.on('close', () => caseWorkers.delete(key))
-        }
-      }
+      syncCases(key)
     }, 2500)
     if (t && typeof t.unref === 'function') t.unref()
     settleTimers.set(key, t)
@@ -481,7 +488,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     }
 
     // ——— ③ 工具：想起来 / 特意记下 ———
-    push(() => agent.ctx.tools.register(recallTool(l, cfg, sid)))
+    push(() => agent.ctx.tools.register(recallTool(l, cfg, sid, syncCases)))
     push(() => agent.ctx.tools.register(traceTool(l, cfg, sid)))
     push(() => agent.ctx.tools.register(rememberTool(l, cfg)))
     push(() => agent.ctx.tools.register(statsTool(l, cfg)))
@@ -547,7 +554,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
 // ——— 工具 ———
 
-function recallTool(ledger, cfg, sid) {
+function recallTool(ledger, cfg, sid, syncCases) {
   return {
     name: 'recall',
     description:
@@ -585,7 +592,15 @@ function recallTool(ledger, cfg, sid) {
 
       const query = String(a.query || '').trim()
       if (query && a.cases === true) {
-        return { text: caseResult(caseSource('dsh', ledger.dir, ledger.dir, { singleProject: true }), query) }
+        const source = caseSource('dsh', ledger.dir, ledger.dir, { singleProject: true })
+        const text = caseResult(source, query)
+        if (JSON.parse(text).state !== 'stale') return { text }
+        // The host records this call before executing the tool.
+        const worker = syncCases(ledger.dir)
+        if (!worker) return { text }
+        try { await once(worker, 'close', { signal: AbortSignal.timeout(500) }) }
+        catch { return { text } }
+        return { text: caseResult(source, query) }
       }
       const when = String(a.when || '').trim()
       if (query && !full && (a.passage || a.compact)) {
