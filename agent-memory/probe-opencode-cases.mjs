@@ -10,7 +10,7 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { caseSource, readCaseRef, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, closeCaseIndexCache, readCaseRef, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { readBlob } from '../tools/mem-artifacts.mjs'
 import { createJournal, sha256 } from '../tools/mem-journal.mjs'
 
@@ -535,6 +535,7 @@ test('${testName}', () => {
   probeFailed = true
   throw error
 } finally {
+  closeCaseIndexCache()
   server.closeAllConnections()
   server.close()
   try {
