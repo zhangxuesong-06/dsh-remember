@@ -13,6 +13,7 @@ const debug = debuglog('memory-cases')
 const BATCH = 1024 * 1024
 const VERSION = 3
 const CARD_ROWID_SPAN = 2 ** 40
+let cache
 export const RESTORE_ORIGIN_FILE = 'restore-origin.json'
 const unavailable = () => ({ state: 'unavailable', cards: [] })
 const stale = () => ({ state: 'stale', cards: [] })
@@ -54,6 +55,9 @@ function sourceRoot(source) {
   return real(source.root)
 }
 
+const indexFile = source => path.join(sourceRoot(source),
+  source.origin ? `r${VERSION}-${digest(key(source.origin)).slice(0, 12)}.sqlite` : `memory-cases-${source.adapter}-v${VERSION}.sqlite`)
+
 function scopeAt(source, project, stream, end, root) {
   const origin = source.origin
   if (origin && end <= origin.streamBytes[stream]) {
@@ -68,15 +72,34 @@ function restoredEnd(source, stream, offset) {
 }
 
 function open(source, readOnly) {
-  const root = sourceRoot(source)
-  const name = source.origin ? `r${VERSION}-${digest(key(source.origin)).slice(0, 12)}.sqlite` : `memory-cases-${source.adapter}-v${VERSION}.sqlite`
-  const file = path.join(root, name)
+  const file = indexFile(source)
   if (fs.existsSync(file) && real(file) !== file) throw new Error('Index path redirected')
   const db = process.versions.bun
     ? new (require('bun:sqlite').Database)(file, { readonly: readOnly })
     : new (require('node:sqlite').DatabaseSync)(file, { readOnly })
   db.exec('PRAGMA busy_timeout=0')
   return db
+}
+
+function openRead(source) {
+  const file = indexFile(source)
+  if (cache?.file === file && fs.existsSync(file)) return cache.db
+  cache?.db.close()
+  const db = open(source, true)
+  cache = { file, db }
+  return db
+}
+
+export function closeCaseIndexCache() {
+  cache?.db.close()
+  cache = undefined
+}
+
+function invalidateReadCache(source) {
+  const file = indexFile(source)
+  if (cache?.file !== file) return
+  cache.db.close()
+  cache = undefined
 }
 
 function streamFile(source, stream) {
@@ -320,6 +343,7 @@ export function syncCaseIndex(source, { rebuild = false } = {}) {
   try {
     const localRoot = sourceRoot(source)
     source = { ...source, localRoot, projects: new Map(), ledger: digest(key(source.adapter, localRoot)) }
+    invalidateReadCache(source)
     db = open(source, false)
     db.exec('BEGIN IMMEDIATE')
     initialize(db)
@@ -387,9 +411,11 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
   if (!source.project) return unavailable()
   const count = Math.max(1, Math.min(8, Number(limit) || 8))
   let db
+  let transaction = false
   try {
-    db = open(source, true)
+    db = openRead(source)
     db.exec('BEGIN')
+    transaction = true
     if (!fresh(source, db, { watermark, current, pendingRecall })) return stale()
     if (watermark) {
       const lookup = db.prepare('SELECT id FROM auto_keys WHERE project=? AND key=? LIMIT 9')
@@ -457,7 +483,11 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
       ORDER BY hits.score, hits.rowid % ${CARD_ROWID_SPAN}`).all(...args, source.project)
     return { state: 'ready', cards: rows.map(row => JSON.parse(row.card)) }
   } catch { return unavailable() }
-  finally { db?.close() }
+  finally {
+    if (transaction) {
+      try { db.exec('ROLLBACK') } catch {}
+    }
+  }
 }
 
 export function readEvidence(source, ref, range) {

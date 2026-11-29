@@ -9,7 +9,7 @@ import { createCapture } from '../mem-capture.mjs'
 import { snapshot, readBlob, artifactPaths } from '../mem-artifacts.mjs'
 import { injectBackground } from '../mem-context.mjs'
 import { setupMemory } from '../mem-plugin.mjs'
-import { caseSource, runCaseSync } from '../memory-case-index.mjs'
+import { caseSource, closeCaseIndexCache, runCaseSync } from '../memory-case-index.mjs'
 
 const base = process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA, 'Temp/opencode') : os.tmpdir()
 fs.mkdirSync(base, { recursive: true })
@@ -17,8 +17,8 @@ const root = fs.mkdtempSync(path.join(base, 'memory-test-'))
 process.env.OPENCODE_MEM_HOME = root
 process.env.MEMORY_DISABLE_MAINTENANCE = '1'
 const core = await import('../mem-core.mjs')
-beforeEach(() => { fs.rmSync(root, { recursive: true, force: true }); fs.mkdirSync(root) })
-after(() => fs.rmSync(root, { recursive: true, force: true }))
+beforeEach(() => { closeCaseIndexCache(); fs.rmSync(root, { recursive: true, force: true }); fs.mkdirSync(root) })
+after(() => { closeCaseIndexCache(); fs.rmSync(root, { recursive: true, force: true }) })
 
 test('完整保存长回答中部和尾部；相同开头不合并；来源事件重放幂等', () => {
   const c = createCapture(core, root)

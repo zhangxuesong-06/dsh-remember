@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { caseSource, caseWatermark, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, caseWatermark, closeCaseIndexCache, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { digest } from '../dsh-memory/lib/memory-cards.mjs'
 import { buildHint, promptCue, testCue } from '../dsh-memory/lib/memory-case-hint.mjs'
 
@@ -64,7 +64,7 @@ export function evaluateCases(split = 'evaluation') {
     const rows = fixture[split].map(scenario => checkCase(directory, scenario))
     return { scenarios: rows.length, matched: rows.filter(r => r.expected && r.delivered).length,
       falsePrompts: rows.filter(r => !r.expected && r.delivered).length, maxHintBytes: Math.max(...rows.map(r => r.bytes)), rows }
-  } finally { fs.rmSync(directory, { recursive: true, force: true }) }
+  } finally { closeCaseIndexCache(); fs.rmSync(directory, { recursive: true, force: true }) }
 }
 
 export function evaluateModelRuns({ runs }) {

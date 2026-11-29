@@ -2,16 +2,19 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import { spawnSync } from 'node:child_process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import * as caseIndex from '../dsh-memory/lib/memory-case-index.mjs'
 import { caseSource, caseWatermark, readCaseRef, readEvidence, searchCases, syncCaseIndex } from '../dsh-memory/lib/memory-case-index.mjs'
 import { openCodeTailPolicy } from '../dsh-memory/lib/memory-case-hint.mjs'
 import { caseRef, digest } from '../dsh-memory/lib/memory-cards.mjs'
 import { eventToRecords } from '../dsh-memory/lib/capture.mjs'
 import { Ledger } from '../dsh-memory/lib/store.mjs'
 import { createJournal } from '../tools/mem-journal.mjs'
+
+afterEach(() => caseIndex.closeCaseIndexCache?.())
 
 function fullRanking(db, source) {
   const project = 'p' + digest(source.project).slice(0, 32)
@@ -34,6 +37,20 @@ test('改写远离游标的旧前缀并追加后，索引拒绝推进', t => {
   assert.equal(syncCaseIndex(source).state, 'stale')
   assert.equal(searchCases(source, { cue: 'old rule' }).state, 'stale')
   assert.equal(searchCases(source, { keys: [], watermark: caseWatermark(source) }).state, 'stale')
+})
+
+test('同一进程重复案例查询复用只读索引连接', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-cache-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = caseSource('codex', root, root)
+  fs.writeFileSync(path.join(root, 'stream.jsonl'), JSON.stringify({ id: 'one', kind: 'decision', ws: root, text: 'cached case' }) + '\n')
+  assert.equal(syncCaseIndex(source).state, 'ready')
+  const close = t.mock.method(DatabaseSync.prototype, 'close')
+  assert.equal(searchCases(source, { cue: 'cached' }).state, 'ready')
+  assert.equal(searchCases(source, { cue: 'cached' }).state, 'ready')
+  assert.equal(close.mock.callCount(), 0)
+  caseIndex.closeCaseIndexCache()
+  assert.equal(close.mock.callCount(), 1)
 })
 
 test('手动案例回查拒绝改过的旧前缀和能补齐既有结果的调用', t => {
@@ -164,6 +181,7 @@ test('增量跳过半行，限定项目，并逐字回读源记录', t => {
   assert.equal(searchCases(source, query).cards[0].status, 'superseded')
   assert.equal(readCaseRef(source, ref, `${body.indexOf('🙂')}:${body.length}`).text, '🙂原文')
   const index = fs.readdirSync(base).find(name => name.endsWith('.sqlite'))
+  caseIndex.closeCaseIndexCache()
   fs.unlinkSync(path.join(base, index))
   assert.deepEqual(readCaseRef(source, ref), { state: 'exact', text: body })
   assert.equal(syncCaseIndex(source).state, 'ready')
