@@ -414,6 +414,10 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     env[variable] = root
     const dsh = adapter === 'dsh'
     let ledger = root
+    if (adapter === 'zcode') {
+      // ZCode excludes the Windows temp directory by default. Admit only this test workspace.
+      fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ workspaces: [project], exclude: [] }))
+    }
     if (dsh) {
       const probe = spawnSync(process.execPath, ['--input-type=module', '-e',
         `import { workspaceDir } from ${JSON.stringify(new URL('../dsh-memory/lib/config.mjs', import.meta.url).href)}; console.log(workspaceDir(process.cwd()));`],
@@ -443,7 +447,9 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     }
     assert.equal(syncCaseIndex(caseSource(adapter, ledger, project, { singleProject: dsh })).state, 'ready', adapter)
     const command = dsh ? ['recall', project] : ['recall']
-    const { cards } = read(file, [...command, 'export_id', '--cases'])
+    const { state, cards } = read(file, [...command, 'export_id', '--cases'])
+    assert.equal(state, 'ready', adapter)
+    assert.equal(cards.length, 1, adapter)
     assert.equal(cards[0].summary, query, adapter)
     const args = dsh ? ['show', project] : ['show']
     assert.equal(read(file, [...args, cards[0].evidence[0].ref]).text, query, adapter)
