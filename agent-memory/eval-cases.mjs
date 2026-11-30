@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { caseSource, caseWatermark, closeCaseIndexCache, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { digest } from '../dsh-memory/lib/memory-cards.mjs'
 import { buildHint, promptCue, testCue } from '../dsh-memory/lib/memory-case-hint.mjs'
+import { ADAPTERS } from './adapters/index.mjs'
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-cases.json', import.meta.url), 'utf8'))
 
@@ -116,9 +117,48 @@ export function evaluateModelRuns({ runs }) {
   return { passed: Object.values(checks).every(Boolean), checks, groups }
 }
 
+export function evaluateFiveAdapters({ runs }) {
+  assert.ok(Array.isArray(runs), 'runs must be an array')
+  const byAdapter = new Map(Object.keys(ADAPTERS).map(id => [id, []]))
+  const triggers = ['prompt', 'tool']
+  const reusable = new Map(fixture.evaluation.filter(([, kind]) => triggers.includes(kind)))
+  for (const run of runs) {
+    assert.ok(byAdapter.has(run.adapter), `unknown adapter ${run.adapter}`)
+    byAdapter.get(run.adapter).push(run)
+  }
+  const adapters = {}
+  const pending = []
+  for (const [id, rows] of byAdapter) {
+    if (!rows.length) {
+      pending.push(id)
+      continue
+    }
+    const result = evaluateModelRuns({ runs: rows })
+    const realModel = rows.every(row => row.provider === 'real')
+    const expectedReuse = rows.every(row => !row.correctReuse || reusable.has(row.scenario))
+    const reused = rows.filter(row => row.mode === 'auto' && row.correctReuse)
+    const triggerCoverage = triggers.every(kind => reused.some(row => reusable.get(row.scenario) === kind))
+    const preAction = reused.every(({ trace, testPassed }) => {
+      if (!trace || !testPassed) return false
+      const { delivered, checked, firstAction } = trace
+      return [delivered, checked, firstAction].every(Number.isSafeInteger)
+        && delivered >= 0 && delivered < checked && checked < firstAction
+    })
+    const checks = { ...result.checks, realModel, expectedReuse, triggerCoverage, preAction }
+    adapters[id] = { ...result, passed: Object.values(checks).every(Boolean), checks }
+  }
+  return { passed: !pending.length && Object.values(adapters).every(result => result.passed), pending, adapters }
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const input = process.argv.indexOf('--input')
-  const result = input >= 0 ? evaluateModelRuns(JSON.parse(fs.readFileSync(process.argv[input + 1], 'utf8')))
+  const allAdapters = process.argv.includes('--all-adapters')
+  if (allAdapters && (input < 0 || !process.argv[input + 1] || process.argv[input + 1].startsWith('--'))) {
+    console.error('--all-adapters requires --input <trace file>')
+    process.exit(1)
+  }
+  const evaluate = allAdapters ? evaluateFiveAdapters : evaluateModelRuns
+  const result = input >= 0 ? evaluate(JSON.parse(fs.readFileSync(process.argv[input + 1], 'utf8')))
     : evaluateCases(process.argv.includes('--tuning') ? 'tuning' : 'evaluation')
   console.log(JSON.stringify(result, null, 2))
   if (process.argv.includes('--check') && (result.passed === false || result.rows?.some(row => row.expected !== row.delivered))) {

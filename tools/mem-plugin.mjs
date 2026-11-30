@@ -1,22 +1,12 @@
 import { createCapture } from './mem-capture.mjs'
 import { injectBackground, injectBlock, excerpt, memoryPage } from './mem-context.mjs'
-import { caseSource, caseWatermark, searchCases, readEvidence, readCaseRef, startCaseSync } from './memory-case-index.mjs'
+import { caseSource, caseWatermark, searchCases, readCaseRef, startCaseSync } from './memory-case-index.mjs'
 import { mode, renderCards } from './memory-cards.mjs'
-import { buildHint, openCodeTailPolicy, promptCue, testCue } from './memory-case-hint.mjs'
-import { sha256 } from './mem-journal-write.mjs'
+import { buildHint, openCodeTailPolicy, promptCue, selectCase, testCue, verifyCase } from './memory-case-hint.mjs'
 import { spawn } from 'node:child_process'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-
-function currentRegression(project, test) {
-  try {
-    const file = path.join(project, test.path)
-    if (realpathSync.native(file) !== file) return false
-    const stat = statSync(file)
-    return stat.isFile() && stat.size <= 256 * 1024 && sha256(readFileSync(file)) === test.sha
-  } catch { return false }
-}
 
 export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL('./mem-maintenance.mjs', import.meta.url))) {
   const ws = ctx.location?.directory || ''
@@ -116,12 +106,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
         if (turn.delivered) turn.compactPending = true
         turn.checkpoint = checkpoint
       }
-      const pick = keys => {
-        if (!keys.length) return null
-        const { cards } = searchCases(source, { keys, watermark: turn.watermark, current: { sid, turn: s.promptID } })
-        const old = cards.filter(card => card.session !== sid || card.turn !== s.promptID)
-        return old.length === 1 ? old[0] : null
-      }
+      const pick = keys => selectCase(source, keys, turn.watermark, { sid, turn: s.promptID })
       let card = null
       if (!turn.delivered && !turn.mutationStarted) {
         card = pick(turn.initial)
@@ -134,8 +119,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
         const prior = pick(turn.card.keys)
         if (prior?.id === turn.card.id) card = prior
       }
-      if (card && currentRegression(source.project, card.test)
-        && card.evidence.every(ref => readEvidence(source, ref).state === 'exact')) {
+      if (verifyCase(source, card)) {
         const hint = buildHint(card, Math.min(512, 1536 - turn.bytes))
         if (hint && injectBlock(e, hint, { systemFallback: false })) {
           turn.delivered = true

@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import test from 'node:test'
-import { evaluateModelRuns } from './eval-cases.mjs'
+import { fileURLToPath } from 'node:url'
+import * as evaluation from './eval-cases.mjs'
+
+const { evaluateModelRuns } = evaluation
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-cases.json', import.meta.url), 'utf8'))
 const makeRuns = () => fixture.evaluation.flatMap(([scenario, kind]) => [1, 2, 3].flatMap(repetition =>
@@ -22,4 +26,37 @@ test('三组对照校验配对、复用增益、证据和整题预算', () => {
   assert.equal(evaluateModelRuns({ runs }).checks.scope, false)
   auto.inputTokens = 5000
   assert.equal(evaluateModelRuns({ runs }).checks.averageInput, false)
+})
+
+test('总体晋级要求五端各自有真实模型轨迹和首次操作前的证据', () => {
+  const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
+  const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
+    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : {},
+  })))
+  const check = samples => evaluation.evaluateFiveAdapters({ runs: samples })
+  assert.equal(check(runs).passed, true)
+  assert.deepEqual(check(runs.filter(run => run.adapter !== 'zcode')).pending, ['zcode'])
+  const claimed = runs.find(run => run.adapter === 'dsh' && run.correctReuse)
+  claimed.trace.checked = claimed.trace.firstAction
+  assert.equal(check(runs).adapters.dsh.checks.preAction, false)
+  claimed.trace.checked = 2
+  claimed.provider = 'scripted'
+  assert.equal(check(runs).adapters.dsh.checks.realModel, false)
+  claimed.provider = 'real'
+  const negative = runs.find(run => run.adapter === 'codex' && run.scenario === 'missing-history' && run.mode === 'auto')
+  negative.correctReuse = true
+  negative.trace = { delivered: 1, checked: 2, firstAction: 3 }
+  assert.equal(check(runs).adapters.codex.checks.expectedReuse, false)
+  const toolScenarios = new Set(fixture.evaluation.filter(([, kind]) => kind === 'tool').map(([id]) => id))
+  const promptOnly = runs.map(run => run.adapter === 'opencode' && toolScenarios.has(run.scenario)
+    ? { ...run, correctReuse: false } : run)
+  assert.equal(check(promptOnly).adapters.opencode.checks.reuseGain, true)
+  assert.equal(check(promptOnly).adapters.opencode.checks.triggerCoverage, false)
+})
+
+test('五端验收命令必须指定实际轨迹文件', () => {
+  const cli = fileURLToPath(new URL('./eval-cases.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [cli, '--check', '--all-adapters'], { encoding: 'utf8' })
+  assert.equal(result.status, 1, result.stderr)
+  assert.match(result.stderr, /--input/)
 })

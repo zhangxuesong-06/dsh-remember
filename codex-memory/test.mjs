@@ -7,6 +7,8 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { buildMarketplace } from './install.mjs'
+import { readCaseRef, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
+import { seedVerifiedCodexCase } from '../agent-memory/fixtures/verified-codex-case.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -70,4 +72,45 @@ test('Codex 钩子保留原文、会话和轮次，共享检索可回查，重�
   const pending = fs.readFileSync(stream)
   assert.ok(JSON.parse(run('codex-memory/hook.mjs', [], { ...prompt, turn_id: 'another-turn' })).systemMessage)
   assert.deepEqual(fs.readFileSync(stream), pending)
+})
+
+test('Codex 首查仅送达同项目唯一的已验证案例，重试保持安静', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-memory-auto-'))
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const project = path.join(root, 'project')
+  const ledger = path.join(root, 'codex')
+  const { file, name, evidence, source } = seedVerifiedCodexCase(ledger, project)
+  const sync = () => assert.equal(runCaseSync(source).state, 'ready')
+  const env = { ...process.env, AGENT_MEMORY_HOME: root, CODEX_MEMORY_HOME: ledger,
+    MEMORY_CASE_RECALL: 'auto', MEMORY_DISABLE_MAINTENANCE: '1' }
+  const market = buildMarketplace(path.join(root, 'marketplace'))
+  const plugin = path.join(market, 'plugins', 'codex-memory')
+  const run = (payload, mode = 'auto') => {
+    const result = spawnSync(process.execPath, [path.join(plugin, 'codex-memory', 'hook.mjs')], {
+      env: { ...env, MEMORY_CASE_RECALL: mode }, encoding: 'utf8', input: JSON.stringify(payload),
+    })
+    assert.equal(result.status, 0, result.error?.message || result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  const common = { hook_event_name: 'UserPromptSubmit', session_id: 'new-session', turn_id: 'new-turn', cwd: project }
+  const prompt = { ...common, prompt: `核对 \`${file}\` 的 \`${name}\`` }
+  assert.deepEqual(run({ ...common, prompt: '继续检查会话验证' }), {})
+  assert.deepEqual(run(prompt), {}, '索引落后时不得送达')
+  sync()
+  const output = run({ ...prompt, turn_id: 'eligible' })
+  const hint = output.hookSpecificOutput?.additionalContext
+  assert.equal(output.hookSpecificOutput?.hookEventName, 'UserPromptSubmit')
+  assert.ok(hint.includes(name))
+  assert.deepEqual(readCaseRef(source, hint.match(/case:\S+/)[0]), { state: 'exact', text: evidence })
+  assert.ok(Buffer.byteLength(hint) <= 512)
+  sync()
+  assert.deepEqual(run({ ...prompt, turn_id: 'eligible' }), {})
+  assert.deepEqual(run({ ...prompt, turn_id: 'eligible', prompt: prompt.prompt + '。' }), {}, '同轮重新提交也不应再提示')
+  sync()
+  assert.deepEqual(run({ ...prompt, turn_id: 'foreign', cwd: root }), {})
+  sync()
+  assert.deepEqual(run({ ...prompt, turn_id: 'manual' }, 'manual'), {})
+  sync()
+  fs.writeFileSync(path.join(project, file), 'different current regression\n')
+  assert.deepEqual(run({ ...prompt, turn_id: 'changed-test' }), {})
 })

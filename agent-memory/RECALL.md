@@ -76,6 +76,8 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 报告汇总三组的复用、失败和 token 指标。自动组相对手动组须提升至少 15 个百分点，误用和测试失败不得增加，平均输入 token 至多与两对照组持平，p95 至多为原召回组的 105%。全部记录须满足作用域和证据要求。宿主送达及安装资源仍需各自验收。
 
+五端总验收使用 `node agent-memory/eval-cases.mjs --check --all-adapters --input "<模型试验结果.json>"`。每条运行额外记录 `adapter`（`opencode`、`codex`、`dsh`、`workbuddy` 或 `zcode`）和 `provider`。`provider: "real"` 只用于实际模型会话。自动组声称正确复用时，还需填写同一可复查轨迹中的 `trace.delivered`、`trace.checked` 和 `trace.firstAction` 事件序号，并记录最终测试结果。验证器按宿主分别评分，校验事件顺序，要求任务首查与工具后出现线索两类均有正确复用，并排除无关场景的复用计分。缺少任何一端都保持待验。保存原始会话证据供复核，输入记录本身属于试验报告。
+
 ## 捕获完整性
 
 ```bash

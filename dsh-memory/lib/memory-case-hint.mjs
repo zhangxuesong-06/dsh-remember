@@ -1,7 +1,9 @@
 import path from 'node:path'
 import { readFileSync, realpathSync } from 'node:fs'
-import { caseRef, digest, key } from './memory-cards.mjs'
+import { digest, key } from './memory-cards.mjs'
 import { sameVersion, scopeOf, statID, toolGroup } from './memory-case-index.mjs'
+import { SAFE_PATH, TEST_NAME } from './memory-case-prompt.mjs'
+export { buildHint, promptCue, selectCase, verifyCase } from './memory-case-prompt.mjs'
 
 // OpenCode writes the current prompt and tool events before serving model input.
 export function openCodeTailPolicy(source, { watermark, current, pendingRecall }) {
@@ -32,13 +34,6 @@ export function openCodeTailPolicy(source, { watermark, current, pendingRecall }
     return true
   }
 }
-
-const TEST_PATH = /^[\w./-]+\.(?:c|m)?js$/
-const SAFE_PATH = file => TEST_PATH.test(file || '') && !file.startsWith('/') && !file.split('/').includes('..')
-const TEST_NAME = /^.{1,150}$/u
-const GUARD = '历史资料，仅供核对。'
-const line = value => String(value).replace(/[<>\r\n\u0000-\u001f\u007f]/g, char => JSON.stringify(char).slice(1, -1)
-  .replace('<', '\\u003c').replace('>', '\\u003e'))
 
 export function tapPath(tool, input) {
   if (!/^(?:(?:[\w-]+[._])?)(?:shell|bash|powershell)$/i.test(tool)) return null
@@ -99,19 +94,4 @@ export function testCue(event, project) {
     if (found.size === 4) break
   }
   return [...found]
-}
-
-export function promptCue(text) {
-  const match = String(text).slice(0, 1600).match(/`([\w./-]+\.(?:c|m)?js)`[^`\r\n]{0,24}`([^`\r\n]{1,150})`/u)
-  return match && SAFE_PATH(match[1]) ? [key('test', match[1], match[2])] : []
-}
-
-export function buildHint(card, maxBytes) {
-  if (card?.status !== 'verified' || !card.test || !card.evidence[2]) return null
-  const ref = card.evidence[2]
-  const message = `<memory-case>\n${GUARD}\n历史回归已通过：${line(card.test.name)}\n`
-    + `适用范围：${line(card.test.path)} 中该测试覆盖的条件\n`
-    + `证据：${caseRef(ref)}\n`
-    + '先核对当前入口是否仍受该回归覆盖。\n</memory-case>'
-  return Buffer.byteLength(message) + 2 <= maxBytes ? message : null
 }

@@ -98,7 +98,7 @@ export function openJournal(root) {
     }
     return { ...data, problems, pending: saved ? data.bytes.length > saved.bytes : data.bytes.length > 0 }
   }
-  function append(name, value, { dedupeKey = null } = {}) {
+  function append(name, value, { dedupeKey = null, beforeAppend } = {}) {
     if (!FILES.includes(name)) throw new Error('Unknown journal')
     return locked(() => {
       const state = readCheckpoint()
@@ -111,6 +111,7 @@ export function openJournal(root) {
         const prior = d.rows.find((r) => r.eventKey === dedupeKey)
         if (prior) return prior
       }
+      beforeAppend?.(d.rows)
       const row = { ...value, id: value.id || randomUUID(), ts: value.ts ?? Date.now() }
       if (name === 'stream.jsonl') row.seq = d.rows.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1
       if (dedupeKey) row.eventKey = dedupeKey

@@ -22,7 +22,7 @@ export default Plugin.define({
         'mem-tokenize.mjs', 'mem-recall.mjs', 'mem-capture.mjs', 'mem-context.mjs', 'mem-plugin.mjs',
       ]
       const maintenance = 'mem-maintenance.mjs'
-      const shared = ['memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-hint.mjs', 'tokenize.mjs']
+      const shared = ['memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-hint.mjs', 'memory-case-prompt.mjs', 'tokenize.mjs']
       const names = [...RUNTIME, ...shared].sort()
       for (const name of [...RUNTIME, maintenance]) {
         if (!fs.existsSync(path.join(TOOLS, name))) throw new Error('Runtime module missing: ' + name)

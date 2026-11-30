@@ -163,8 +163,10 @@ function mapRow(source, row, stream, offset, hash, bytes) {
     const evidence = (kind === 'call' ? row.input : row.output) || row.evidence
     if (evidence?.sha256) Object.assign(ref, { field: 'blob', sha256: evidence.sha256 })
     else ref.coverage = 'sample'
+    const test = source.adapter === 'opencode' || (source.adapter === 'codex'
+      && row.source?.type === 'codex.hook' && row.source.hook === 'PostToolUse') ? row.caseTest : null
     return { ...event, kind, data: { call: row.callID || row.callId, origin: row.callEventID, tool: row.tool,
-      phase, path: row.files?.[0]?.path, error: row.error, test: source.adapter === 'opencode' ? row.caseTest : null } }
+      phase, path: row.files?.[0]?.path, error: row.error, test } }
   }
   if (type === 'episode') return { ...event, kind: 'episode', data: {} }
   if (['decision', 'constraint', 'correction', 'withdrawal'].includes(type)) {
