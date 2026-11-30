@@ -368,5 +368,30 @@ console.log('12) 篡改能被检出（独立临时库）')
   ok('流确实存在且非空', statSync(file).size > 0)
 }
 
+console.log('13) MCP 短条目索引落后一条时回查旧证据')
+{
+  const caseStore = join(root, 'case-store')
+  mkdirSync(caseStore)
+  writeFileSync(join(caseStore, 'config.json'), JSON.stringify({ enabled: true, exclude: [] }))
+  const caseEnv = { ...env, ZCODE_MEM_HOME: caseStore, MEMORY_CASE_RECALL: 'manual', MEMORY_DISABLE_MAINTENANCE: '0' }
+  const stream = join(caseStore, 'stream.jsonl')
+  const evidence = 'zcode_quartz: 保存旧结论\r\n  原文证据'
+  writeFileSync(stream, JSON.stringify({ id: 'historical', kind: 'decision', text: evidence, ws }) + '\n')
+  const sync = cli(['case-index-sync'], caseEnv)
+  ok('旧条目已入索引', sync.code === 0 && output(sync)?.state === 'ready', sync.stdout)
+  hook({ hook_event_name: 'UserPromptSubmit', prompt: '现在验证另一个会话', turnId: 'new-turn' }, caseEnv)
+  const call = (name, args) => {
+    const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }
+    const result = spawnSync(process.execPath, [MCP], { input: JSON.stringify(request) + '\n', env: caseEnv, encoding: 'utf8', timeout: 30000 })
+    const text = output(result)?.result?.content?.[0]?.text
+    try { return JSON.parse(text) } catch { return { error: result.stderr || text || 'MCP 无响应' } }
+  }
+  const found = call('recall', { query: 'zcode_quartz', cases: true })
+  const ref = found.cards?.[0]?.evidence[0]?.ref
+  ok('索引刷新后返回当前范围旧案例', found.state === 'ready' && !!ref, JSON.stringify(found))
+  const read = ref && call('memory_read', { id: ref })
+  ok('短条目引用逐字回读', read?.state === 'exact' && read.text === evidence, JSON.stringify(read))
+}
+
 console.log(`\n${pass} 通过，${fail} 失败`)
 process.exitCode = fail ? 1 : 0

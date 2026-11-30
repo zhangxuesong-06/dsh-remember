@@ -14,6 +14,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { scanFile } from '../tools/mem-journal-write.mjs'
 
+const flatSources = ['opencode', 'workbuddy', 'zcode']
+
 export function readStream(file) {
   try {
     if (fs.existsSync(file)) {
@@ -38,10 +40,8 @@ export function paths() {
   return {
     shared: {
       root: shared,
-      opencode: path.join(shared, 'opencode'),
       dsh: path.join(shared, 'dsh'),
-      workbuddy: path.join(shared, 'workbuddy'),
-      zcode: path.join(shared, 'zcode'),
+      ...Object.fromEntries(flatSources.map(name => [name, path.join(shared, name)])),
       manifest: path.join(shared, 'manifest.json'),
     },
     legacy: {
@@ -54,10 +54,7 @@ export function paths() {
 }
 
 function sharedStarted(p) {
-  return fs.existsSync(path.join(p.opencode, 'stream.jsonl'))
-    || fs.existsSync(path.join(p.workbuddy, 'stream.jsonl'))
-    || fs.existsSync(path.join(p.zcode, 'stream.jsonl'))
-    || fs.existsSync(p.dsh)
+  return flatSources.some(name => fs.existsSync(path.join(p[name], 'stream.jsonl'))) || fs.existsSync(p.dsh)
 }
 
 export function layout() {
@@ -69,24 +66,18 @@ export function layout() {
   const shared = explicitShared || (!explicitLegacy && sharedStarted(p.shared))
   const base = shared ? p.shared : p.legacy
   return {
+    ...base,
     shared,
     root: shared ? p.shared.root : null,
-    opencode: base.opencode,
-    dsh: base.dsh,
-    workbuddy: base.workbuddy,
-    zcode: base.zcode,
     manifest: p.shared.manifest,
   }
 }
 
 export function streams() {
   const l = layout()
-  const list = [
-    { source: 'opencode', path: path.join(l.opencode, 'stream.jsonl'), workspace: null },
-    { source: 'workbuddy', path: path.join(l.workbuddy, 'stream.jsonl'), workspace: null },
-    { source: 'zcode', path: path.join(l.zcode, 'stream.jsonl'), workspace: null },
-    { source: 'codex', path: path.join(codexRoot(), 'stream.jsonl'), workspace: null },
-  ]
+  const list = [...flatSources, 'codex'].map(source => ({
+    source, path: path.join(source === 'codex' ? codexRoot() : l[source], 'stream.jsonl'), workspace: null,
+  }))
   let dirs = []
   try { dirs = fs.readdirSync(l.dsh, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) } catch {}
   for (const name of dirs.sort()) {

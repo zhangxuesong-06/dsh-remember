@@ -10,7 +10,8 @@ import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
 import { serializeRange } from '../lib/mem-recall.mjs'
 import { mark } from '../lib/journal.mjs'
 import { readBlob } from '../lib/evidence.mjs'
-import { caseSource, caseResult, caseRead } from '../lib/memory-case-index.mjs'
+import { caseSource, caseRead } from '../lib/memory-case-index.mjs'
+import { refreshCaseResult } from '../lib/memory-case-refresh.mjs'
 
 const VERSION = '0.1.0'
 const PROTOCOL = '2024-11-05'
@@ -88,11 +89,11 @@ function text(value, isError = false) {
   return { content: [{ type: 'text', text: String(value ?? '') }], ...(isError ? { isError: true } : {}) }
 }
 
-function callTool(name, args = {}) {
+async function callTool(name, args = {}) {
   const cfg = loadCfg()
   if (name === 'recall') {
     const query = String(args.query || '').trim()
-    if (query && args.cases === true) return text(caseResult(currentCaseSource(), query))
+    if (query && args.cases === true) return text(await refreshCaseResult(currentCaseSource(), query))
     if (!query && args.episode === undefined) return text('recall 需要 query 或 episode。', true)
     if (query && !Number.isInteger(args.episode) && !args.full && (args.passage || args.compact)) {
       return text(ledgerQuotes(db(), query, { passages: args.passage, recency: cfg.recency }))
@@ -146,7 +147,7 @@ function callTool(name, args = {}) {
   return text('未知工具：' + name, true)
 }
 
-function handle(msg) {
+async function handle(msg) {
   const { id, method, params } = msg || {}
   const reply = (result) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')
   const fail = (code, message) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) + '\n')
@@ -166,7 +167,7 @@ function handle(msg) {
     if (method === 'tools/call') {
       const name = params && params.name
       const args = (params && params.arguments) || {}
-      try { return reply(callTool(name, args)) } catch (e) {
+      try { return reply(await callTool(name, args)) } catch (e) {
         return reply(text(`工具失败：${e && e.message}`, true))
       }
     }

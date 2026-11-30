@@ -233,7 +233,8 @@ function printStores(list) {
 function main() {
   const argv = process.argv.slice(2)
   const cmd = argv.shift()
-  if (cmd === 'recall') {
+  if (cmd === 'recall' || cmd === 'trace') {
+    const semantic = cmd === 'recall'
     const o = flags(argv, cmd)
     if (!o) {
       console.error('--rank 可选 default、long-text 或 passage。')
@@ -241,10 +242,22 @@ function main() {
       return
     }
     const query = o.rest.join(' ').trim()
-    if (!query) { console.error('用法：agent-memory/recall.mjs recall "查询"'); process.exit(1) }
-    const hits = recall(query, o.compact ? { ...o, n: compactLimit(o.n) } : o)
+    if (!query) {
+      console.error(`用法：agent-memory/recall.mjs ${cmd} "${semantic ? '查询' : '原话片段'}"`)
+      process.exit(1)
+    }
+    const hits = semantic ? recall(query, o.compact ? { ...o, n: compactLimit(o.n) } : o) : trace(query, o)
     if (o.compact) { console.log(compactQuotes(hits, query, { n: o.n, refOf, tokenize: tok })); return }
-    if (o.json) { console.log(JSON.stringify({ query, stores: hits.stores || [], hits }, null, 2)); return }
+    if (o.json) {
+      console.log(JSON.stringify(semantic ? { query, stores: hits.stores || [], hits } : { needle: query, hits }, null, 2))
+      return
+    }
+    if (!semantic) {
+      if (!hits.length) { console.log('所有来源里都没有这段原话。'); return }
+      console.log(`按字命中 ${hits.length} 条\n`)
+      for (const h of hits) console.log(`[${h.source}] ${dayOf(h.ts)} ${h.workspace || '-'} ${refOf(h)}  ${excerpt(h.text)}`)
+      return
+    }
     if (!hits.length) { console.log('没找到。可以试 trace "<原话片段>"，或加 --with-tools。'); return }
     const count = (src) => hits.filter((h) => h.source === src).length
     console.log(`跨库召回 ${hits.length} 条（OpenCode ${count('opencode')} · DSH ${count('dsh')} · WorkBuddy ${count('workbuddy')} · ZCode ${count('zcode')} · Codex ${count('codex')}）\n`)
@@ -253,18 +266,6 @@ function main() {
       console.log(`[${h.source}] ${dayOf(h.ts)} ${h.workspace || '-'} ${quote.ref} ${quote.start}:${quote.end}  ${excerpt(quote.text, QUOTE_SIZE)}`)
     }
     console.log(`\n回读：node agent-memory/recall.mjs show ${refOf(hits[0])}`)
-    return
-  }
-  if (cmd === 'trace') {
-    const o = flags(argv, cmd)
-    const needle = o.rest.join(' ').trim()
-    if (!needle) { console.error('用法：agent-memory/recall.mjs trace "原话片段"'); process.exit(1) }
-    const hits = trace(needle, o)
-    if (o.compact) { console.log(compactQuotes(hits, needle, { n: o.n, refOf, tokenize: tok })); return }
-    if (o.json) { console.log(JSON.stringify({ needle, hits }, null, 2)); return }
-    if (!hits.length) { console.log('所有来源里都没有这段原话。'); return }
-    console.log(`按字命中 ${hits.length} 条\n`)
-    for (const h of hits) console.log(`[${h.source}] ${dayOf(h.ts)} ${h.workspace || '-'} ${refOf(h)}  ${excerpt(h.text)}`)
     return
   }
   if (cmd === 'show') {
