@@ -423,10 +423,12 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-adapter-'))
   t.after(() => fs.rmSync(base, { recursive: true, force: true }))
   const project = fs.mkdirSync(path.join(base, 'project'), { recursive: true })
+  const consumer = fs.mkdirSync(path.join(base, 'consumer', 'project'), { recursive: true })
+  const foreign = fs.mkdirSync(path.join(base, 'foreign', 'project'), { recursive: true })
   const sourcePath = relative => fileURLToPath(new URL('../' + relative, import.meta.url))
   const env = { ...process.env, MEMORY_CASE_RECALL: 'manual', MEMORY_CASE_SOURCES: '{}' }
-  const read = (file, args, override = {}) => {
-    const result = spawnSync(process.execPath, [sourcePath(file), ...args], { cwd: project, env: { ...env, ...override }, encoding: 'utf8' })
+  const read = (file, args, override = {}, cwd = project) => {
+    const result = spawnSync(process.execPath, [sourcePath(file), ...args], { cwd, env: { ...env, ...override }, encoding: 'utf8' })
     assert.equal(result.status, 0, result.stderr)
     return JSON.parse(result.stdout)
   }
@@ -473,6 +475,15 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     } else {
       fs.writeFileSync(path.join(ledger, 'stream.jsonl'), JSON.stringify({ id: 'same', kind: 'decision', text: query, ws: project }) + '\n')
     }
+    const toolOutput = '旧工具输出 😀\r\n  保留缩进'
+    const hash = digest(toolOutput)
+    const blob = path.join(ledger, 'blobs', hash)
+    if (adapter === 'opencode') {
+      fs.mkdirSync(path.dirname(blob))
+      fs.writeFileSync(blob, toolOutput)
+      fs.writeFileSync(path.join(ledger, 'tools.jsonl'), JSON.stringify({ id: 'tool-evidence', ws: project,
+        phase: 'completed', tool: 'archived_probe', output: { sha256: hash } }) + '\n')
+    }
     assert.equal(syncCaseIndex(caseSource(adapter, ledger, project, { singleProject: dsh })).state, 'ready', adapter)
     const command = dsh ? ['recall', project] : ['recall']
     const { state, cards } = read(file, [...command, 'export_id', '--cases'])
@@ -481,12 +492,25 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     assert.equal(cards[0].summary, query, adapter)
     const args = dsh ? ['show', project] : ['show']
     assert.equal(read(file, [...args, cards[0].evidence[0].ref]).text, query, adapter)
+    const entry = { adapter, root: ledger, project, fromProject: consumer }
+    const allow = { MEMORY_CASE_SOURCES: JSON.stringify({ old: entry, mirror: entry }) }
+    const shared = (args, override = allow, cwd = consumer) => read('agent-memory/recall.mjs', args, override, cwd)
+    const ref = cards[0].evidence[0].ref
+    const lookup = alias => ['recall', 'export_id', '--cases', '--source', alias]
+    const exact = ['show', ref, '--source', 'old']
+    assert.deepEqual(shared(lookup('old')).cards, cards, adapter)
+    assert.deepEqual(shared(lookup('mirror')).cards, cards, 'Two aliases to one ledger preserve evidence identity')
+    assert.deepEqual(shared(exact), { state: 'exact', text: query })
+    assert.deepEqual(shared(exact, allow, foreign), { state: 'denied' })
+    assert.deepEqual(shared(exact, {}), { state: 'denied' })
     if (adapter === 'opencode') {
-      const allow = { MEMORY_CASE_SOURCES: JSON.stringify({ old: { adapter, root, project, fromProject: project } }) }
-      const shared = 'agent-memory/recall.mjs'
-      assert.equal(read(shared, ['recall', 'export_id', '--cases', '--source', 'old'], allow).cards[0].summary, query)
-      assert.equal(read(shared, ['show', cards[0].evidence[0].ref, '--source', 'old'], allow).text, query)
-      assert.equal(read(shared, ['show', cards[0].evidence[0].ref, '--source', 'old']).state, 'denied')
+      const { evidence } = shared(['recall', 'archived_probe', '--cases', '--source', 'old']).cards[0]
+      const showTool = ['show', evidence[0].ref, '--source', 'old']
+      assert.deepEqual(shared(showTool), { state: 'exact', text: toolOutput })
+      fs.writeFileSync(blob, 'corrupt evidence')
+      assert.equal(shared(showTool).state, 'corrupt')
+      fs.unlinkSync(blob)
+      assert.equal(shared(showTool).state, 'missing')
     }
   }
 })

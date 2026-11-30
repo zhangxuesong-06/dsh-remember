@@ -29,25 +29,25 @@ export function caseProject(cwd) {
 }
 
 export function caseSource(adapter, root, cwd, { singleProject = false, tailPolicy } = {}) {
-  const origin = restoreOrigin(adapter, root)
+  const streams = ['opencode', 'codex'].includes(adapter) ? ['stream', 'tools'] : ['stream']
+  const origin = restoreOrigin(adapter, root, streams)
   let project
   try {
     if (singleProject) project = origin?.originalRoot || real(root)
     else if (cwd && path.isAbsolute(cwd)) project = caseProject(cwd)
   } catch {}
-  const streams = ['opencode', 'codex'].includes(adapter) ? ['stream', 'tools'] : ['stream']
   return { adapter, root, project, singleProject, streams, tailPolicy, origin }
 }
 
-function restoreOrigin(adapter, root) {
-  if (process.env.MEMORY_CASE_RESTORE !== '1' || !['opencode', 'dsh'].includes(adapter)) return null
+function restoreOrigin(adapter, root, streams) {
+  if (process.env.MEMORY_CASE_RESTORE !== '1') return null
   try {
     const file = path.join(root, RESTORE_ORIGIN_FILE)
     if (!fs.lstatSync(file).isFile()) return null
     const origin = JSON.parse(fs.readFileSync(file, 'utf8'))
     const valid = stream => Number.isSafeInteger(origin.streamBytes?.[stream]) && origin.streamBytes[stream] >= 0
     if (origin?.adapter === adapter && typeof origin.originalRoot === 'string' && path.isAbsolute(origin.originalRoot)
-      && valid('stream') && (adapter !== 'opencode' || valid('tools'))) return origin
+      && streams.every(valid)) return origin
   } catch {}
   return null
 }
@@ -69,7 +69,7 @@ function scopeAt(source, project, stream, end, root) {
 }
 
 function restoredEnd(source, stream, offset) {
-  return source.adapter === 'opencode' && source.origin?.streamBytes[stream] === offset
+  return source.streams.length === 2 && source.origin?.streamBytes[stream] === offset
 }
 
 function open(source, readOnly) {

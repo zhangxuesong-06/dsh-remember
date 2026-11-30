@@ -6,23 +6,33 @@ import { verifyBlobs as verifyOpenCodeBlobs } from '../tools/mem-verify-blobs.mj
 import { createIntegrity, scan, verifyBlobs as verifyDshBlobs } from '../dsh-memory/lib/evidence.mjs'
 import { RESTORE_ORIGIN_FILE } from '../dsh-memory/lib/memory-case-index.mjs'
 
+const journal = {
+  origin: 'root',
+  integrity: createJournal,
+  scan: scanFile,
+  verifyBlobs: verifyOpenCodeBlobs,
+}
+const stream = {
+  journals: ['stream.jsonl', 'marks.jsonl'],
+  integrity: createIntegrity,
+  scan,
+  verifyBlobs: verifyDshBlobs,
+}
+const flatStream = { ...stream, origin: 'root', state: ['integrity.json', 'pending.json', 'config.json'] }
 const formats = {
   opencode: {
-    origin: 'root',
+    ...journal,
     journals: ['stream.jsonl', 'tools.jsonl', 'episodes.jsonl', 'marks.jsonl'],
     state: ['integrity.json', 'pins.json', 'aliases.json', 'assoc.json', 'config.json', 'pending.json', 'seqs.json', 'state.json'],
-    integrity: createJournal,
-    scan: scanFile,
-    verifyBlobs: verifyOpenCodeBlobs,
   },
   dsh: {
+    ...stream,
     origin: 'dir',
-    journals: ['stream.jsonl', 'marks.jsonl'],
     state: ['integrity.json', 'seqs.json', 'state.json'],
-    integrity: createIntegrity,
-    scan,
-    verifyBlobs: verifyDshBlobs,
   },
+  codex: { ...journal, journals: ['stream.jsonl', 'tools.jsonl'], state: ['integrity.json'] },
+  workbuddy: flatStream,
+  zcode: flatStream,
 }
 const hashName = /^[a-f0-9]{64}$/
 const corrupt = detail => new Error(`CORRUPT_SNAPSHOT: ${detail}`)
@@ -107,7 +117,7 @@ function restore(adapter, input, output) {
   }
 
   const root = fs.mkdtempSync(path.join(parent, 'memory-restore-'))
-  const ledger = adapter === 'dsh' ? path.join(root, 'dsh', name) : path.join(root, 'opencode')
+  const ledger = adapter === 'dsh' ? path.join(root, adapter, name) : path.join(root, adapter)
   try {
     fs.mkdirSync(ledger, { recursive: true })
     for (const file of files) {
@@ -152,7 +162,7 @@ function restore(adapter, input, output) {
 try {
   const { values } = parseArgs({ options: { adapter: { type: 'string' }, snapshot: { type: 'string' }, output: { type: 'string' } } })
   if (!Object.hasOwn(formats, values.adapter) || !values.snapshot || !values.output) {
-    throw new Error('用法: node agent-memory/restore-memory.mjs --adapter opencode|dsh --snapshot <快照目录> --output <已存在的输出父目录>')
+    throw new Error(`用法: node agent-memory/restore-memory.mjs --adapter ${Object.keys(formats).join('|')} --snapshot <快照目录> --output <已存在的输出父目录>`)
   }
   console.log(JSON.stringify(restore(values.adapter, values.snapshot, values.output), null, 2))
 } catch (error) {

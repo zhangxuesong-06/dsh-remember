@@ -7,7 +7,13 @@ export function verifyBlobs(root, rows) {
     if (typeof value.sha256 === 'string' && /^[a-f0-9]{64}$/.test(value.sha256)) hashes.add(value.sha256)
     for (const v of Object.values(value)) if (typeof v === 'object') visit(v)
   }
-  rows.forEach(visit)
+  for (const row of rows) {
+    if (row?.source?.type === 'codex.hook' && row.source.hook === 'PostToolUse') {
+      // The host's raw tool arguments can contain checksums unrelated to the ledger.
+      const { input, ...record } = row
+      visit(record)
+    } else visit(row)
+  }
   const problems = []
   for (const hash of hashes) {
     try { readBlob(root, hash) } catch (error) { problems.push({ blob: hash, reason: error.message }) }

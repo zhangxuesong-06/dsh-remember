@@ -114,6 +114,9 @@ function snapshotOnce() {
     if (sv.status === 'BAD' || bv.problems.length) throw new Error('snapshot verify failed')
     const manifest = {
       createdAt: new Date().toISOString(), root, name: stamp,
+      caseRoot: fs.realpathSync.native(root),
+      files: SMALL.filter(name => fs.existsSync(path.join(target, name))),
+      blobHashes: fs.readdirSync(toBlobs).filter(name => /^[a-f0-9]{64}$/.test(name)),
       blobs: { linked, copied }, verify: { status: sv.status, blobs: bv.checked },
     }
     atomicWrite(path.join(target, 'manifest.json'), manifest)

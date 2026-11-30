@@ -106,6 +106,9 @@ function snapshotOnce() {
     const streamScan = scan(path.join(target, 'stream.jsonl'))
     const manifest = {
       createdAt: new Date().toISOString(), root, name: stamp,
+      caseRoot: fs.realpathSync.native(root),
+      files: SMALL.filter(name => fs.existsSync(path.join(target, name))),
+      blobHashes: fs.readdirSync(toBlobs).filter(name => /^[a-f0-9]{64}$/.test(name)),
       stream: { bytes: streamScan.bytes.length, records: streamScan.rows.length },
       blobs: { linked, copied }, verify: { status: sv.status, blobs: bv.checked },
     }
