@@ -8,11 +8,23 @@ import { buildHint, promptCue, selectCase, verifyCase } from '../dsh-memory/lib/
 function capture() {
   const event = JSON.parse(fs.readFileSync(0, 'utf8'))
   const { hook_event_name: hook, session_id: sid, turn_id: turnID, cwd: ws } = event
+  if (!sid || typeof sid !== 'string' || !turnID || typeof turnID !== 'string') return {}
   let additionalContext
   const who = hook === 'UserPromptSubmit' ? 'user' : hook === 'Stop' ? 'assistant' : null
   const text = who === 'user' ? event.prompt : event.last_assistant_message
-  if (who && typeof sid === 'string' && sid && typeof turnID === 'string' && turnID
-      && typeof text === 'string' && text.trim()) {
+  if (hook === 'PostToolUse') {
+    const { tool_use_id: callID, tool_name: tool, tool_input: input, tool_response: output } = event
+    if (!callID || typeof callID !== 'string' || !tool || typeof tool !== 'string' || output === undefined) return {}
+    const text = typeof output === 'string' ? output : JSON.stringify(output)
+    const payload = Buffer.byteLength(JSON.stringify([input, text])) <= 128 * 1024
+      ? { input, text } : { coverage: 'sample', text: 'Tool payload omitted: exceeds 128 KiB.' }
+    openJournal(codexRoot()).append('tools.jsonl', {
+      type: 'tool/result', phase: 'completed', sid, turnID, ws, callID, tool, ...payload,
+      source: { type: 'codex.hook', hook },
+    }, { dedupeKey: sha256(JSON.stringify([hook, sid, turnID, callID])) })
+    return {}
+  }
+  if (who && typeof text === 'string' && text.trim()) {
     const eventKey = sha256(JSON.stringify([hook, sid, turnID, text]))
     const root = codexRoot()
     const keys = who === 'user' && mode() === 'auto' ? promptCue(text) : []

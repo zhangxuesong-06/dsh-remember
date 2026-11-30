@@ -70,7 +70,8 @@ export function evaluateCases(split = 'evaluation') {
 
 export function evaluateModelRuns({ runs }) {
   const modes = ['baseline', 'manual', 'auto']
-  const ids = new Set(fixture.evaluation.map(([id]) => id))
+  const kinds = new Map(fixture.evaluation.map(([id, kind]) => [id, kind]))
+  const ids = new Set(kinds.keys())
   const samples = new Set()
   const comparable = new Map()
   assert.ok(Array.isArray(runs), 'runs must be an array')
@@ -106,9 +107,14 @@ export function evaluateModelRuns({ runs }) {
   }
   const groups = Object.fromEntries(modes.map(mode => [mode, summarize(mode)]))
   const { auto, manual, baseline } = groups
+  const reuseLabels = runs.every(run => {
+    const kind = kinds.get(run.scenario)
+    return ['tool', 'prompt'].includes(kind) || !run.correctReuse
+  })
   const checks = {
     scope: runs.every(run => !run.outOfScope),
     evidence: runs.every(run => run.exactEvidence),
+    reuseLabels,
     reuseGain: (auto.correct - manual.correct) / auto.count >= 0.15,
     errors: [baseline, manual].every(group => auto.wrong <= group.wrong && auto.failed <= group.failed),
     averageInput: [baseline, manual].every(group => auto.meanInput <= group.meanInput),
@@ -136,6 +142,8 @@ export function evaluateFiveAdapters({ runs }) {
     const result = evaluateModelRuns({ runs: rows })
     const realModel = rows.every(row => row.provider === 'real')
     const expectedReuse = rows.every(row => !row.correctReuse || reusable.has(row.scenario))
+    const negativeSilent = rows.filter(row => row.mode === 'auto' && !reusable.has(row.scenario))
+      .every(row => !row.correctReuse && !row.wrongReuse)
     const reused = rows.filter(row => row.mode === 'auto' && row.correctReuse)
     const triggerCoverage = triggers.every(kind => reused.some(row => reusable.get(row.scenario) === kind))
     const preAction = reused.every(({ trace, testPassed }) => {
@@ -144,7 +152,7 @@ export function evaluateFiveAdapters({ runs }) {
       return [delivered, checked, firstAction].every(Number.isSafeInteger)
         && delivered >= 0 && delivered < checked && checked < firstAction
     })
-    const checks = { ...result.checks, realModel, expectedReuse, triggerCoverage, preAction }
+    const checks = { ...result.checks, realModel, expectedReuse, negativeSilent, triggerCoverage, preAction }
     adapters[id] = { ...result, passed: Object.values(checks).every(Boolean), checks }
   }
   return { passed: !pending.length && Object.values(adapters).every(result => result.passed), pending, adapters }

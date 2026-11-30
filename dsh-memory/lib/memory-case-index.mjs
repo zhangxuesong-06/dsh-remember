@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { debuglog } from 'node:util'
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
@@ -34,7 +35,7 @@ export function caseSource(adapter, root, cwd, { singleProject = false, tailPoli
     if (singleProject) project = origin?.originalRoot || real(root)
     else if (cwd && path.isAbsolute(cwd)) project = caseProject(cwd)
   } catch {}
-  const streams = adapter === 'opencode' ? ['stream', 'tools'] : ['stream']
+  const streams = ['opencode', 'codex'].includes(adapter) ? ['stream', 'tools'] : ['stream']
   return { adapter, root, project, singleProject, streams, tailPolicy, origin }
 }
 
@@ -162,7 +163,7 @@ function mapRow(source, row, stream, offset, hash, bytes) {
     const kind = phase === 'call' || type === 'tool/call' ? 'call' : 'result'
     const evidence = (kind === 'call' ? row.input : row.output) || row.evidence
     if (evidence?.sha256) Object.assign(ref, { field: 'blob', sha256: evidence.sha256 })
-    else ref.coverage = 'sample'
+    else if (source.adapter !== 'codex' || typeof row.text !== 'string') ref.coverage = 'sample'
     const test = source.adapter === 'opencode' || (source.adapter === 'codex'
       && row.source?.type === 'codex.hook' && row.source.hook === 'PostToolUse') ? row.caseTest : null
     return { ...event, kind, data: { call: row.callID || row.callId, origin: row.callEventID, tool: row.tool,
@@ -567,6 +568,32 @@ export function runCaseSync(source, rebuild = false, batches = 8) {
 
 export function caseResult(source, cue, limit) {
   return renderCards(mode() === 'off' ? unavailable() : searchCases(source, { cue }), limit)
+}
+
+const refreshWorkers = new Map()
+function syncCases(adapter, root) {
+  const key = `${adapter}:${root}`
+  let worker = refreshWorkers.get(key)
+  if (worker) return worker
+  worker = startCaseSync(adapter, root)
+  if (worker) {
+    refreshWorkers.set(key, worker)
+    worker.once('close', () => refreshWorkers.delete(key))
+  }
+  return worker
+}
+
+export async function refreshCaseResult(source, cue) {
+  const result = caseResult(source, cue)
+  if (JSON.parse(result).state !== 'stale') return result
+  const worker = syncCases(source.adapter, source.root)
+  if (!worker) return result
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 500)
+  try { await once(worker, 'close', { signal: controller.signal }) }
+  catch { return result }
+  finally { clearTimeout(timeout) }
+  return caseResult(source, cue)
 }
 
 export function caseRead(source, ref, range) {

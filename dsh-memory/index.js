@@ -32,8 +32,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
-import { caseSource, caseRead } from './lib/memory-case-index.mjs'
-import { refreshCaseResult, syncCases } from './lib/memory-case-refresh.mjs'
+import { caseSource, caseRead, refreshCaseResult } from './lib/memory-case-index.mjs'
+import { startCaseSync } from './lib/memory-case-index.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,
@@ -160,7 +160,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     const t = setTimeout(() => {
       settleTimers.delete(key)
       try { l.seal(); l.saveState() } catch (e) { diag('settle 出错：' + (e && e.message)) }
-      syncCases('dsh', key)
+      startCaseSync('dsh', key)
     }, 2500)
     if (t && typeof t.unref === 'function') t.unref()
     settleTimers.set(key, t)
@@ -475,7 +475,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     }
 
     // ——— ③ 工具：想起来 / 特意记下 ———
-    push(() => agent.ctx.tools.register(recallTool(l, cfg, sid, syncCases)))
+    push(() => agent.ctx.tools.register(recallTool(l, cfg, sid)))
     push(() => agent.ctx.tools.register(traceTool(l, cfg, sid)))
     push(() => agent.ctx.tools.register(rememberTool(l, cfg)))
     push(() => agent.ctx.tools.register(statsTool(l, cfg)))
@@ -541,7 +541,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
 // ——— 工具 ———
 
-function recallTool(ledger, cfg, sid, syncCases) {
+function recallTool(ledger, cfg, sid) {
   return {
     name: 'recall',
     description:

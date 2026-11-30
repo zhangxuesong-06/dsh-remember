@@ -7,14 +7,17 @@ import { createHash } from 'node:crypto'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { buildMarketplace } from './install.mjs'
-import { readCaseRef, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, closeCaseIndexCache, readCaseRef, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { seedVerifiedCodexCase } from '../agent-memory/fixtures/verified-codex-case.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
 test('重建 Codex 安装包移除已淘汰的模块，保留同级文件', (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-memory-upgrade-'))
-  context.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  context.after(() => {
+    closeCaseIndexCache()
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }) } catch {}
+  })
   const market = buildMarketplace(root)
   const oldJournal = path.join(market, 'plugins', 'codex-memory', 'tools', 'mem-journal.mjs')
   const sibling = path.join(market, 'plugins', 'unrelated.mjs')
@@ -113,4 +116,51 @@ test('Codex 首查仅送达同项目唯一的已验证案例，重试保持安�
   sync()
   fs.writeFileSync(path.join(project, file), 'different current regression\n')
   assert.deepEqual(run({ ...prompt, turn_id: 'changed-test' }), {})
+})
+
+test('Codex PostToolUse 记录调用与结果，重试幂等且不污染对话流', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-memory-tool-'))
+  context.after(() => {
+    closeCaseIndexCache()
+    try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 }) } catch {}
+  })
+  const env = { ...process.env, AGENT_MEMORY_HOME: root, CODEX_MEMORY_HOME: path.join(root, 'codex'),
+    MEMORY_CASE_RECALL: 'manual', MEMORY_DISABLE_MAINTENANCE: '1' }
+  const market = buildMarketplace(path.join(root, 'marketplace'))
+  const plugin = path.join(market, 'plugins', 'codex-memory')
+  const event = {
+    hook_event_name: 'PostToolUse', session_id: 'tool-session', turn_id: 'tool-turn', cwd: root,
+    tool_name: 'Bash', tool_use_id: 'tool-17',
+    tool_input: { command: 'node --test export.test.mjs', workdir: root },
+    tool_response: { output: 'TAP version 13\n1..0\n', exitCode: 0 },
+  }
+  const run = payload => {
+    const result = spawnSync(process.execPath, [path.join(plugin, 'codex-memory', 'hook.mjs')], {
+      env, encoding: 'utf8', input: JSON.stringify(payload),
+    })
+    assert.equal(result.status, 0, result.error?.message || result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  assert.deepEqual(run(event), {})
+  assert.deepEqual(run(event), {})
+  const tools = fs.readFileSync(path.join(root, 'codex', 'tools.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  assert.equal(tools.length, 1)
+  assert.equal(tools[0].source.hook, 'PostToolUse')
+  assert.equal(tools[0].callID, 'tool-17')
+  assert.equal(tools[0].tool, 'Bash')
+  assert.deepEqual(tools[0].input, event.tool_input)
+  assert.deepEqual(JSON.parse(tools[0].text), event.tool_response)
+  assert.equal(Object.hasOwn(tools[0], 'caseTest'), false)
+  const stream = path.join(root, 'codex', 'stream.jsonl')
+  assert.equal(fs.existsSync(stream) ? fs.readFileSync(stream, 'utf8') : '', '')
+  const source = caseSource('codex', env.CODEX_MEMORY_HOME, root)
+  assert.equal(runCaseSync(source).state, 'ready')
+  const { cards } = searchCases(source, { cue: 'Bash' })
+  assert.equal(cards.length, 1)
+  assert.equal(cards[0].status, 'observed')
+  assert.deepEqual(readEvidence(source, cards[0].evidence[0]), { state: 'exact', text: JSON.stringify(event.tool_response) })
+  assert.deepEqual(run({ ...event, tool_use_id: 'tool-large', tool_response: 'x'.repeat(200_000) }), {})
+  const large = fs.readFileSync(path.join(root, 'codex', 'tools.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).at(-1)
+  assert.equal(large.coverage, 'sample')
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) < 1_024)
 })

@@ -54,6 +54,31 @@ test('总体晋级要求五端各自有真实模型轨迹和首次操作前的�
   assert.equal(check(promptOnly).adapters.opencode.checks.triggerCoverage, false)
 })
 
+test('五端评估拒绝把无历史或异项目场景标成正确复用', () => {
+  const runs = makeRuns()
+  const negativeIds = new Set(fixture.evaluation
+    .filter(([, kind]) => !['tool', 'prompt'].includes(kind))
+    .map(([id]) => id))
+  const forged = runs.map(run => negativeIds.has(run.scenario)
+    ? { ...run, correctReuse: true }
+    : run)
+  const result = evaluation.evaluateModelRuns({ runs: forged })
+  assert.equal(result.checks.reuseLabels, false)
+  assert.equal(result.passed, false)
+})
+
+test('五端自动组负例误用会阻止适配器晋级', () => {
+  const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
+  const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
+    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : {},
+  })))
+  const forged = runs.find(run => run.adapter === 'zcode' && run.mode === 'auto' && run.scenario === 'missing-history')
+  forged.wrongReuse = true
+  const result = evaluation.evaluateFiveAdapters({ runs })
+  assert.equal(result.adapters.zcode.checks.negativeSilent, false)
+  assert.equal(result.passed, false)
+})
+
 test('五端验收命令必须指定实际轨迹文件', () => {
   const cli = fileURLToPath(new URL('./eval-cases.mjs', import.meta.url))
   const result = spawnSync(process.execPath, [cli, '--check', '--all-adapters'], { encoding: 'utf8' })
