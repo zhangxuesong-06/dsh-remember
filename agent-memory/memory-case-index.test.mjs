@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
 import { spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import * as caseIndex from '../dsh-memory/lib/memory-case-index.mjs'
@@ -51,6 +52,33 @@ test('同一进程重复案例查询复用只读索引连接', t => {
   assert.equal(close.mock.callCount(), 0)
   caseIndex.closeCaseIndexCache()
   assert.equal(close.mock.callCount(), 1)
+})
+
+test('同一账本的后台同步请求共享正在运行的子进程', async t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-worker-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { MEMORY_CASE_RECALL, MEMORY_DISABLE_MAINTENANCE } = process.env
+  t.after(() => {
+    for (const [name, value] of Object.entries({ MEMORY_CASE_RECALL, MEMORY_DISABLE_MAINTENANCE })) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+  process.env.MEMORY_CASE_RECALL = 'manual'
+  process.env.MEMORY_DISABLE_MAINTENANCE = '0'
+  const start = () => {
+    const worker = caseIndex.startCaseSync('workbuddy', root)
+    assert.ok(worker)
+    worker.ref()
+    return worker
+  }
+  const first = start()
+  const second = start()
+  await Promise.all([...new Set([first, second])].map(worker => once(worker, 'close')))
+  assert.ok(first === second, 'Each request started a separate child process')
+  const next = start()
+  await once(next, 'close')
+  assert.ok(next !== first, 'A completed worker was reused')
 })
 
 test('手动案例回查拒绝改过的旧前缀和能补齐既有结果的调用', t => {

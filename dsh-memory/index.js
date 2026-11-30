@@ -32,8 +32,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
-import { caseSource, caseRead, refreshCaseResult } from './lib/memory-case-index.mjs'
-import { startCaseSync } from './lib/memory-case-index.mjs'
+import { caseSource, caseRead, refreshCaseResult, startCaseSync } from './lib/memory-case-index.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,

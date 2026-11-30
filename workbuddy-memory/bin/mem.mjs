@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url'
 import { atomicWrite, createIntegrity, putBlob, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } from './mem-evidence.mjs'
 import { buildIndex, appendIndex, searchIndex, indexStore, episodesByIds, indexBuiltAt, indexFresh } from './mem-index.mjs'
 import { compactLimit, compactQuotes, compactRecall, recallFlags, serializeRange } from './mem-recall.mjs'
-import { caseSource, caseCommand, startCaseSync } from './memory-case-index.mjs'
+import { caseSource, caseCommand, refreshCaseResult, startCaseSync } from './memory-case-index.mjs'
 
 // 库根走 mem-evidence.resolveRoot：hook、CLI、维护进程共用同一个判断。
 const ROOT = resolveRoot()
@@ -1105,7 +1105,7 @@ for (let i = 0; i < argv.length; i++) {
 
 const [cmd, ...args] = rest
 const here = process.cwd()
-const caseOutput = caseCommand(caseSource('workbuddy', ROOT, here), cmd, args)
+const caseOutput = await caseCommand(caseSource('workbuddy', ROOT, here), cmd, args, refreshCaseResult)
 if (caseOutput !== null) {
   console.log(caseOutput)
   process.exit(process.exitCode || 0)

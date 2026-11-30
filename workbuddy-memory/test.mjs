@@ -18,9 +18,9 @@ const check = (name, cond, extra = '') => {
   if (cond) pass += 1
   else { console.error('FAIL ' + name + (extra ? '  ' + extra : '')); process.exitCode = 1 }
 }
-const run = (cmd, payload) => spawnSync(process.execPath, [mem, ...cmd], {
+const run = (cmd, payload, options) => spawnSync(process.execPath, [mem, ...cmd], {
   input: payload === undefined ? '' : JSON.stringify(payload),
-  env, encoding: 'utf8', windowsHide: true,
+  env, encoding: 'utf8', windowsHide: true, ...options,
 })
 const hook = (event, payload) => run(['hook'], { hook_event_name: event, cwd: root, session_id: 's1', ...payload })
 const rows = () => fs.readFileSync(path.join(root, 'stream.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
@@ -96,6 +96,26 @@ try {
   check('索引构建能跑', idx.status === 0 && /"ok":true/.test(idx.stdout), idx.stdout.slice(0, 120))
   const idx2 = run(['index', 'build'])
   check('索引可重复构建', idx2.status === 0 && /"ok":true/.test(idx2.stdout), idx2.stdout.slice(0, 120))
+
+  // 当前轮的工具调用先入库，显式回查仍须找到上一场的原话。
+  const caseCli = (...args) => {
+    const result = run(args, undefined, {
+      cwd: root, env: { ...env, MEMORY_CASE_RECALL: 'manual', MEMORY_DISABLE_MAINTENANCE: '0' },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  const savedPrompt = '隔离夹具 quartz_previous'
+  hook('UserPromptSubmit', { prompt: savedPrompt, session_id: 'prior', message_id: 'prior-message' })
+  assert.equal(caseCli('case-index-sync').state, 'ready')
+  hook('UserPromptSubmit', { prompt: '再核对一次这个功能', message_id: 'current' })
+  hook('PreToolUse', { tool_name: 'Bash', tool_use_id: 'lookup',
+    tool_input: { command: 'node mem.mjs recall quartz_previous --cases' } })
+  const found = caseCli('recall', 'quartz_previous', '--cases')
+  assert.equal(found.state, 'ready', JSON.stringify(found))
+  const card = found.cards.find(card => card.summary === savedPrompt)
+  assert.ok(card)
+  assert.deepEqual(caseCli('show', card.evidence[0].ref), { state: 'exact', text: savedPrompt })
 
   console.log(`\n${pass} passed, ${process.exitCode ? 'failures' : '0 failed'}`)
 } finally {

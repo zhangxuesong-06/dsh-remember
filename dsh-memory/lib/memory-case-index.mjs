@@ -570,23 +570,10 @@ export function caseResult(source, cue, limit) {
   return renderCards(mode() === 'off' ? unavailable() : searchCases(source, { cue }), limit)
 }
 
-const refreshWorkers = new Map()
-function syncCases(adapter, root) {
-  const key = `${adapter}:${root}`
-  let worker = refreshWorkers.get(key)
-  if (worker) return worker
-  worker = startCaseSync(adapter, root)
-  if (worker) {
-    refreshWorkers.set(key, worker)
-    worker.once('close', () => refreshWorkers.delete(key))
-  }
-  return worker
-}
-
 export async function refreshCaseResult(source, cue) {
   const result = caseResult(source, cue)
   if (JSON.parse(result).state !== 'stale') return result
-  const worker = syncCases(source.adapter, source.root)
+  const worker = startCaseSync(source.adapter, source.root)
   if (!worker) return result
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 500)
@@ -600,8 +587,8 @@ export function caseRead(source, ref, range) {
   return JSON.stringify(mode() === 'off' ? { state: 'denied' } : readCaseRef(source, ref, range))
 }
 
-export function caseCommand(source, command, args) {
-  if (command === 'recall' && args.includes('--cases')) return caseResult(source, args.filter(arg => arg !== '--cases').join(' '))
+export function caseCommand(source, command, args, recall = caseResult) {
+  if (command === 'recall' && args.includes('--cases')) return recall(source, args.filter(arg => arg !== '--cases').join(' '))
   if (['read', 'show'].includes(command) && args[0]?.startsWith('case:')) {
     const range = args.indexOf('--range')
     return caseRead(source, args[0], range < 0 ? undefined : args[range + 1] ?? '')
@@ -614,13 +601,18 @@ export function caseCommand(source, command, args) {
   return null
 }
 
+const workers = new Map()
 export function startCaseSync(adapter, root) {
   if (mode() === 'off' || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
+  const key = `${adapter}:${root}`
+  if (workers.has(key)) return workers.get(key)
   const node = /[\\/]node(?:\.exe)?$/i.test(process.execPath) ? process.execPath : process.env.OPENCODE_NODE || 'node'
   const child = spawn(node, [fileURLToPath(import.meta.url), '--sync', adapter, root], {
     detached: true, stdio: 'ignore', windowsHide: true,
   })
   child.on('error', error => debug('worker: %s', error.message))
+  workers.set(key, child)
+  child.once('close', () => workers.delete(key))
   child.unref()
   return child
 }
