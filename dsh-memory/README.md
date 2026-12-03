@@ -24,13 +24,19 @@
 
 ```powershell
 cd <这个目录>
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Workspace "D:\你的工作区"
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Profile desktop -Workspace "D:\你的工作区"
 ```
 
 然后：
 
-1. 打开 `%USERPROFILE%\.dsh\dsh-memory\config.json`，确认 `workspaces` 是你的工作区绝对路径
+1. 打开安装器打印的 `config.json`，确认 `workspaces` 包含会话工作区的绝对路径，或在 `lines` 中登记对应会话
 2. 重启 DSH
+
+Web 端使用 `-Profile web`。如果 DSH 启动器设置了 `DSH_HOME` 或 `DSH_MEMORY_HOME`，在同样的环境下运行安装器。`-Workspace` 只在首次创建配置时写入。
+
+所选 profile 由 pnpm 管理时（其目录内有 `pnpm-workspace.yaml`），安装器会登记 `link:../node_modules/dsh-memory` 本地依赖，供 DSH「插件 → 已安装」列表识别。升级复用同一链接。找不到 pnpm 时，用 `-PnpmEntry` 或 `DSH_PNPM_ENTRY` 指定 DSH 自带的 `pnpm.cjs`。
+
+在仓库根目录运行 `node agent-memory/install.mjs --harness dsh --json`，可查看各 profile 的 `registered`（已登记 bundle）和 `packageAvailable`（能解析插件入口及补丁）。
 
 零依赖，不需要 `npm install`。
 
@@ -40,7 +46,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Workspace "D:\你的工�
 powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-记忆数据留在 `~/.dsh/dsh-memory/`，不会被删。
+卸载会取消所选 profile 的 bundle 登记并移除其 pnpm 依赖（如有），再删除共享插件目录。记忆数据留在安装器打印的目录（默认 `~/.dsh/dsh-memory/`，共享布局下是 `~/.agent-memory/dsh/`）。
 
 ---
 

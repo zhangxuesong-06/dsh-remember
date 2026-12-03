@@ -4,6 +4,7 @@
 // 判断优先看“已经装过”的显式标记，其次才看目录是否存在——避免把
 // 只是装了 DSH、但没装记忆的机器误判成“要更新 DSH 记忆”。
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -23,22 +24,37 @@ function includesSelfMemory(value) {
   return JSON.stringify(value || '').includes('self-memory') || JSON.stringify(value || '').includes('agent-memory')
 }
 
-export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(), codexHome = path.join(home, '.codex') } = {}) {
+export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(), codexHome = path.join(home, '.codex'), dshHome = '' } = {}) {
   const out = []
 
   // ——— DSH ———
-  const dshRoot = path.join(home, '.dsh')
-  const dshProfile = path.join(dshRoot, 'profiles', 'desktop', 'package.json')
+  const dshRoot = path.resolve(dshHome || path.join(home, '.dsh'))
   const dshInstalled = path.join(dshRoot, 'profiles', 'node_modules', 'dsh-memory')
-  const dshConfig = path.join(dshRoot, 'dsh-memory', 'config.json')
-  const dshProfileJson = readJson(dshProfile)
-  const dshBundled = dshProfileJson ? includesSelfMemory(dshProfileJson.bundles || dshProfileJson.dependencies) : false
-  if (exists(dshRoot)) {
+  const sharedDshMemory = path.join(home, '.agent-memory', 'dsh')
+  const dshConfig = path.join(process.env.DSH_MEMORY_HOME || (
+    !dshHome && exists(sharedDshMemory) ? sharedDshMemory : path.join(dshRoot, 'dsh-memory')
+  ), 'config.json')
+  const profiles = ['desktop', 'web'].flatMap((id) => {
+    const manifest = path.join(dshRoot, 'profiles', id, 'package.json')
+    if (!exists(manifest)) return []
+    const bundles = readJson(manifest)?.dsh?.profile?.bundles
+    const registered = Array.isArray(bundles) && bundles.includes('dsh-memory')
+    let packageAvailable = false
+    try {
+      const resolve = createRequire(manifest).resolve
+      resolve('dsh-memory')
+      resolve('dsh-memory/cordis.patch.yml')
+      packageAvailable = true
+    } catch {}
+    return [{ id, manifest, registered, packageAvailable }]
+  })
+  if (exists(dshRoot) || profiles.length) {
     out.push({
       id: 'dsh',
       label: 'DeepSeek Harness',
-      installed: !!(exists(dshInstalled) || exists(dshConfig) || dshBundled),
-      markers: [dshInstalled, dshConfig, dshProfile].filter(exists),
+      installed: exists(dshInstalled) || exists(dshConfig) || profiles.some(p => p.registered || p.packageAvailable),
+      profiles,
+      markers: [dshInstalled, dshConfig, ...profiles.map(p => p.manifest)].filter(exists),
       adapter: path.join(repoRoot, 'dsh-memory'),
       install: 'powershell -ExecutionPolicy Bypass -File dsh-memory/install.ps1',
     })

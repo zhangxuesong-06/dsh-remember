@@ -20,11 +20,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
 
 export function parseArgs(argv = process.argv.slice(2)) {
-  const out = { harness: 'auto', workspace: '', dryRun: false, json: false }
+  const out = { harness: 'auto', workspace: '', profile: 'desktop', dryRun: false, json: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--harness') out.harness = argv[++i] || 'auto'
     else if (a === '--workspace') out.workspace = argv[++i] || ''
+    else if (a === '--profile') out.profile = argv[++i] || 'desktop'
     else if (a === '--dry-run') out.dryRun = true
     else if (a === '--json') out.json = true
     else if (a === '--help' || a === '-h') out.help = true
@@ -33,10 +34,10 @@ export function parseArgs(argv = process.argv.slice(2)) {
   return out
 }
 
-export function planInstall(harness, { home = os.homedir(), repoRoot = REPO, workspace = '' } = {}) {
+export function planInstall(harness, { home = os.homedir(), repoRoot = REPO, workspace = '', profile = 'desktop' } = {}) {
   const adapter = ADAPTERS[harness.id]
   if (!adapter) throw new Error('未知 harness: ' + harness.id)
-  return adapter.plan({ home, repoRoot, workspace })
+  return adapter.plan({ home, repoRoot, workspace, profile })
 }
 
 function updateOpencodeConfig(plan) {
@@ -81,6 +82,7 @@ function printHelp() {
 
   --harness auto|${HARNESSES.join('|')}   默认 auto：只自动选已装过记忆的那个
   --workspace <路径>                       DSH 首次安装时写入的工作区
+  --profile desktop|web                    DSH 注册目标，默认 desktop
   --dry-run                                只打印计划，不写任何文件
   --json                                   用 JSON 输出识别结果
 `)
@@ -89,7 +91,7 @@ function printHelp() {
 function main() {
   const args = parseArgs()
   if (args.help) { printHelp(); return }
-  const candidates = detectHarnesses({ home: os.homedir(), repoRoot: REPO, codexHome: process.env.CODEX_HOME })
+  const candidates = detectHarnesses({ home: os.homedir(), repoRoot: REPO, codexHome: process.env.CODEX_HOME, dshHome: process.env.DSH_HOME || '' })
   const choice = chooseHarness(candidates, args.harness)
 
   if (args.json) {
@@ -109,7 +111,7 @@ function main() {
     return
   }
 
-  const plan = planInstall(choice.harness, { workspace: args.workspace })
+  const plan = planInstall(choice.harness, { workspace: args.workspace, profile: args.profile })
   console.log(`识别：${choice.harness.label}（${choice.harness.id}）`)
   console.log(`适配器：${plan.adapter}`)
   console.log(`动作：${plan.note}`)

@@ -1,4 +1,5 @@
 // DSH 适配器：常驻 session/event，按工作区/线隔离。
+import os from 'node:os'
 import path from 'node:path'
 
 export const meta = {
@@ -8,14 +9,17 @@ export const meta = {
   entry: 'dsh-memory/index.js',
 }
 
-export function plan({ repoRoot, workspace = '' }) {
+export function plan({ repoRoot, home = os.homedir(), workspace = '', profile = 'desktop' }) {
+  if (!['desktop', 'web'].includes(profile)) throw new Error(`未知 DSH profile: ${profile}（可选 desktop / web）`)
+  const root = path.resolve(process.env.DSH_HOME || path.join(home, '.dsh'))
   return {
     harness: meta.id,
     adapter: path.join(repoRoot, 'dsh-memory'),
-    command: ['powershell', '-ExecutionPolicy', 'Bypass', '-File', path.join(repoRoot, 'dsh-memory', 'install.ps1'),
+    command: ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repoRoot, 'dsh-memory', 'install.ps1'),
+      '-Profile', profile,
       ...(workspace ? ['-Workspace', workspace] : [])],
     cwd: path.join(repoRoot, 'dsh-memory'),
-    note: '复制插件到 ~/.dsh/profiles/node_modules/dsh-memory；配置已存在时保留不动。装完要重启 DSH。',
-    verify: ['node', '~/.dsh/profiles/node_modules/dsh-memory/cli.mjs', 'health', '<工作区>'],
+    note: `更新 ${path.join(root, 'profiles', 'node_modules', 'dsh-memory')}，注册到 ${profile} profile，保留已有记忆配置。装完要重启 DSH。`,
+    verify: ['node', path.join(root, 'profiles', 'node_modules', 'dsh-memory', 'cli.mjs'), 'health', '<工作区>'],
   }
 }

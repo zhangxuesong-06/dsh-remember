@@ -12,7 +12,7 @@ const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-install-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  return { dir, env: { ...process.env, USERPROFILE: dir, HOME: dir, ZCODE_MARKET_HOME: path.join(dir, 'market') } }
+  return { dir, env: { ...process.env, USERPROFILE: dir, HOME: dir, DSH_HOME: '', DSH_MEMORY_HOME: '', ZCODE_MARKET_HOME: path.join(dir, 'market') } }
 }
 
 function run(binary, args, env) {
@@ -20,6 +20,46 @@ function run(binary, args, env) {
   assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout)
   return result.stdout
 }
+
+test('DSH 适配器识别桌面接线缺失，并修复 DSH_HOME 下选定的 profile', { skip: process.platform !== 'win32' }, (t) => {
+  const { dir, env } = fixture(t)
+  const dshHome = path.join(dir, 'custom dsh')
+  const desktop = path.join(dshHome, 'profiles', 'desktop', 'package.json')
+  const web = path.join(dshHome, 'profiles', 'web', 'package.json')
+  const installed = path.join(dshHome, 'profiles', 'node_modules', 'dsh-memory')
+  const memory = path.join(dir, 'selected ledger')
+  const config = path.join(memory, 'config.json')
+  const configText = '{"enabled":true,"workspaces":["synthetic-project"],"backfillOnMount":false}'
+  const webText = '{"dsh":{"profile":{"bundles":["dsh-memory"]}}}'
+  const desktopText = '{"dependencies":{"other":"1.0.0"},"dsh":{"profile":{"bundles":["existing"]}}}'
+  for (const [file, text] of [[desktop, desktopText], [web, webText], [config, configText]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, text)
+  }
+  const testEnv = { ...env, DSH_HOME: dshHome, DSH_MEMORY_HOME: memory }
+  run(process.execPath, ['agent-memory/tools/build-package.mjs', 'dsh', installed], testEnv)
+  const install = ['agent-memory/install.mjs', '--harness', 'dsh', '--profile', 'desktop']
+  const detect = () => JSON.parse(run(process.execPath, [...install, '--json'], testEnv)).choice.harness
+  const before = detect()
+  assert.equal(before.installed, true)
+  assert.deepEqual(before.profiles.map(({ id, registered, packageAvailable }) => [id, registered, packageAvailable]),
+    [['desktop', false, true], ['web', true, true]])
+  run(process.execPath, install, testEnv)
+  run(process.execPath, install, testEnv)
+  assert.deepEqual(json(desktop), {
+    dependencies: { other: '1.0.0' }, dsh: { profile: { bundles: ['existing', 'dsh-memory'] } },
+  })
+  assert.deepEqual(detect().profiles.map(({ id, registered, packageAvailable }) => [id, registered, packageAvailable]),
+    [['desktop', true, true], ['web', true, true]])
+  assert.equal(fs.readFileSync(web, 'utf8'), webText)
+  assert.equal(fs.readFileSync(config, 'utf8'), configText)
+  assert.equal(fs.existsSync(path.join(dshHome, 'dsh-memory')), false)
+  const repairedDesktop = fs.readFileSync(desktop, 'utf8')
+  fs.writeFileSync(web, desktopText)
+  run(process.execPath, ['agent-memory/install.mjs', '--harness', 'dsh', '--profile', 'web'], testEnv)
+  assert.deepEqual(json(web).dsh.profile.bundles, ['existing', 'dsh-memory'])
+  assert.equal(fs.readFileSync(desktop, 'utf8'), repairedDesktop)
+})
 
 test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t) => {
   const { dir, env } = fixture(t)
@@ -88,6 +128,47 @@ test('Windows DSH 安装复用发布清单，升级移除开发文件并保留�
   assert.deepEqual(json(path.join(profile, 'package.json')).dsh.profile.bundles, ['existing', 'dsh-memory'])
   assert.deepEqual(json(config), { workspaces: [], enabled: false })
   assert.equal(typeof (await import(pathToFileURL(path.join(installed, 'index.js')))).apply, 'function')
+})
+
+test('DSH 桌面通过 pnpm 登记依赖、幂等升级并在卸载时同步移除', {
+  skip: process.platform !== 'win32' || !process.env.DSH_TEST_PNPM_ENTRY,
+}, (t) => {
+  const { dir, env } = fixture(t)
+  const desktop = path.join(dir, '.dsh', 'profiles', 'desktop')
+  const manifest = path.join(desktop, 'package.json')
+  const lock = path.join(desktop, 'pnpm-lock.yaml')
+  const linked = path.join(desktop, 'node_modules', 'dsh-memory')
+  const shared = path.join(desktop, '..', 'node_modules', 'dsh-memory')
+  fs.mkdirSync(desktop, { recursive: true })
+  fs.writeFileSync(manifest, JSON.stringify({ name: 'dsh-profile-desktop', private: true,
+    dsh: { profile: { bundles: ['existing'] } } }))
+  fs.writeFileSync(path.join(desktop, 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: hoisted\nautoInstallPeers: false\n')
+  const testEnv = { ...env, DSH_PNPM_ENTRY: process.env.DSH_TEST_PNPM_ENTRY, PNPM_HOME: path.join(dir, 'pnpm') }
+  const install = ['agent-memory/install.mjs', '--harness', 'dsh', '--profile', 'desktop']
+  run(process.execPath, install, testEnv)
+  assert.equal(json(manifest).dependencies?.['dsh-memory'], 'link:../node_modules/dsh-memory')
+  assert.equal(fs.realpathSync(linked), fs.realpathSync(shared))
+  assert.match(fs.readFileSync(lock, 'utf8'), /dsh-memory:\r?\n\s+specifier: link:\.\.\/node_modules\/dsh-memory/)
+  const first = [manifest, lock].map(file => fs.readFileSync(file, 'utf8'))
+  run(process.execPath, install, testEnv)
+  assert.deepEqual([manifest, lock].map(file => fs.readFileSync(file, 'utf8')), first)
+  assert.equal(fs.realpathSync(linked), fs.realpathSync(shared))
+
+  const uninstall = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    path.join(repo, 'dsh-memory/uninstall.ps1'), '-Profile', 'desktop']
+  const aborted = spawnSync('powershell.exe', [...uninstall, '-PnpmEntry', path.join(dir, 'missing-pnpm.cjs')],
+    { cwd: repo, env: testEnv, encoding: 'utf8', windowsHide: true })
+  assert.equal(aborted.status, 1, aborted.error?.message)
+  assert.match(aborted.stderr, /missing-pnpm\.cjs/)
+  assert.deepEqual([manifest, lock].map(file => fs.readFileSync(file, 'utf8')), first)
+  assert.equal(fs.realpathSync(linked), fs.realpathSync(shared))
+
+  run('powershell.exe', uninstall, testEnv)
+  assert.equal(json(manifest).dependencies?.['dsh-memory'], undefined)
+  assert.deepEqual(json(manifest).dsh.profile.bundles, ['existing'])
+  assert.equal(fs.existsSync(linked), false)
+  assert.equal(fs.existsSync(shared), false)
+  assert.doesNotMatch(fs.readFileSync(lock, 'utf8'), /dsh-memory:/)
 })
 
 test('独立包构建保护已经存在的无关目录', (t) => {
