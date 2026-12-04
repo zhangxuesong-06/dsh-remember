@@ -20,7 +20,7 @@ function testLocation(tool, input, ws) {
 }
 
 export function createCapture(core, ws, { caseTests = false } = {}) {
-  const { append, appendTool, readAll, readTools, ROOT, journal } = core
+  const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
   const all = readAll()
   const known = new Map(all.filter((r) => r.eventKey).slice(-5000).map((r) => [r.eventKey, r]))
   const assistantSeen = new Map()
@@ -126,19 +126,20 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
       ...(testPath ? { testPath, testCommand: input.command } : {}),
       input: putBlob(ROOT, JSON.stringify(input)), files })
   }
-  function project(row) {
-    if (row.phase !== 'completed') return []
-    const out = []
+  function* artifacts(row) {
+    if (row.phase !== 'completed') return
     for (const file of row.files || []) {
       const { before, after } = file
-      if (before?.state === 'saved' && after.state === 'saved' && before.sha256 === after.sha256) continue
+      if (!after || (before?.state === 'saved' && after.state === 'saved' && before.sha256 === after.sha256)) continue
       if (after.state !== 'saved' && !(after.state === 'missing' && before?.state === 'saved')) continue
-      out.push(append({ who: 'system', kind: 'artifact', ws: row.ws, sid: row.sid, turnID: row.turnID, ts: row.ts,
+      yield { who: 'system', kind: 'artifact', ws: row.ws, sid: row.sid, turnID: row.turnID, ts: row.ts,
         text: `${after.state === 'missing' ? '删除' : '写入'} ${file.path}；工具 ${row.tool} 已完成；版本 ${after.sha256 || 'missing'}`,
         path: file.path, versions: file, source: { type: 'tool.observation', toolEventID: row.id, callID: row.callID },
-        eventKey: keyOf('artifact', row.id, file.path) }))
+        eventKey: keyOf('artifact', row.id, file.path) }
     }
-    return out
+  }
+  function project(row) {
+    for (const artifact of artifacts(row)) append(artifact)
   }
   function after(e) {
     const sid = e.sessionID, callID = e.id
@@ -165,11 +166,12 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     return row
   }
   function replay() {
-    let count = 0
-    for (const row of readTools()) count += project(row).length
-    for (const row of journal.rows('episodes.jsonl')) append({ ...row, id: undefined, eventKey: 'episode:' + row.id })
-    for (const row of core.readMarks()) append({ who: 'assistant', kind: 'note', text: row.text, ws: row.ws,
+    const records = readTools().flatMap(row => [...artifacts(row)])
+    const count = records.length
+    for (const row of journal.rows('episodes.jsonl')) records.push({ ...row, id: undefined, eventKey: 'episode:' + row.id })
+    for (const row of core.readMarks()) records.push({ who: 'assistant', kind: 'note', text: row.text, ws: row.ws,
       source: { markID: row.id }, eventKey: 'mark:' + (row.id || keyOf(row)) })
+    appendReplay(records)
     return count
   }
   function finish(sid, status = 'completed', turnID = latestTurn(sid)) {

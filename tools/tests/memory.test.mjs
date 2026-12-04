@@ -122,6 +122,64 @@ test('投影中断后从持久化结果恢复，不重复记产物；任务摘�
   assert.notEqual(core.trace('选择这个方案')[1]?.attribution, '我说的')
 })
 
+test('重放在同一次验账中补齐缺项并去重，保留另一个写入者已追加的原文', (context) => {
+  const realFile = path.join(root, 'artifact.txt')
+  fs.writeFileSync(realFile, 'synthetic file content')
+  const saved = snapshot(root, realFile)
+  assert.equal(saved.state, 'saved')
+  const capture = createCapture(core, root)
+  core.appendTool({ sid: 'synthetic', phase: 'completed', tool: 'write', files: [{ path: realFile }] })
+  for (let i = 1; i <= 3; i++) {
+    const result = { id: `historical-result-${i}`, sid: 'synthetic', phase: 'completed', tool: 'write', files: [
+      { path: path.join(root, `file-${i}.txt`), before: { state: 'missing' }, after: saved },
+    ] }
+    core.appendTool(result)
+    if (i === 2) core.appendTool(result)
+  }
+  core.journal.append('episodes.jsonl', { text: '任务摘要', kind: 'episode', ts: 1 })
+  core.journal.append('marks.jsonl', { text: '手工标记' })
+  core.journal.append('stream.jsonl', { id: 'from-another-writer', text: '重放前由另一写入者提交' })
+
+  const originalRead = fs.readFileSync
+  let scans = 0
+  const read = context.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === core.STREAM) scans++
+    return originalRead(...args)
+  })
+  assert.equal(capture.replay(), 4)
+  assert.equal(scans, 1)
+  const bytes = originalRead(core.STREAM)
+  const checkpoint = originalRead(path.join(root, 'integrity.json'))
+  scans = 0
+  assert.equal(capture.replay(), 4)
+  assert.equal(scans, 1)
+  read.mock.restore()
+
+  const rows = core.readAll()
+  assert.deepEqual(rows.map(row => row.seq), [1, 2, 3, 4, 5, 6])
+  assert.equal(rows[0].id, 'from-another-writer')
+  assert.deepEqual(rows.slice(1).map(row => row.kind), ['artifact', 'artifact', 'artifact', 'episode', 'note'])
+  assert.deepEqual(fs.readFileSync(core.STREAM), bytes)
+  assert.deepEqual(fs.readFileSync(path.join(root, 'integrity.json')), checkpoint)
+  assert.equal(core.verify().status, 'OK')
+})
+
+for (const state of ['modified prefix', 'uncheckpointed tail']) {
+  test(`重放遇到 ${state} 时停止补写且不修改现有字节`, () => {
+    core.append({ text: 'trusted text' })
+    core.journal.append('marks.jsonl', { text: 'missing projection' })
+    const original = fs.readFileSync(core.STREAM, 'utf8')
+    const changed = state === 'modified prefix' ? original.replace('trusted', 'changed')
+      : original + JSON.stringify({ text: 'uncheckpointed' }) + '\n'
+    fs.writeFileSync(core.STREAM, changed)
+    const checkpoint = fs.readFileSync(path.join(root, 'integrity.json'))
+    assert.throws(() => createCapture(core, root).replay(),
+      state === 'modified prefix' ? /Integrity failure/ : /Uncheckpointed tail/)
+    assert.equal(fs.readFileSync(core.STREAM, 'utf8'), changed)
+    assert.deepEqual(fs.readFileSync(path.join(root, 'integrity.json')), checkpoint)
+  })
+}
+
 for (const change of ['text', 'metadata', 'delete', 'reorder', 'tail', 'invalid']) {
   test(`检查点检测 ${change} 损坏；不接纳坏字节`, () => {
     core.append({ text: 'first', who: 'user' })

@@ -86,8 +86,14 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
     for (let i = 0; !finished() && i < 100; i++) await setTimeout(50)
     if (!finished()) throw new Error('Maintenance did not finish')
     const cache = path.join(root, 'runtime')
+    const bundles = fs.readdirSync(cache, { recursive: true, withFileTypes: true })
+    const cacheBytes = bundles.filter(item => item.isFile()).reduce((total, item) => {
+      const text = fs.readFileSync(path.join(item.parentPath, item.name), 'utf8')
+      return total + Buffer.byteLength(text.replace(/\\r?\\n/g, '\\r\\n'))
+    }, 0)
     console.log(JSON.stringify({
       maintenance: JSON.parse(fs.readFileSync(file, 'utf8')),
+      cacheBytes,
       cacheFiles: fs.readdirSync(cache, { recursive: true }).map(name => path.basename(name)),
     }))
     await cleanup?.()
@@ -101,6 +107,8 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
   assert.ok(!result.cacheFiles.includes('mem-core.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-journal.mjs'))
   assert.ok(result.cacheFiles.includes('mem-runtime.mjs'))
+  const baselineBytes = 87_469 // ccfde0f, CRLF runtime bytes
+  assert.ok(result.cacheBytes - baselineBytes <= 32 * 1024, `OpenCode runtime growth: ${result.cacheBytes - baselineBytes} B`)
 })
 
 test('Windows DSH 安装复用发布清单，升级移除开发文件并保留现有配置', { skip: process.platform !== 'win32' }, async (t) => {

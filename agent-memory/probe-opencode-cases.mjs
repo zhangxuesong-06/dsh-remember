@@ -527,9 +527,23 @@ test('${testName}', () => {
     ])
     assert.deepEqual(afterWrite, [undefined, undefined, undefined], 'Skip a first hint after a write')
     assert.equal(fs.readFileSync(path.join(cwd, marker), 'utf8'), 'synthetic early write\n')
+    assert.equal(runCaseSync(source).state, 'ready')
+    const { hints: directRead } = await session('导出断了再点别多一份', [['read', { path: testPath }]])
+    const readEvent = records('tools').findLast(row => row.tool === 'read' && row.phase === 'completed')
+    const readOutput = JSON.parse(readBlob(ledger, readEvent.output.sha256).toString('utf8'))
+    assert.ok(JSON.stringify(readOutput).includes(testName), 'Direct read must expose the test name')
+    assert.equal(runCaseSync(source).state, 'ready')
+    const { hints: shellFirst } = await session('导出断了再点别多一份', [['shell', args], inspect[0]])
+    assert.deepEqual(shellFirst, [undefined, undefined, undefined], 'A shell call before discovery closes the first-hint window')
+    assert.equal(runCaseSync(source).state, 'ready')
+    env.MEMORY_CASE_RECALL = 'manual'
+    const { hints: manual } = await session('导出断了再点别多一份', [inspect[0]])
+    assert.deepEqual(manual, [undefined, undefined], 'Manual mode never emits an automatic case hint')
     assert.ok(records('stream').every(row => !row.text?.includes('<memory-case>')))
     console.log(JSON.stringify({ shellExits: [1, 0], hintBytes: Buffer.byteLength(hints[1]), receivedBeforeWrite: true,
-      compactions: compact ? 2 : 0, silentAfterWrite: true, exactEvidence: true, canonicalHistoryClean: true }))
+      compactions: compact ? 2 : 0, silentAfterWrite: true,
+      readOutputShape: readOutput.output?.type, hintedAfterDirectRead: directRead.some(Boolean),
+      silentAfterShell: true, silentInManual: true, exactEvidence: true, canonicalHistoryClean: true }))
   }
 } catch (error) {
   probeFailed = true

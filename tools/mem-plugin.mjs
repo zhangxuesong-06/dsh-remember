@@ -62,11 +62,6 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     const value = await ctx.session.context({ sessionID: sid })
     const rows = Array.isArray(value) ? value : value?.data || []
     const s = state(sid)
-    if (!s.captureShape) {
-      s.captureShape = true
-      const parts = rows.filter((r) => r.type === 'assistant').flatMap((r) => r.content || []).filter((p) => p.type === 'text')
-      core.diag(`capture shape ${JSON.stringify({ messages: rows.length, textParts: parts.length, sample: parts.slice(0, 2).map((p) => ({ keys: Object.keys(p), textType: typeof p.text, textLength: p.text?.length })) })}`)
-    }
     capture.messages(sid, rows)
     const user = [...rows].reverse().find((r) => r.type === 'user')
     if (user) s.cue = user.text

@@ -1,7 +1,18 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
-export function withMutableState({ root, append, rows, locked, atomicWrite }) {
+export function withMutableState({ root, append, writeChecked, rows, locked, atomicWrite }) {
+  function appendStreamBatch(values) {
+    if (!values.length) return
+    writeChecked('stream.jsonl', (rows, add) => {
+      const known = new Set(rows.map(row => row.eventKey))
+      for (const value of values) {
+        if (value.eventKey && known.has(value.eventKey)) continue
+        known.add(value.eventKey)
+        add(value, value.eventKey)
+      }
+    })
+  }
   function updateJson(name, update) {
     if (!['pins.json', 'aliases.json', 'methods.json'].includes(name)) throw new Error('Unknown mutable state')
     return locked(() => {
@@ -12,5 +23,5 @@ export function withMutableState({ root, append, rows, locked, atomicWrite }) {
       return next
     })
   }
-  return { root, append, rows, updateJson }
+  return { root, append, appendStreamBatch, rows, updateJson }
 }

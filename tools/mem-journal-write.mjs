@@ -98,44 +98,58 @@ export function openJournal(root) {
     }
     return { ...data, problems, pending: saved ? data.bytes.length > saved.bytes : data.bytes.length > 0 }
   }
-  function append(name, value, { dedupeKey = null, beforeAppend } = {}) {
+  function writeChecked(name, prepare) {
     if (!FILES.includes(name)) throw new Error('Unknown journal')
-    return locked(() => {
+    locked(() => {
       const state = readCheckpoint()
       const old = state.files[name]
       const d = inspect(name, old)
       if (d.problems.length) throw new Error(`Integrity failure in ${name}: ${d.problems[0].reason}`)
       // Do not silently bless a complete/partial tail left by an interrupted writer.
       if (old && d.pending) throw new Error(`Uncheckpointed tail in ${name}; run verify and sync explicitly`)
-      if (dedupeKey) {
-        const prior = d.rows.find((r) => r.eventKey === dedupeKey)
-        if (prior) return prior
-      }
-      beforeAppend?.(d.rows)
-      const row = { ...value, id: value.id || randomUUID(), ts: value.ts ?? Date.now() }
-      if (name === 'stream.jsonl') row.seq = d.rows.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0) + 1
-      if (dedupeKey) row.eventKey = dedupeKey
-      if (typeof row.text === 'string') row.hash = sha256(row.text)
+      let seq
+      const rows = []
+      prepare(d.rows, (value, dedupeKey) => {
+        const row = { ...value, id: value.id || randomUUID(), ts: value.ts ?? Date.now() }
+        if (name === 'stream.jsonl') {
+          seq ??= d.rows.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0)
+          row.seq = ++seq
+        }
+        if (dedupeKey) row.eventKey = dedupeKey
+        if (typeof row.text === 'string') row.hash = sha256(row.text)
+        rows.push(row)
+        return row
+      })
+      if (!rows.length) return
+      const separator = d.bytes.length && d.bytes[d.bytes.length - 1] !== 10 ? '\n' : ''
+      const tail = Buffer.from(separator + rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8')
       // Enroll legacy data before the first append. Baseline is not a historical guarantee.
       if (!old) {
         state.files[name] = { bytes: d.bytes.length, sha256: sha256(d.bytes), records: d.rows.length, baselineAt: new Date().toISOString() }
         atomicWrite(checkpoint, state)
       }
-      const separator = d.bytes.length && d.bytes[d.bytes.length - 1] !== 10 ? '\n' : ''
-      const line = Buffer.from(separator + JSON.stringify(row) + '\n', 'utf8')
       const file = path.join(root, name)
       const fd = fs.openSync(file, 'a', 0o600)
       let stat
-      try { fs.writeFileSync(fd, line); fs.fsyncSync(fd); stat = fs.fstatSync(fd) } finally { fs.closeSync(fd) }
-      const bytes = Buffer.concat([d.bytes, line])
-      state.files[name] = { bytes: bytes.length, sha256: sha256(bytes), records: d.rows.length + 1,
+      try { fs.writeFileSync(fd, tail); fs.fsyncSync(fd); stat = fs.fstatSync(fd) } finally { fs.closeSync(fd) }
+      const hash = createHash('sha256').update(d.bytes).update(tail).digest('hex')
+      state.files[name] = { bytes: d.bytes.length + tail.length, sha256: hash, records: d.rows.length + rows.length,
         ...(name === 'tools.jsonl' ? { previousSha256: state.files[name].sha256 } : {}),
         ...stamp(stat),
         baselineAt: state.files[name]?.baselineAt || new Date().toISOString() }
       atomicWrite(checkpoint, state)
-      return row
     })
   }
-  return { root, checkpoint, readCheckpoint, atomicWrite, locked, inspect, append,
+  function append(name, value, { dedupeKey = null, beforeAppend } = {}) {
+    let saved
+    writeChecked(name, (rows, add) => {
+      if (dedupeKey) saved = rows.find(row => row.eventKey === dedupeKey)
+      if (saved) return
+      beforeAppend?.(rows)
+      saved = add(value, dedupeKey)
+    })
+    return saved
+  }
+  return { root, checkpoint, readCheckpoint, atomicWrite, locked, inspect, append, writeChecked,
     rows: (name) => scanFile(path.join(root, name)).rows }
 }

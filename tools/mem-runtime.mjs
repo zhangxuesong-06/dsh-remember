@@ -49,35 +49,29 @@ export function diag(msg) {
 const fileStamp = (file) => {
   try { const s = fs.statSync(file); return `${s.size}:${s.mtimeMs}` } catch { return '' }
 }
-let _rowsCache = { stream: '', rows: null, marks: '', marksRows: null, tools: '', toolsRows: null }
-
-export function readAll() {
-  const stamp = fileStamp(STREAM)
-  if (_rowsCache.stream === stamp && _rowsCache.rows) return _rowsCache.rows
-  const rows = journal.rows('stream.jsonl')
-  _rowsCache.stream = stamp
-  _rowsCache.rows = rows
+const rowCache = new Map()
+function readRows(name) {
+  const stamp = fileStamp(path.join(ROOT, name))
+  const cached = rowCache.get(name)
+  if (cached?.stamp === stamp) return cached.rows
+  const rows = journal.rows(name)
+  rowCache.set(name, { stamp, rows })
   return rows
 }
 
-export function readMarks() {
-  const stamp = fileStamp(MARKS)
-  if (_rowsCache.marks === stamp && _rowsCache.marksRows) return _rowsCache.marksRows
-  const rows = journal.rows('marks.jsonl')
-  _rowsCache.marks = stamp
-  _rowsCache.marksRows = rows
-  return rows
-}
+export const readAll = () => readRows('stream.jsonl')
+export const readMarks = () => readRows('marks.jsonl')
+export const readTools = () => readRows('tools.jsonl')
 
 export function readPins() {
   try { return JSON.parse(fs.readFileSync(PINS, 'utf8')) } catch { return {} }
 }
 
-export function append(rec) {
+function streamRow(rec) {
   const text = String(rec.text || '')
   if (!text.trim()) return null
   // 去重依据来源事件，不再按开头 200 字吞掉不同的消息。
-  const row = {
+  return {
     ...rec,
     ts: rec.ts ?? Date.now(),
     who: rec.who || 'user',
@@ -86,7 +80,15 @@ export function append(rec) {
     sid: rec.sid || '',
     text,
   }
-  return journal.append('stream.jsonl', row, { dedupeKey: rec.eventKey })
+}
+
+export function append(rec) {
+  const row = streamRow(rec)
+  return row && journal.append('stream.jsonl', row, { dedupeKey: row.eventKey })
+}
+
+export function appendReplay(records) {
+  journal.appendStreamBatch(records.map(streamRow).filter(Boolean))
 }
 
 export function mark(text, key = null, ws = '') {
@@ -118,32 +120,11 @@ function recency(ts, now = Date.now(), params = {}) {
   return floor + (1 - floor) * Math.pow(1 + days / t0, -alpha)
 }
 
-function buildPostingIndex(list) {
-  const post = new Map()
-  const dl = []
-  let total = 0
-  list.forEach((d, i) => {
-    const t = tok(d.text)
-    dl.push(t.length); total += t.length
-    const tf = new Map()
-    for (const x of t) tf.set(x, (tf.get(x) || 0) + 1)
-    for (const [k, v] of tf) {
-      let a = post.get(k); if (!a) { a = []; post.set(k, a) }
-      a.push(i, v)
-    }
-  })
-  return { post, dl, total, docs: list, docsLen: list.length }
-}
-
-function extendPostingIndex(cache, docs) {
-  if (!cache || !cache.post || docs.length < cache.docsLen) return null
-  // 只接受“尾部追加”：旧前缀的 id 必须完全没变；否则重建。
-  for (let i = 0; i < cache.docsLen; i++) {
-    if ((cache.docs[i] && cache.docs[i].id) !== (docs[i] && docs[i].id)) return null
-  }
+function buildPostingIndex(docs, cache = { post: new Map(), dl: [], total: 0, docsLen: 0 }) {
   for (let i = cache.docsLen; i < docs.length; i++) {
     const t = tok(docs[i].text)
-    cache.dl.push(t.length); cache.total += t.length
+    cache.dl.push(t.length)
+    cache.total += t.length
     const tf = new Map()
     for (const x of t) tf.set(x, (tf.get(x) || 0) + 1)
     for (const [k, v] of tf) {
@@ -154,6 +135,15 @@ function extendPostingIndex(cache, docs) {
   cache.docs = docs
   cache.docsLen = docs.length
   return cache
+}
+
+function extendPostingIndex(cache, docs) {
+  if (!cache || !cache.post || docs.length < cache.docsLen) return null
+  // 只接受“尾部追加”：旧前缀的 id 必须完全没变；否则重建。
+  for (let i = 0; i < cache.docsLen; i++) {
+    if ((cache.docs[i] && cache.docs[i].id) !== (docs[i] && docs[i].id)) return null
+  }
+  return buildPostingIndex(docs, cache)
 }
 let _docIndexCache = { stamp: '', post: null, dl: null, total: 0, docs: null, docsLen: 0 }
 
@@ -318,15 +308,6 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
 // 和 stream.jsonl 分开：这边是冷的，不进检索，只留给以后聚合和按字查。
 export function appendTool(rec) {
   return journal.append('tools.jsonl', rec, { dedupeKey: rec.eventKey })
-}
-
-export function readTools() {
-  const stamp = fileStamp(TOOLS)
-  if (_rowsCache.tools === stamp && _rowsCache.toolsRows) return _rowsCache.toolsRows
-  const rows = journal.rows('tools.jsonl')
-  _rowsCache.tools = stamp
-  _rowsCache.toolsRows = rows
-  return rows
 }
 
 export const evidence = (hash) => readBlob(ROOT, hash)
