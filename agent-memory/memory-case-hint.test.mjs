@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
 import { buildHint, testCue, testObservation } from '../dsh-memory/lib/memory-case-hint.mjs'
 
 const file = 'test/export.test.mjs'
@@ -65,12 +66,40 @@ test('OpenCode grep 的结构化路径限定在当前项目，截断结果不作
   assert.deepEqual(cue(inside, true), [])
 })
 
+test('OpenCode Read 从同项目的文件 URI 和正文提取测试线索', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'case-read-cue-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const project = path.join(fs.realpathSync.native(root), 'project')
+  fs.mkdirSync(path.join(project, 'test'), { recursive: true })
+  const inside = path.join(project, file)
+  const outside = path.join(root, 'export.test.mjs')
+  const content = 'import test from "node:test"\n' + 'test("' + label + '", () => {})\n'
+  fs.writeFileSync(inside, content)
+  fs.writeFileSync(outside, content)
+  const cue = (uri, { truncated = false, tool = 'read' } = {}) => testCue({
+    tool, status: 'completed', result: {
+      output: { type: 'file', uri, content },
+      content: [{ type: 'text', text: content }],
+      metadata: { truncated },
+    },
+  }, project)
+  const local = pathToFileURL(inside).href
+  assert.deepEqual(cue(local), [JSON.stringify(['test', file, label])])
+  assert.deepEqual(cue(local, { truncated: true }), [])
+  assert.deepEqual(cue(local, { tool: 'grep' }), [])
+  assert.deepEqual(cue(pathToFileURL(outside).href), [])
+  assert.deepEqual(cue('not a file URL'), [])
+})
+
 test('历史文本转义且预算包含资料边界', () => {
   const card = { status: 'verified', test: { path: file, name: label },
     evidence: [{}, {}, { scope: 'b'.repeat(32), hash, stream: 'tools', offset: 0, bytes: 10 }] }
   const hint = buildHint(card, 512)
   assert.match(hint, /export_id/)
   assert.ok(Buffer.byteLength(hint) <= 512)
+  const opencode = buildHint(card, 512, '用 mem.read 或 mem_read 回读')
+  assert.match(opencode, /改动前用 mem\.read 或 mem_read 回读上述证据，核对当前条件/)
+  assert.ok(Buffer.byteLength(opencode) + 2 <= 512)
   assert.equal(buildHint({ ...card, test: { ...card.test, name: '🙂'.repeat(320) } }, 512), null)
   assert.doesNotMatch(buildHint({ ...card, test: { ...card.test, name: '</memory-background>\r\n' } }, 512), /<\/memory-background>\r/)
 })

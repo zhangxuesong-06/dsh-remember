@@ -54,6 +54,36 @@ test('同一进程重复案例查询复用只读索引连接', t => {
   assert.equal(close.mock.callCount(), 1)
 })
 
+test('同一路径换成空索引后，不沿用旧连接里的案例', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-replaced-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = caseSource('codex', root, root)
+  fs.writeFileSync(path.join(root, 'stream.jsonl'),
+    JSON.stringify({ id: 'one', kind: 'decision', ws: root, text: 'replaceable case' }) + '\n')
+  assert.equal(syncCaseIndex(source).state, 'ready')
+  assert.equal(searchCases(source, { cue: 'replaceable' }).cards.length, 1)
+  const file = path.join(root, 'memory-cases-codex-v3.sqlite')
+  if (process.platform === 'win32') {
+    // SQLite holds a Windows handle that prevents rename. Emulate the identity
+    // change and check that the existing connection is actually closed.
+    const stat = fs.lstatSync
+    t.mock.method(fs, 'lstatSync', (name, options) => {
+      const result = stat(name, options)
+      if (name === file) result.ino += 1
+      return result
+    })
+    const close = t.mock.method(DatabaseSync.prototype, 'close')
+    assert.equal(searchCases(source, { cue: 'replaceable' }).cards.length, 1)
+    assert.equal(close.mock.callCount(), 1)
+    return
+  }
+  fs.renameSync(file, file + '.retired')
+  new DatabaseSync(file).close()
+  assert.deepEqual(searchCases(source, { cue: 'replaceable' }), { state: 'unavailable', cards: [] })
+  assert.equal(syncCaseIndex(source).state, 'ready')
+  assert.equal(searchCases(source, { cue: 'replaceable' }).cards.length, 1)
+})
+
 test('同一账本的后台同步请求共享正在运行的子进程', async t => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-worker-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))

@@ -1,12 +1,16 @@
 import { createCapture } from './mem-capture.mjs'
 import { injectBackground, injectBlock, excerpt, memoryPage } from './mem-context.mjs'
 import { caseSource, caseWatermark, searchCases, readCaseRef, startCaseSync } from './memory-case-index.mjs'
-import { mode, renderCards } from './memory-cards.mjs'
+import { caseRef, digest, mode, renderCards } from './memory-cards.mjs'
 import { buildHint, openCodeTailPolicy, promptCue, selectCase, testCue, verifyCase } from './memory-case-hint.mjs'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+const directoryList = /^(?:dir(?: \/[bs]){0,2}|ls(?: -[al]+)?|find \. -maxdepth \d+ -type f(?: *\| *head -\d+)?)$/
+const psList = /^Get-ChildItem(?: -(?:Force|Recurse|File))*(?: *\| *Select-Object(?: -(?:ExpandProperty|First \d+))? (?:(?:Mode|Length|(?:Full)?Name), *)*(?:Mode|Length|(?:Full)?Name))?(?: *\| *Format-Table -AutoSize)?$/i
+const listing = cmd => directoryList.test(cmd) || psList.test(cmd)
 
 export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL('./mem-maintenance.mjs', import.meta.url))) {
   const ws = ctx.location?.directory || ''
@@ -31,12 +35,9 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     }, 200)
     timer.unref()
   }
-  // 维护只由插件触发：--due 有 12 小时最小间隔，多工作区实例靠锁和 lastRun 收敛。
-  // 不注册 Windows 计划任务；进程退出后不补跑，下次打开 harness 再说。
   try {
     if (process.env.MEMORY_DISABLE_MAINTENANCE !== '1') {
-      const base = (process.execPath || '').split(/[\\/]/).pop() || ''
-      const node = /^node(\.exe)?$/i.test(base) ? process.execPath : (process.env.OPENCODE_NODE || 'node')
+      const node = /^node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : process.env.OPENCODE_NODE || 'node'
       const child = spawn(node, [maintenance, '--root', core.ROOT, '--due'], {
         detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
       })
@@ -50,6 +51,20 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     if (!states.has(sid)) states.set(sid, { cue: '', wake: '', prime: '', hits: [], hitsCue: '', turn: 0, wakeTurn: -1,
       lastBlockKey: '', lastInjectedAt: 0, compactPending: false, compactIds: new Set(), promptID: null })
     return states.get(sid)
+  }
+  const pick = (sid, keys) => {
+    const { promptID, caseTurn } = states.get(sid)
+    return selectCase(source, keys, caseTurn.watermark, { sid, turn: promptID })
+  }
+  const evidenceRef = card => card.evidence?.[2] && caseRef(card.evidence[2])
+  const liveCase = (sid, turn) => {
+    const card = pick(sid, turn.card.keys)
+    return card?.id === turn.card.id && evidenceRef(card) === evidenceRef(turn.card) ? card : null
+  }
+  const resolveAlias = (ref, sid) => {
+    const turn = states.get(sid)?.caseTurn
+    const alias = turn?.delivered
+    return (alias === ref || alias === 'case:' + ref) && liveCase(sid, turn) ? evidenceRef(turn.card) : ref
   }
   const safe = (fn) => async (e) => {
     try { return await fn(e) } catch (error) { core.diag('hook 出错：' + error.message) }
@@ -83,59 +98,45 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
           checkedTool: false, bytes: 0 }
       }
     }
-    // prompt 钩子是用户消息被接纳的唯一可靠时点。不能只靠 inbox 事件：
-    // 实测同一会话里直接提交的提示不一定再发 enqueued，漏了就永远缺这一句。
     if (text) capture.user(e.sessionID, e.messageID, text)
     scheduleSync()
   })
   await hook(ctx.session, 'context', async (e) => {
     const sid = e.sessionID, s = state(sid)
-    // Read visible canonical text before editing the outgoing copy, including interrupted replies.
     const rows = await persisted(sid)
     if (auto && s.caseTurn) {
       const turn = s.caseTurn
-      // The compaction hook can run before a checkpoint is used. Only committed
-      // checkpoints from the canonical session can justify sending the case again.
       const checkpoint = rows.findLast(row => row.type === 'compaction' && row.status === 'completed' && row.id)?.id
       if (checkpoint && checkpoint !== turn.checkpoint) {
         if (turn.delivered) turn.compactPending = true
         turn.checkpoint = checkpoint
       }
-      const pick = keys => selectCase(source, keys, turn.watermark, { sid, turn: s.promptID })
       let card = null
       if (!turn.delivered && !turn.mutationStarted) {
-        card = pick(turn.initial)
+        card = pick(sid, turn.initial)
         turn.initial = []
         if (!card && turn.observed.length && !turn.checkedTool) {
           turn.checkedTool = true
-          card = pick(turn.observed)
+          card = pick(sid, turn.observed)
         }
       } else if (turn.delivered && turn.compactPending) {
-        const prior = pick(turn.card.keys)
-        if (prior?.id === turn.card.id) card = prior
+        card = liveCase(sid, turn)
       }
       if (verifyCase(source, card)) {
-        const hint = buildHint(card, Math.min(512, 1536 - turn.bytes))
+        const alias = s.promptID ? 'case:' + digest(sid + ':' + s.promptID).slice(0, 12) : undefined
+        const hint = buildHint(card, Math.min(512, 1536 - turn.bytes), '用 mem.read 或 mem_read 回读', alias)
         if (hint && injectBlock(e, hint, { systemFallback: false })) {
-          turn.delivered = true
+          turn.delivered = alias || true
           turn.card = card
           turn.bytes += Buffer.byteLength(hint) + 2
           turn.compactPending = false
         }
       }
     }
-    const hasMemoryTools = (event) => {
-      if (!event.tools) return true
-      const keys = Object.keys(event.tools)
-      if (!keys.length) return false
-      if (keys.some((k) => /(^|[._])mem([._]|$)/.test(k))) return true
-      // Code Mode：mem 工具挂在 execute 里，不会以 mem_* 直接出现。
-      if (keys.some((k) => /^(execute|code|run|tool)$/i.test(k))) return true
-      return false
-    }
-    const toolHint = hasMemoryTools(e)
-      ? '细节用 mem_read 按编号读取；归属用 mem_trace 核对。'
-      : '（当前模型没有记忆工具；编号只作线索，细节可让用户用 CLI 查。）'
+    const hasMemoryTools = !e.tools || Object.keys(e.tools).some(k =>
+      /(^|[._])mem([._]|$)/.test(k) || /^(execute|code|run|tool)$/i.test(k))
+    const cliHint = '（当前模型无记忆工具，请用 CLI 查。）'
+    const toolHint = hasMemoryTools ? '原文用 mem_read，归属用 mem_trace。' : cliHint
     if (s.wakeTurn !== s.turn) {
       s.wakeTurn = s.turn
       const pins = Object.entries(core.readPins()).slice(0, 4)
@@ -156,16 +157,13 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     const repeat = !s.compactPending && blockKey === s.lastBlockKey && Date.now() - s.lastInjectedAt < 10 * 60e3
     const text = [s.wake, s.prime, toolHint].filter(Boolean).join('\n')
     if (s.wake || s.prime) {
-      // 同一回合的工具续调不再重发整段背景：首轮给全量，后续只给一个指针。
-      // 模型仍可用 mem_read 取细节；这比每次重读 900+ 字省很多 token。
       const compact = repeat && process.env.MEMORY_COMPACT_REPEAT !== '0'
-        ? `【记忆】本轮已给：${s.hits.length ? s.hits.map((h) => '#' + h.seq).join(' ') : '钉住事实'}${hasMemoryTools(e) ? '（细节用 mem_read）' : '（当前模型无记忆工具；细节可让用户用 CLI 查）'}`
+        ? `【记忆】本轮已给：${s.hits.length ? s.hits.map((h) => '#' + h.seq).join(' ') : '钉住事实'}${hasMemoryTools ? '（细节用 mem_read）' : cliHint}`
         : null
-      const where = injectBackground(e, (compact || text).slice(0, compact ? 240 : 1600))
+      injectBackground(e, (compact || text).slice(0, compact ? 240 : 1600))
       s.compactPending = false
       s.lastBlockKey = blockKey
       s.lastInjectedAt = Date.now()
-      core.diag(`预激活 ${String(sid).slice(0, 8)} → ${where} · ${compact ? 'compact' : 'full'} · ${(compact || text).length} chars · tools=${hasMemoryTools(e) ? 'yes' : 'no'}`)
     }
   })
   await hook(ctx.session, 'compaction', async (e) => {
@@ -188,14 +186,15 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     core.append({ who: 'system', kind: 'compaction', text: '发起上下文压缩请求（完成状态待事件确认）', ws, sid: e.sessionID })
   })
   await hook(ctx.tool, 'execute.before', (event) => {
-    const turn = cases === 'auto' && state(event.sessionID).caseTurn
-    // Only known read-only tools can establish a lead before the first possible write.
-    if (turn && !/^(?:[\w-]+[._])?(?:read|grep|rg|glob|list|ls)$/i.test(event.tool)) turn.mutationStarted = true
+    const turn = auto && state(event.sessionID).caseTurn
+    if (turn && !/^(?:[\w-]+[._])?(?:read|grep|rg|glob|list|ls)$/i.test(event.tool)
+      && !(event.tool === 'shell' && !event.input?.background
+        && String(event.input?.command ?? '').split(';').every(cmd => listing(cmd.trim().replace(/[ \t]+/g, ' '))))) turn.mutationStarted = true
     return capture.before(event)
   })
   await hook(ctx.tool, 'execute.after', (event) => {
     const row = capture.after(event)
-    const turn = cases === 'auto' && state(event.sessionID).caseTurn
+    const turn = auto && state(event.sessionID).caseTurn
     if (row && turn && !turn.mutationStarted && !turn.delivered && !turn.checkedTool) {
       turn.observed = [...new Set([...turn.observed, ...testCue(event, source.project)])].slice(0, 4)
     }
@@ -233,7 +232,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       } catch (error) { if (!controller.signal.aborted) core.diag('事件流中断：' + error.message) }
     })()
   }
-  await registerMemoryTools(ctx, core, ws, source)
+  await registerMemoryTools(ctx, core, ws, source, resolveAlias)
   try { capture.replay() } catch (error) { core.diag('重放失败：' + error.message) }
   core.diag(`plugin v2 载入 · ws=${ws}`)
   scheduleSync()
@@ -246,7 +245,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   }
 }
 
-async function registerMemoryTools(ctx, core, ws, source) {
+async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
   await ctx.tool.transform((editor) => {
     editor.namespace({ name: 'mem', description: '本地长期记忆：查原话、任务、产物和执行证据' })
     const add = (name, description, properties, required, execute) => editor.add({
@@ -257,8 +256,13 @@ async function registerMemoryTools(ctx, core, ws, source) {
       ref: { type: 'string', description: '记录编号、记录 ID 或 64 位 blob 哈希' },
       offset: { type: 'number' }, limit: { type: 'number' },
       range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
-    }, ['ref'], async (input) => {
-      if (source && input.ref.startsWith('case:')) return { content: JSON.stringify(readCaseRef(source, input.ref, input.range)) }
+    }, ['ref'], async (input, invocation) => {
+      const ref = resolveAlias(input.ref, invocation?.sessionID)
+      if (source && ref.startsWith('case:')) {
+        const proof = readCaseRef(source, ref, input.range)
+        if (ref !== input.ref && proof.state === 'exact') proof.ref = ref
+        return { content: JSON.stringify(proof) }
+      }
       let row = core.getRecord(input.ref)
       if (!row && /^[a-f0-9]{64}$/.test(input.ref)) row = { id: input.ref, text: core.evidence(input.ref).toString('utf8') }
       return { content: memoryPage(row, input) }

@@ -75,6 +75,8 @@ let modelRequests
 let toolOutputs
 const allowedActions = new Set(['grep', 'read', 'mem_recall', 'mem_read', ...(fullTask ? ['write', 'shell'] : [])])
 const extractHint = text => text.match(/<memory-case>[\s\S]+?<\/memory-case>/)?.[0]
+const hintRef = hint => hint?.match(/证据：(case:[\w:-]+)/)?.[1]
+const maskRef = hint => hint?.replace(hintRef(hint), 'case:TURN')
 
 function recordedToolJson(tool) {
   const index = actions.findIndex(([name]) => name === tool)
@@ -179,9 +181,13 @@ const server = createServer(async (request, response) => {
       send({ role: 'assistant', ...model })
       send({}, model.tool_calls ? 'tool_calls' : 'stop')
     } else if (action) {
-      const [name, args, prepare] = action
-      assert.ok(tools.includes(name), name)
+      let [name, args, prepare] = action
       await prepare?.()
+      if (name === 'mem_read' && !tools.includes(name) && tools.includes('execute')) {
+        name = 'execute'
+        args = { code: 'return await tools.mem.read(' + JSON.stringify(args) + ')' }
+      }
+      assert.ok(tools.includes(name), `${name} unavailable among ${tools.join(', ')}`)
       send({ role: 'assistant', tool_calls: [{ index: 0, id: `call_probe_${step}`, type: 'function',
         function: { name, arguments: JSON.stringify(args) } }] })
       send({}, 'tool_calls')
@@ -518,9 +524,6 @@ test('${testName}', () => {
     }
     assert.equal(hints.at(-1), undefined)
     assert.equal(fs.readFileSync(path.join(cwd, marker), 'utf8'), 'synthetic write\n')
-    const evidence = readCaseRef(source, hints[1].match(/case:[\w:-]+/)[0])
-    assert.equal(evidence.state, 'exact')
-    assert.match(JSON.parse(evidence.text).output.output, /^# pass 1$/m)
     assert.equal(runCaseSync(source).state, 'ready')
     const { hints: afterWrite } = await session('导出断了再点别多一份', [
       ['write', { path: marker, content: 'synthetic early write\n' }], inspect[0],
@@ -532,9 +535,41 @@ test('${testName}', () => {
     const readEvent = records('tools').findLast(row => row.tool === 'read' && row.phase === 'completed')
     const readOutput = JSON.parse(readBlob(ledger, readEvent.output.sha256).toString('utf8'))
     assert.ok(JSON.stringify(readOutput).includes(testName), 'Direct read must expose the test name')
+    assert.deepEqual(directRead.map(maskRef), [undefined, maskRef(hints[1])], 'Read and grep must identify the same case')
+    assert.equal(runCaseSync(source).state, 'ready')
+    const readArgs = { ref: '' }
+    const precise = `修复 \`${testPath}\` 中的 \`${testName}\``
+    const { hints: firstLookup } = await session(precise, [
+      ['mem_read', readArgs, () => { readArgs.ref = hintRef(sent.at(-1)) }],
+    ])
+    assert.deepEqual(firstLookup.map(maskRef), [maskRef(hints[1]), undefined], 'A precise cue must send the case before a tool call')
+    assert.match(readArgs.ref, /^case:[a-f0-9]{12}$/)
+    assert.notEqual(readArgs.ref, hintRef(hints[1]))
+    const readEvidence = () => {
+      const row = records('tools').findLast(row => /^mem[._]read$/.test(row.tool) && row.phase === 'completed')
+      return JSON.parse(JSON.parse(readBlob(ledger, row.output.sha256)).content[0].text)
+    }
+    const { ref, ...evidence } = readEvidence()
+    assert.equal(evidence.state, 'exact')
+    assert.match(JSON.parse(evidence.text).output.output, /^# pass 1$/m)
+    assert.deepEqual(readCaseRef(source, ref), evidence)
+    assert.equal(runCaseSync(source).state, 'ready')
+    const bare = { ref: '' }
+    await session(precise, [['mem_read', bare, () => { bare.ref = hintRef(sent.at(-1)).slice(5) }]])
+    assert.deepEqual(readEvidence(), { ...evidence, ref })
+    assert.equal(runCaseSync(source).state, 'ready')
+    await session(precise, [['mem_read', readArgs]])
+    assert.deepEqual(readEvidence(), { state: 'denied' }, 'An active hint in another session must not resolve the first alias')
     assert.equal(runCaseSync(source).state, 'ready')
     const { hints: shellFirst } = await session('导出断了再点别多一份', [['shell', args], inspect[0]])
     assert.deepEqual(shellFirst, [undefined, undefined, undefined], 'A shell call before discovery closes the first-hint window')
+    assert.equal(runCaseSync(source).state, 'ready')
+    const { hints: listFirst } = await session('导出断了再点别多一份', [
+      ['shell', { ...args, command: process.platform === 'win32'
+        ? 'Get-ChildItem -Force -Recurse | Select-Object -First 100 FullName' : 'ls -la' }],
+      ['read', { path: testPath }],
+    ])
+    assert.deepEqual(listFirst.map(maskRef), [undefined, undefined, maskRef(hints[1])], 'A directory listing can precede Read')
     assert.equal(runCaseSync(source).state, 'ready')
     env.MEMORY_CASE_RECALL = 'manual'
     const { hints: manual } = await session('导出断了再点别多一份', [inspect[0]])
@@ -542,8 +577,8 @@ test('${testName}', () => {
     assert.ok(records('stream').every(row => !row.text?.includes('<memory-case>')))
     console.log(JSON.stringify({ shellExits: [1, 0], hintBytes: Buffer.byteLength(hints[1]), receivedBeforeWrite: true,
       compactions: compact ? 2 : 0, silentAfterWrite: true,
-      readOutputShape: readOutput.output?.type, hintedAfterDirectRead: directRead.some(Boolean),
-      silentAfterShell: true, silentInManual: true, exactEvidence: true, canonicalHistoryClean: true }))
+      readOutputShape: readOutput.output?.type, hintedAfterDirectRead: true, hintedOnFirstRequest: true,
+      silentAfterShell: true, silentInManual: true, exactEvidence: true, aliasDeniedAcrossSessions: true, canonicalHistoryClean: true }))
   }
 } catch (error) {
   probeFailed = true

@@ -72,8 +72,7 @@ function restoredEnd(source, stream, offset) {
   return source.streams.length === 2 && source.origin?.streamBytes[stream] === offset
 }
 
-function open(source, readOnly) {
-  const file = indexFile(source)
+function open(file, readOnly) {
   if (fs.existsSync(file) && real(file) !== file) throw new Error('Index path redirected')
   const db = process.versions.bun
     ? new (require('bun:sqlite').Database)(file, { readonly: readOnly })
@@ -84,22 +83,17 @@ function open(source, readOnly) {
 
 function openRead(source) {
   const file = indexFile(source)
-  if (cache?.file === file && fs.existsSync(file)) return cache.db
-  cache?.db.close()
-  const db = open(source, true)
-  cache = { file, db }
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+  const id = stat?.isFile() && statID(stat)
+  if (id && cache?.file === file && cache.id === id) return cache.db
+  closeCaseIndexCache()
+  const db = open(file, true)
+  cache = { file, id, db }
   return db
 }
 
 export function closeCaseIndexCache() {
   cache?.db.close()
-  cache = undefined
-}
-
-function invalidateReadCache(source) {
-  const file = indexFile(source)
-  if (cache?.file !== file) return
-  cache.db.close()
   cache = undefined
 }
 
@@ -346,8 +340,9 @@ export function syncCaseIndex(source, { rebuild = false } = {}) {
   try {
     const localRoot = sourceRoot(source)
     source = { ...source, localRoot, projects: new Map(), ledger: digest(key(source.adapter, localRoot)) }
-    invalidateReadCache(source)
-    db = open(source, false)
+    const file = indexFile(source)
+    if (cache?.file === file) closeCaseIndexCache()
+    db = open(file, false)
     db.exec('BEGIN IMMEDIATE')
     initialize(db)
     const statements = new Map()

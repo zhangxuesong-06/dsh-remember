@@ -33,12 +33,12 @@ export function verifyCase(source, card) {
   } catch { return false }
 }
 
-export function buildHint(card, maxBytes) {
+export function buildHint(card, maxBytes, read = '按引用回读', alias) {
   if (card?.status !== 'verified' || !card.test || !card.evidence[2]) return null
   const ref = card.evidence[2]
   const message = `<memory-case>\n${GUARD}\n历史回归已通过：${line(card.test.name)}\n`
     + `适用范围：${line(card.test.path)} 中该测试覆盖的条件\n`
-    + `证据：${caseRef(ref)}\n`
-    + '先核对当前入口是否仍受该回归覆盖。\n</memory-case>'
+    + `证据：${alias ?? caseRef(ref)}\n`
+    + `改动前${read}上述证据，核对当前条件。\n</memory-case>`
   return Buffer.byteLength(message) + 2 <= maxBytes ? message : null
 }

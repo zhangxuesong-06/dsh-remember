@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { readFileSync, realpathSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { digest, key } from './memory-cards.mjs'
 import { sameVersion, scopeOf, statID, toolGroup } from './memory-case-index.mjs'
 import { SAFE_PATH, TEST_NAME } from './memory-case-prompt.mjs'
@@ -64,34 +65,40 @@ export function testObservation(input, result, beforeHash, afterHash) {
 }
 
 export function testCue(event, project) {
-  if (!/^(?:[\w-]+[._])?(?:grep|rg|read)$/i.test(event.tool) || event.status !== 'completed') return []
+  const tool = /^(?:[\w-]+[._])?(grep|rg|read)$/i.exec(event.tool)?.[1].toLowerCase()
+  const { output, content, metadata } = event.result ?? {}
+  if (!tool || event.status !== 'completed' || metadata?.truncated) return []
   const found = new Set()
   const add = (file, name) => {
     if (SAFE_PATH(file) && TEST_NAME.test(name)) found.add(key('test', file, name))
   }
-  if (Array.isArray(event.result?.output)) {
-    const matches = event.result.output
-    if (!project || event.result.metadata?.truncated || matches.length > 64) return []
-    for (const match of matches) {
-      const file = match?.entry?.path
-      if (match?.entry?.type !== 'file' || typeof file !== 'string' || !file
-        || typeof match.text !== 'string') continue
-      const label = /^\s*(?:test|it)\((['"])([^'"\r\n]+)\1/.exec(match.text.slice(0, 512))
-      if (!label) continue
-      try {
-        const relative = path.relative(project, realpathSync.native(path.resolve(project, file))).split(path.sep).join('/')
-        add(relative, label[2])
-      } catch {}
+  const identify = (file, text, fromRead = false) => {
+    if (typeof file !== 'string' || !file || typeof text !== 'string') return
+    try {
+      const absolute = fromRead ? fileURLToPath(file) : path.resolve(project, file)
+      const relative = path.relative(project, realpathSync.native(absolute)).split(path.sep).join('/')
+      for (const match of text.slice(0, fromRead ? 8192 : 512).matchAll(/^\s*(?:test|it)\((['"])([^'"\r\n]+)\1/gm)) {
+        if (!fromRead && match.index) break
+        add(relative, match[2])
+        if (!fromRead || found.size === 4) break
+      }
+    } catch {}
+  }
+  if (Array.isArray(output)) {
+    if (!project || output.length > 64) return []
+    for (const match of output) {
+      if (match?.entry?.type === 'file') identify(match.entry.path, match.text)
       if (found.size === 4) break
     }
-    return [...found]
-  }
-  const text = typeof event.result === 'string' ? event.result : event.result?.content
-  if (typeof text !== 'string') return []
-  const pattern = /^([\w./-]+):\d+:\s*(?:test|it)\((['"])([^'"\r\n]+)\2/gm
-  for (const [, file, , name] of text.slice(0, 8192).matchAll(pattern)) {
-    add(file, name)
-    if (found.size === 4) break
+  } else if (project && output?.type === 'file' && tool === 'read') {
+    identify(output.uri, output.content, true)
+  } else {
+    const text = typeof event.result === 'string' ? event.result : content
+    if (typeof text !== 'string') return []
+    for (const [, file, , name] of text.slice(0, 8192).matchAll(/^([\w./-]+):\d+:\s*(?:test|it)\((['"])([^'"\r\n]+)\2/gm)) {
+      add(file, name)
+      if (found.size === 4) break
+    }
   }
   return [...found]
 }

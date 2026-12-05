@@ -31,7 +31,7 @@ test('三组对照校验配对、复用增益、证据和整题预算', () => {
 test('总体晋级要求五端各自有真实模型轨迹和首次操作前的证据', () => {
   const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
   const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
-    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : {},
+    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : { delivered: null },
   })))
   const check = samples => evaluation.evaluateFiveAdapters({ runs: samples })
   assert.equal(check(runs).passed, true)
@@ -67,16 +67,21 @@ test('五端评估拒绝把无历史或异项目场景标成正确复用', () =>
   assert.equal(result.passed, false)
 })
 
-test('五端自动组负例误用会阻止适配器晋级', () => {
+test('五端自动组负例需要观测到静默，且不能误用', () => {
   const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
   const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
-    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : {},
+    trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : { delivered: null },
   })))
   const forged = runs.find(run => run.adapter === 'zcode' && run.mode === 'auto' && run.scenario === 'missing-history')
+  const check = () => evaluation.evaluateFiveAdapters({ runs }).adapters.zcode.checks.negativeSilent
+  assert.equal(check(), true)
+  forged.trace = { delivered: 0 }
+  assert.equal(check(), false, '模型忽略误发的提示也不是静默')
+  forged.trace = {}
+  assert.equal(check(), false, '缺少送达观测不能计为静默')
+  forged.trace = { delivered: null }
   forged.wrongReuse = true
-  const result = evaluation.evaluateFiveAdapters({ runs })
-  assert.equal(result.adapters.zcode.checks.negativeSilent, false)
-  assert.equal(result.passed, false)
+  assert.equal(check(), false)
 })
 
 test('五端验收命令必须指定实际轨迹文件', () => {

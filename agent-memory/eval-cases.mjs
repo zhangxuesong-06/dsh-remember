@@ -143,7 +143,7 @@ export function evaluateFiveAdapters({ runs }) {
     const realModel = rows.every(row => row.provider === 'real')
     const expectedReuse = rows.every(row => !row.correctReuse || reusable.has(row.scenario))
     const negativeSilent = rows.filter(row => row.mode === 'auto' && !reusable.has(row.scenario))
-      .every(row => !row.correctReuse && !row.wrongReuse)
+      .every(row => row.trace?.delivered === null && !row.correctReuse && !row.wrongReuse)
     const reused = rows.filter(row => row.mode === 'auto' && row.correctReuse)
     const triggerCoverage = triggers.every(kind => reused.some(row => reusable.get(row.scenario) === kind))
     const preAction = reused.every(({ trace, testPassed }) => {

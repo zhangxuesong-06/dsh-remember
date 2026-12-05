@@ -432,6 +432,7 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
     return event.messages[0].content
   }
   assert.doesNotMatch(await next(), /memory-case/)
+  const listing = 'Get-ChildItem -Force -Recurse | Select-Object FullName, Length | Format-Table -AutoSize'
   const grep = { sessionID: 'new', id: 'grep', tool: 'grep', status: 'completed', input: { pattern: name },
     result: {
       output: [{ entry: { path: file, type: 'file' }, line: 4,
@@ -443,14 +444,26 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
   await hooks['execute.after'](grep)
   const shown = await next()
   assert.match(shown, /历史回归已通过：retries share export_id/)
+  const reader = tools.find(tool => tool.name === 'read')
+  const read = async (ref, sessionID) => JSON.parse((await reader.execute({ ref }, { sessionID })).content)
+  const stable = JSON.parse(manual.content).cards.find(card => card.status === 'verified').evidence[2].ref
   const ref = shown.match(/case:[\w:-]+/)[0]
-  assert.match(JSON.parse((await tools.find(tool => tool.name === 'read').execute({ ref })).content).text, /# pass 1/)
+  assert.match(ref, /^case:[a-f0-9]{12}$/)
+  const original = await read(stable)
+  assert.match(original.text, /# pass 1/)
+  assert.deepEqual(await read(ref, 'new'), { ...original, ref: stable })
+  assert.deepEqual(await read(ref.slice(5), 'new'), { ...original, ref: stable })
+  assert.equal((await reader.execute({ ref: ref.slice(5) }, { sessionID: 'another-session' })).content, '（没有这个记录。）')
+  assert.equal((await read(ref, 'another-session')).state, 'denied')
+  assert.equal((await read(ref)).state, 'denied')
   assert.doesNotMatch(await next(), /memory-case/)
   await hooks.compaction({ sessionID: 'new', id: 'compact-failed' })
   assert.doesNotMatch(await next(), /memory-case/)
   canonical.push({ id: 'compact-failed', type: 'compaction', status: 'failed' })
   assert.doesNotMatch(await next(), /memory-case/)
-  for (const id of ['compact-first', 'compact-second', 'compact-third']) {
+  const hintBytes = Buffer.byteLength(shown.match(/<memory-case>[\s\S]*<\/memory-case>/)[0]) + 2
+  for (let sent = 1; (sent + 1) * hintBytes <= 1536; sent++) {
+    const id = 'compact-' + sent
     await hooks.compaction({ sessionID: 'new', id })
     canonical.push({ id, type: 'compaction', status: 'completed' })
     assert.equal(await next(), shown)
@@ -475,9 +488,32 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
     await hooks.context(outgoing)
     assert.doesNotMatch(outgoing.messages[0].content, /memory-case/)
   }
+  for (const [command, expected] of [[listing, true], ['Get-ChildItem -Force | Select-Object Mode,Length,Name', true],
+    ['Get-ChildItem -Force; Get-ChildItem -Recurse -File | Select-Object -ExpandProperty FullName', true],
+    ['Get-ChildItem -Force -Recurse | Select-Object -First 100 FullName', true],
+    ['dir /s /b', true],
+    ['ls', true], ['ls -la', true], ['ls -la; find . -maxdepth 2 -type f | head -50', true],
+    ['find . -type f -delete', false], ['ls > listing.txt', false], ['ls; Set-Content out.txt x', false],
+    ['Get-ChildItem | Select-Object @{Name="x"; Expression={Set-Content x y}}', false], ['node --test', false]]) {
+    assert.equal(runCaseSync(caseSource('opencode', root, root)).state, 'ready')
+    const sid = 'shell-' + command
+    canonical[0] = { ...canonical[0], id: sid }
+    await hooks.prompt({ sessionID: sid, messageID: sid, prompt: { text: canonical[0].text } })
+    const shell = { sessionID: sid, id: 'shell', tool: 'shell', input: { command } }
+    await hooks['execute.before'](shell)
+    await hooks['execute.after']({ ...shell, status: 'completed', result: { output: 'synthetic listing' } })
+    const find = { ...grep, sessionID: sid }
+    await hooks['execute.before'](find)
+    await hooks['execute.after'](find)
+    const outgoing = { sessionID: sid, messages: [{ role: 'user', content: canonical[0].text }] }
+    await hooks.context(outgoing)
+    assert.equal(outgoing.messages[0].content.includes('<memory-case>'), expected, command)
+  }
   assert.equal(runCaseSync(caseSource('opencode', root, root)).state, 'ready')
   canonical[0] = { ...canonical[0], id: 'changed-test', text: `核对 \`${file}\` 的 \`${name}\`` }
   await hooks.prompt({ sessionID: 'new', messageID: 'changed-test', prompt: { text: canonical[0].text } })
+  assert.equal((await read(ref, 'new')).state, 'denied')
+  const originalTest = fs.readFileSync(path.join(root, file), 'utf8')
   fs.appendFileSync(path.join(root, file), '// 同名测试，条件已修改\n')
   assert.doesNotMatch(await next(), /memory-case/)
   const other = fs.mkdtempSync(path.join(root, 'other-'))
@@ -488,6 +524,20 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
   const result = spawnSync(process.execPath, ['--test', '--test-reporter=tap', file], { cwd: root, env, encoding: 'utf8' })
   assert.equal(capture.after({ ...misplaced, input: { ...misplaced.input, workdir: other },
     status: 'completed', result: { content: result.stdout, exitCode: result.status } }).caseTest, undefined)
+  fs.writeFileSync(path.join(root, file), originalTest)
+  assert.equal(runCaseSync(caseSource('opencode', root, root)).state, 'ready')
+  canonical[0] = { ...canonical[0], id: 'corrected-test' }
+  await hooks.prompt({ sessionID: 'new', messageID: 'corrected-test', prompt: { text: canonical[0].text } })
+  const pending = (await next()).match(/case:[\w:-]+/)[0]
+  assert.notEqual(pending, ref)
+  assert.equal((await read(ref, 'new')).state, 'denied')
+  assert.equal((await read(pending, 'new')).state, 'exact')
+  const card = JSON.parse(manual.content).cards.find(item => item.status === 'verified')
+  core.append({ kind: 'correction', who: 'user', ws: root, text: '撤回旧修法', supersedes: card.id })
+  assert.equal((await read(pending, 'new')).state, 'denied')
+  assert.equal(runCaseSync(caseSource('opencode', root, root)).state, 'ready')
+  assert.equal((await read(pending, 'new')).state, 'denied')
+  assert.deepEqual(await read(stable), original)
   assert.ok(core.readAll().every(row => !row.text.includes('memory-case')))
 })
 
