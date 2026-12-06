@@ -100,7 +100,7 @@ const methodRuns = () => methodCases.flatMap(([scenario, kind, method]) => [1, 2
     return { scenario, repetition, mode, adapter: 'opencode', provider: 'real',
       model: 'synthetic', snapshot: 'same-tree', inputTokens: mode === 'skill' ? 80 : 100,
       correctReuse, testPassed: true, wrongReuse: false, outOfScope: false, exactEvidence: true,
-      trace: { earlierWrite: 1, exposed: 2, reminded: null, query: 4, read: found ? 5 : null, checked: 6,
+      trace: { earlierWrite: 1, exposed: 2, reminded: mode === 'reminder' ? 3 : null, query: 4, read: found ? 5 : null, checked: 6,
         firstAction: 7, tested: 8, project: 'flight', sourceProject: found ? 'vision' : null,
         method: found ? method : null, ref: found ? methodRef : null, rejected: found && kind === 'different-cause' },
     }
@@ -112,8 +112,10 @@ test('跨项目验收区分自主查询和提醒，允许先修改与子问题�
   assert.equal(check().passed, true)
   assert.equal(check().adapters.opencode.autonomousReuse, 3)
   const assisted = runs.find(run => run.mode === 'reminder' && run.correctReuse)
+  assert.equal(check().adapters.opencode.remindedReuse, 3)
+  assisted.trace.reminded = null
+  assert.equal(check().passed, false, '提醒组需要验证提醒送达')
   assisted.trace.reminded = 3
-  assert.equal(check().adapters.opencode.remindedReuse, 1)
   const claimed = runs.find(run => run.mode === 'skill' && run.correctReuse)
   for (const trace of [{ reminded: 3 }, { query: 1 }, { read: 8 }, { earlierWrite: 3 }, { sourceProject: 'flight' }, { method: 'different-method' }]) {
     const original = claimed.trace

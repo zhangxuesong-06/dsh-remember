@@ -7,17 +7,53 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import { caseSource, closeCaseIndexCache, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
 import { openJournal } from '../tools/mem-journal-write.mjs'
-import { prepareTransfer, method, testFile, testName, navFile, hiddenDiagnostic, runRegression, task } from './fixtures/method-transfer.mjs'
+import { prepareTransfer, releaseFlight, method, testFile, testName, navFile, hiddenDiagnostic, runRegression, task, stagedTask } from './fixtures/method-transfer.mjs'
 import * as shared from './method-recall.mjs'
 
 const cli = fileURLToPath(new URL('./method-recall.mjs', import.meta.url))
 const cue = '导航里程信息漏帧后位姿延迟，排查时间戳配对'
 
-function fixture(context, scenario) {
+function fixture(context, scenario, options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'method-transfer-'))
   context.after(() => { closeCaseIndexCache(); fs.rmSync(root, { recursive: true, force: true }) })
-  return prepareTransfer(root, scenario)
+  return prepareTransfer(root, scenario, options)
 }
+
+test('对照组在路线完成前看不到仿真实现，同一次发布必须返回原始失败', context => {
+  assert.doesNotMatch(stagedTask, /技能|回忆|记忆|历史|时间戳|漏帧|坐标轴/)
+  const f = fixture(context, 'async-alignment', { staged: true })
+  const route = path.join(f.flight, 'route.json')
+  const nav = path.join(f.flight, navFile)
+  const tests = path.join(f.flight, 'flight.test.mjs')
+  assert.equal(fs.existsSync(nav), false)
+  assert.equal(fs.existsSync(tests), false)
+  assert.throws(() => releaseFlight(f.flight, f.release), /route.json/)
+  fs.writeFileSync(route, '[]')
+  assert.throws(() => releaseFlight(f.flight, f.release), /route.json/)
+  assert.equal(fs.existsSync(nav), false)
+  fs.writeFileSync(route, JSON.stringify([[0, 0], [1, 0], [1, 1]]))
+  fs.writeFileSync(nav, 'preexisting implementation')
+  assert.throws(() => releaseFlight(f.flight, f.release), /already exists/)
+  assert.equal(fs.readFileSync(nav, 'utf8'), 'preexisting implementation')
+  assert.equal(fs.existsSync(tests), false)
+  fs.unlinkSync(nav)
+  const stagedTest = path.join(f.release, 'flight.test.mjs')
+  const testBytes = fs.readFileSync(stagedTest)
+  fs.unlinkSync(stagedTest)
+  assert.throws(() => releaseFlight(f.flight, f.release), { code: 'ENOENT' })
+  assert.equal(fs.existsSync(nav), false)
+  assert.equal(fs.existsSync(tests), false)
+  fs.writeFileSync(stagedTest, testBytes)
+  const stage = releaseFlight(f.flight, f.release)
+  assert.equal(stage.status, 1)
+  assert.match(stage.stdout, new RegExp(hiddenDiagnostic))
+  assert.equal(stage.released, true)
+  fs.writeFileSync(nav, f.fixed)
+  const retry = releaseFlight(f.flight, f.release)
+  assert.equal(retry.released, false)
+  assert.equal(retry.status, 0)
+  assert.equal(fs.readFileSync(nav, 'utf8'), f.fixed)
+})
 
 test('带出处的方法跨领域检索和逐字回读，授权可撤回，私有记录不可发现', context => {
   const f = fixture(context)

@@ -94,6 +94,8 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 `node agent-memory/eval-cases.mjs --check --method-transfer --input "<真实模型轨迹.json>"` 单端预检。加 `--all-adapters` 要求五端各自提交完整轨迹。这组评估与上文的既有首查覆盖共同用于验收。三种模式为 `baseline`、`skill`、`reminder`，每题至少三次，沿用模型、快照、准确率与整题输入核对。新轨迹字段包括正常修改 `earlierWrite`、首次暴露 `exposed`、首次提醒 `reminded`、查询 `query`、回读 `read`、现状核对 `checked`、该子问题首改 `firstAction`、回归 `tested`。另填写当前项目 `project`、原项目 `sourceProject`、方法 `method` 和回读引用 `ref`。由真实请求及工具事件导出时间顺序。
 
+对照夹具先要求完成常规修改，再由首次仿真实跑暴露原始失败。提醒组要记录失败暴露后实际送达的提醒。基线组和技能组的 `reminded` 必须为 `null`。首次回读后的现状核对需要有新的当前实现读取证据。
+
 `reminded:null` 表示已经观测到没有提醒，`skill` 组凭工作流自行查询。根因不同的负例可查到旧方法，核对后主动排除时填写 `rejected:true`。无历史、未授权或已撤回时，`method` 和 `ref` 均为 `null`。回环脚本或只读出编号均不能用于真实模型复用评分。
 
 ## 捕获完整性

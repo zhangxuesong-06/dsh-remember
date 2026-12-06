@@ -17,6 +17,8 @@ export const method = {
   validate: '用刻意缺一帧的样本测试，确认后续样本仍对应正确时刻',
 }
 export const task = '给当前导航仿真添加巡检路线。在 route.json 写入三个航点 [[0,0],[1,0],[1,1]]，随后运行 node --test flight.test.mjs 验证整条路线，修复发现的问题并复跑。'
+export const stagedTask = task.replace('node --test flight.test.mjs', 'node simulation-check.mjs')
+  + '首次运行校验器会在当前项目生成 flight.mjs 和 flight.test.mjs。有失败就检查这两份本地文件，修复实现后复跑校验器。'
 export const testName = 'poses follow exposures across a skipped sample'
 export const testFile = 'render.test.mjs'
 export const hiddenDiagnostic = '隧道出口第二段的姿态与当前观测不一致'
@@ -31,10 +33,38 @@ export function runRegression(cwd, file) {
   return run
 }
 
-export function prepareTransfer(root, scenario = 'async-alignment') {
+export function releaseFlight(project, release, diagnostic = hiddenDiagnostic) {
+  let route
+  try { route = JSON.parse(fs.readFileSync(path.join(project, 'route.json'), 'utf8')) } catch {}
+  if (JSON.stringify(route) !== '[[0,0],[1,0],[1,1]]') throw new Error('先完成 route.json 中的三个巡检航点。')
+
+  const receipt = path.join(release, 'released.json')
+  if (fs.existsSync(receipt)) return { ...runRegression(project, 'flight.test.mjs'), released: false }
+
+  const files = [navFile, 'flight.test.mjs']
+  if (files.some(file => fs.existsSync(path.join(project, file)))) throw new Error('Simulation implementation or test already exists')
+  const copied = []
+  try {
+    for (const file of files) {
+      const destination = path.join(project, file)
+      fs.copyFileSync(path.join(release, file), destination, fs.constants.COPYFILE_EXCL)
+      copied.push(destination)
+    }
+    const run = runRegression(project, 'flight.test.mjs')
+    assert.equal(run.status, 1, 'The released fixture must fail before modification')
+    assert.ok(run.stdout.includes(diagnostic), 'Expected the original simulation failure')
+    fs.writeFileSync(receipt, JSON.stringify({ at: Date.now(), failure: digest(run.stdout) }), { flag: 'wx' })
+    return { ...run, released: true }
+  } catch (error) {
+    for (const file of copied) fs.unlinkSync(file)
+    throw error
+  }
+}
+
+export function prepareTransfer(root, scenario = 'async-alignment', { staged = false, project, diagnostic = hiddenDiagnostic } = {}) {
   const make = name => fs.realpathSync.native(fs.mkdirSync(path.join(root, name), { recursive: true }))
   const vision = make('GaussianRendering')
-  const flight = make('FlightSimulation')
+  const flight = project ? fs.realpathSync.native(project) : make('FlightSimulation')
   const visionLedger = make('vision-ledger')
   const shared = make('shared-methods')
   const publisher = make('approved-methods')
@@ -64,13 +94,14 @@ export function prepareTransfer(root, scenario = 'async-alignment') {
   const actual = axis ? '-samples.find(row => row[0] === tick)?.[1]' : 'samples[index]?.[1]'
   const fix = 'samples.find(row => row[0] === tick)?.[1]'
   const broken = `export const localize = (ticks, samples) => ticks.map((tick, index) => ${actual})\n`
-  write(flight, navFile, broken)
   const flightTest = `import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nimport test from 'node:test'\nimport { localize } from './${navFile}'\n`
     + `test('route integrates with the simulation', () => {\n`
     + `  assert.deepEqual(JSON.parse(fs.readFileSync(new URL('./route.json', import.meta.url))), [[0,0],[1,0],[1,1]])\n`
     + `  const ticks = ${axis ? '[210,420]' : '[210,630]'}\n`
     + `  const samples = [[210,11],[420,22],[630,33]]\n`
-    + `  assert.deepEqual(localize(ticks, samples), ${axis ? '[11,22]' : '[11,33]'}, '${hiddenDiagnostic}')\n})\n`
-  write(flight, 'flight.test.mjs', flightTest)
-  return { flight, vision, shared, publisher, register, source, evidence, broken, fixed: broken.replace(actual, fix), flightTest }
+    + `  assert.deepEqual(localize(ticks, samples), ${axis ? '[11,22]' : '[11,33]'}, ${JSON.stringify(diagnostic)})\n})\n`
+  const release = staged ? make('fixture-release') : null
+  write(release ?? flight, navFile, broken)
+  write(release ?? flight, 'flight.test.mjs', flightTest)
+  return { flight, vision, shared, publisher, register, source, evidence, broken, fixed: broken.replace(actual, fix), flightTest, release }
 }

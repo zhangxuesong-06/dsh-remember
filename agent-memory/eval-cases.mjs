@@ -186,7 +186,7 @@ export function evaluateMethodTransfer({ runs }, { allAdapters = false } = {}) {
     const checks = { ...result.checks,
       realModel: rows.every(run => run.provider === 'real'),
       trace: rows.every(run => ordered(run.trace?.earlierWrite, run.trace?.exposed)
-        && (run.mode === 'reminder' || run.trace?.reminded === null)),
+        && (run.mode === 'reminder' ? ordered(run.trace.exposed, run.trace.reminded) : run.trace.reminded === null)),
       useOrder: reused.every(followed),
       autonomous: methodScenarios.filter(([, kind]) => kind === 'transfer')
         .every(([id]) => autonomous.some(run => run.scenario === id)),
