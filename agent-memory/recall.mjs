@@ -1,13 +1,5 @@
-// 跨 harness 只读查询：OpenCode / DSH / WorkBuddy / ZCode / Codex。
-//
-// 边界：
-//   - 只读：只 readFileSync / statSync / readdirSync，不建目录、不拿锁、不写缓存；
-//   - 不合并：每个库各自仍是唯一真相，结果只标来源；
-//   - 不改写：原文件一个字节都不动，测试用哈希前后比对；
-//   - 不自动注入：按需调用，避免每轮对话都背几个库的开销。
-//
-// 打分和 OpenCode 的 recall 保持一致（同一套 BM25、覆盖率、新鲜加分），
-// 这样跨库结果之间才可比。分词来自 mem-tokenize.mjs，不 import mem-core。
+// 跨 harness 按需查询，各库保留原文和来源。原文排名与 OpenCode 共用检索器及分词。
+// 显式案例索引维护只写可重建的派生数据。
 import { pathToFileURL } from 'node:url'
 import { tok } from '../tools/mem-tokenize.mjs'
 import { codexRoot, readStream, streams } from './repo.mjs'
@@ -304,6 +296,17 @@ function main() {
   console.log('  node agent-memory/recall.mjs sources')
 }
 
+export function resolveCaseAlias(entry, cwd) {
+  try {
+    if (entry && ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode'].includes(entry.adapter)
+      && path.isAbsolute(entry.root) && path.isAbsolute(entry.fromProject) && path.isAbsolute(entry.project)
+      && caseProject(entry.fromProject) === caseProject(cwd)) {
+      const project = entry.adapter === 'dsh' ? entry.root : entry.project
+      return caseSource(entry.adapter, entry.root, project, { singleProject: entry.adapter === 'dsh' })
+    }
+  } catch {}
+}
+
 function casesCLI([command, ...args]) {
   const querying = command === 'recall' && args.includes('--cases')
   const reading = command === 'show' && args[0]?.startsWith('case:')
@@ -315,12 +318,7 @@ function casesCLI([command, ...args]) {
     const alias = args[pos + 1]
     const config = JSON.parse(process.env.MEMORY_CASE_SOURCES || '{}')
     const entry = Object.hasOwn(config, alias) && config[alias]
-    if (entry && ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode'].includes(entry.adapter)
-      && path.isAbsolute(entry.root) && path.isAbsolute(entry.fromProject) && path.isAbsolute(entry.project)
-      && caseProject(entry.fromProject) === caseProject(process.cwd())) {
-      const project = entry.adapter === 'dsh' ? entry.root : entry.project
-      source = caseSource(entry.adapter, entry.root, project, { singleProject: entry.adapter === 'dsh' })
-    }
+    if (entry?.methods !== true) source = resolveCaseAlias(entry, process.cwd())
   } catch {}
   if (!source) return JSON.stringify({ state: 'denied' })
   args.splice(pos, 2)

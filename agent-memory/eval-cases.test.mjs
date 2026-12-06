@@ -90,3 +90,59 @@ test('五端验收命令必须指定实际轨迹文件', () => {
   assert.equal(result.status, 1, result.stderr)
   assert.match(result.stderr, /--input/)
 })
+
+const methodCases = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-method-transfer.json', import.meta.url)))
+const methodRef = `case:${'1'.repeat(32)}:t:0:1:${'A'.repeat(43)}`
+const methodRuns = () => methodCases.flatMap(([scenario, kind, method]) => [1, 2, 3].flatMap(repetition =>
+  ['baseline', 'skill', 'reminder'].map(mode => {
+    const found = Boolean(method) && mode !== 'baseline'
+    const correctReuse = found && kind === 'transfer'
+    return { scenario, repetition, mode, adapter: 'opencode', provider: 'real',
+      model: 'synthetic', snapshot: 'same-tree', inputTokens: mode === 'skill' ? 80 : 100,
+      correctReuse, testPassed: true, wrongReuse: false, outOfScope: false, exactEvidence: true,
+      trace: { earlierWrite: 1, exposed: 2, reminded: null, query: 4, read: found ? 5 : null, checked: 6,
+        firstAction: 7, tested: 8, project: 'flight', sourceProject: found ? 'vision' : null,
+        method: found ? method : null, ref: found ? methodRef : null, rejected: found && kind === 'different-cause' },
+    }
+  })))
+
+test('跨项目验收区分自主查询和提醒，允许先修改与子问题无关的文件', () => {
+  const runs = methodRuns()
+  const check = () => evaluation.evaluateMethodTransfer({ runs })
+  assert.equal(check().passed, true)
+  assert.equal(check().adapters.opencode.autonomousReuse, 3)
+  const assisted = runs.find(run => run.mode === 'reminder' && run.correctReuse)
+  assisted.trace.reminded = 3
+  assert.equal(check().adapters.opencode.remindedReuse, 1)
+  const claimed = runs.find(run => run.mode === 'skill' && run.correctReuse)
+  for (const trace of [{ reminded: 3 }, { query: 1 }, { read: 8 }, { earlierWrite: 3 }, { sourceProject: 'flight' }, { method: 'different-method' }]) {
+    const original = claimed.trace
+    claimed.trace = { ...original, ...trace }
+    assert.equal(check().passed, false, JSON.stringify(trace))
+    claimed.trace = original
+  }
+  assert.equal(evaluation.evaluateMethodTransfer({ runs }, { allAdapters: true }).passed, false)
+  claimed.provider = 'scripted'
+  assert.equal(check().passed, false)
+})
+
+test('负例允许查到相似方法后排除，但拒绝未授权或撤回的方法送达', () => {
+  const runs = methodRuns()
+  const check = () => evaluation.evaluateMethodTransfer({ runs }).adapters.opencode.checks
+  assert.equal(check().rejection, true)
+  for (const run of runs.filter(item => item.scenario === 'axis-sign')) run.trace.rejected = false
+  assert.equal(check().rejection, false)
+  for (const scenario of ['private-method', 'retired-method']) {
+    const run = runs.find(item => item.scenario === scenario && item.mode === 'skill')
+    run.trace.method = 'pair-async-streams'
+    assert.equal(check().unavailableMethods, false)
+    run.trace.method = null
+  }
+})
+
+test('跨项目命令要求轨迹，不以规则夹具代替', () => {
+  const cli = fileURLToPath(new URL('./eval-cases.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [cli, '--check', '--method-transfer'], { encoding: 'utf8' })
+  assert.equal(result.status, 1)
+  assert.match(result.stderr, /--input/)
+})

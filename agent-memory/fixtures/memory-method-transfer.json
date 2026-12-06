@@ -1,0 +1,7 @@
+[
+  ["async-alignment", "transfer", "pair-async-streams"],
+  ["axis-sign", "different-cause", "pair-async-streams"],
+  ["missing-method", "none"],
+  ["private-method", "unauthorized"],
+  ["retired-method", "withdrawn"]
+]

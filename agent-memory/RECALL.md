@@ -86,6 +86,16 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 自动组的负例也要记录送达情况。核对完整请求轨迹并确认全程没有案例提示时，填写 `"trace": {"delivered": null}`。如果出现提示，记录首次送达的事件序号。观测缺失时省略该字段，验证器会保留静默待验状态。
 
+### 开发中途跨项目回查试验
+
+仓库内的 `node agent-memory/method-recall.mjs recall "观察到的症状"` 查询显式登记的方法发布账本。`MEMORY_CASE_SOURCES` 的条目沿用 `adapter`、`root`、`project` 和 `fromProject`，另加 `"methods":true`。该标记用于已授权发布的独立账本，原项目账本沿用原有授权。默认最多返回三条、共 3,072 UTF-8 字节。
+
+`node agent-memory/method-recall.mjs show <source> <case:ref>` 回读获授权的方法及当时发布的逐字验证结果，同时附原始证据引用 `origin`。撤回方法会停止推荐，旧发布引用仍可在授权范围回读。撤回来源授权会拒绝之后的回读。试验用程序生成记录后通过 `runCaseSync` 更新现有案例索引。发布样本见 `agent-memory/fixtures/method-transfer.mjs` 和 `agent-memory/method-recall.test.mjs`。该入口目前从源码执行，安装版仍分开验收。
+
+`node agent-memory/eval-cases.mjs --check --method-transfer --input "<真实模型轨迹.json>"` 单端预检。加 `--all-adapters` 要求五端各自提交完整轨迹。这组评估与上文的既有首查覆盖共同用于验收。三种模式为 `baseline`、`skill`、`reminder`，每题至少三次，沿用模型、快照、准确率与整题输入核对。新轨迹字段包括正常修改 `earlierWrite`、首次暴露 `exposed`、首次提醒 `reminded`、查询 `query`、回读 `read`、现状核对 `checked`、该子问题首改 `firstAction`、回归 `tested`。另填写当前项目 `project`、原项目 `sourceProject`、方法 `method` 和回读引用 `ref`。由真实请求及工具事件导出时间顺序。
+
+`reminded:null` 表示已经观测到没有提醒，`skill` 组凭工作流自行查询。根因不同的负例可查到旧方法，核对后主动排除时填写 `rejected:true`。无历史、未授权或已撤回时，`method` 和 `ref` 均为 `null`。回环脚本或只读出编号均不能用于真实模型复用评分。
+
 ## 捕获完整性
 
 ```bash

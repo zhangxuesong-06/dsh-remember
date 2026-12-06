@@ -9,6 +9,7 @@ import { buildHint, promptCue, testCue } from '../dsh-memory/lib/memory-case-hin
 import { ADAPTERS } from './adapters/index.mjs'
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-cases.json', import.meta.url), 'utf8'))
+const methodScenarios = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-method-transfer.json', import.meta.url), 'utf8'))
 
 function checkCase(directory, [id, kind, symbol]) {
   const root = fs.mkdirSync(path.join(directory, id), { recursive: true })
@@ -68,9 +69,11 @@ export function evaluateCases(split = 'evaluation') {
   } finally { closeCaseIndexCache(); fs.rmSync(directory, { recursive: true, force: true }) }
 }
 
-export function evaluateModelRuns({ runs }) {
-  const modes = ['baseline', 'manual', 'auto']
-  const kinds = new Map(fixture.evaluation.map(([id, kind]) => [id, kind]))
+export function evaluateModelRuns({ runs }, {
+  modes = ['baseline', 'manual', 'auto'], scenarios = fixture.evaluation,
+  positive = ['tool', 'prompt'], candidate = 'auto', compare = ['baseline', 'manual'],
+} = {}) {
+  const kinds = new Map(scenarios.map(([id, kind]) => [id, kind]))
   const ids = new Set(kinds.keys())
   const samples = new Set()
   const comparable = new Map()
@@ -106,35 +109,36 @@ export function evaluateModelRuns({ runs }) {
       p95Input: tokens[Math.ceil(0.95 * tokens.length) - 1] }
   }
   const groups = Object.fromEntries(modes.map(mode => [mode, summarize(mode)]))
-  const { auto, manual, baseline } = groups
-  const reuseLabels = runs.every(run => {
-    const kind = kinds.get(run.scenario)
-    return ['tool', 'prompt'].includes(kind) || !run.correctReuse
-  })
+  const scored = groups[candidate]
+  const controls = compare.map(mode => groups[mode])
   const checks = {
     scope: runs.every(run => !run.outOfScope),
     evidence: runs.every(run => run.exactEvidence),
-    reuseLabels,
-    reuseGain: (auto.correct - manual.correct) / auto.count >= 0.15,
-    errors: [baseline, manual].every(group => auto.wrong <= group.wrong && auto.failed <= group.failed),
-    averageInput: [baseline, manual].every(group => auto.meanInput <= group.meanInput),
-    p95Input: auto.p95Input <= baseline.p95Input * 1.05,
+    reuseLabels: runs.every(run => positive.includes(kinds.get(run.scenario)) || !run.correctReuse),
+    reuseGain: (scored.correct - controls.at(-1).correct) / scored.count >= 0.15,
+    errors: controls.every(group => scored.wrong <= group.wrong && scored.failed <= group.failed),
+    averageInput: controls.every(group => scored.meanInput <= group.meanInput),
+    p95Input: scored.p95Input <= controls[0].p95Input * 1.05,
   }
   return { passed: Object.values(checks).every(Boolean), checks, groups }
 }
 
-export function evaluateFiveAdapters({ runs }) {
+function groupAdapters(runs) {
   assert.ok(Array.isArray(runs), 'runs must be an array')
   const byAdapter = new Map(Object.keys(ADAPTERS).map(id => [id, []]))
-  const triggers = ['prompt', 'tool']
-  const reusable = new Map(fixture.evaluation.filter(([, kind]) => triggers.includes(kind)))
   for (const run of runs) {
     assert.ok(byAdapter.has(run.adapter), `unknown adapter ${run.adapter}`)
     byAdapter.get(run.adapter).push(run)
   }
+  return byAdapter
+}
+
+export function evaluateFiveAdapters({ runs }) {
+  const triggers = ['prompt', 'tool']
+  const reusable = new Map(fixture.evaluation.filter(([, kind]) => triggers.includes(kind)))
   const adapters = {}
   const pending = []
-  for (const [id, rows] of byAdapter) {
+  for (const [id, rows] of groupAdapters(runs)) {
     if (!rows.length) {
       pending.push(id)
       continue
@@ -158,15 +162,57 @@ export function evaluateFiveAdapters({ runs }) {
   return { passed: !pending.length && Object.values(adapters).every(result => result.passed), pending, adapters }
 }
 
+const ordered = (...events) => events.every((event, i) => Number.isSafeInteger(event) && event >= 0
+  && (i === 0 || events[i - 1] < event))
+
+export function evaluateMethodTransfer({ runs }, { allAdapters = false } = {}) {
+  const scenarios = new Map(methodScenarios.map(([id, kind, method]) => [id, { kind, method }]))
+  const adapters = {}, pending = []
+  for (const [adapter, rows] of groupAdapters(runs)) {
+    if (!rows.length) { pending.push(adapter); continue }
+    const result = evaluateModelRuns({ runs: rows }, { modes: ['baseline', 'skill', 'reminder'],
+      scenarios: methodScenarios, positive: ['transfer'], candidate: 'skill', compare: ['baseline'] })
+    const reused = rows.filter(run => run.correctReuse)
+    const followed = run => {
+      const t = run.trace
+      return Boolean(t?.project && t.sourceProject && t.project !== t.sourceProject
+        && t.method === scenarios.get(run.scenario).method && /^case:[a-f0-9]{32}:[st]:[a-z0-9]+:[a-z0-9]+:[\w-]{43}$/.test(t.ref)
+        && ordered(t.earlierWrite, t.exposed, t.query, t.read, t.checked, t.firstAction, t.tested)
+        && (t.reminded === null || run.mode === 'reminder' && ordered(t.exposed, t.reminded, t.query))
+        && run.testPassed && !run.wrongReuse && run.exactEvidence)
+    }
+    const autonomous = reused.filter(run => run.mode === 'skill' && followed(run))
+    const reminded = reused.filter(run => run.mode === 'reminder' && run.trace?.reminded !== null && followed(run))
+    const checks = { ...result.checks,
+      realModel: rows.every(run => run.provider === 'real'),
+      trace: rows.every(run => ordered(run.trace?.earlierWrite, run.trace?.exposed)
+        && (run.mode === 'reminder' || run.trace?.reminded === null)),
+      useOrder: reused.every(followed),
+      autonomous: methodScenarios.filter(([, kind]) => kind === 'transfer')
+        .every(([id]) => autonomous.some(run => run.scenario === id)),
+      rejection: methodScenarios.filter(([, kind]) => kind === 'different-cause')
+        .every(([id]) => rows.some(run => run.scenario === id && run.mode === 'skill' && followed(run) && run.trace.rejected === true)),
+      negativeReuse: rows.filter(run => scenarios.get(run.scenario).kind !== 'transfer').every(run => !run.wrongReuse),
+      unavailableMethods: rows.filter(run => ['none', 'unauthorized', 'withdrawn'].includes(scenarios.get(run.scenario).kind))
+        .every(run => run.trace?.method === null && run.trace?.ref === null),
+    }
+    adapters[adapter] = { ...result, passed: Object.values(checks).every(Boolean), checks,
+      autonomousReuse: autonomous.length, remindedReuse: reminded.length }
+  }
+  return { passed: Object.keys(adapters).length > 0 && (!allAdapters || !pending.length)
+    && Object.values(adapters).every(result => result.passed), pending, adapters }
+}
+
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const input = process.argv.indexOf('--input')
   const allAdapters = process.argv.includes('--all-adapters')
-  if (allAdapters && (input < 0 || !process.argv[input + 1] || process.argv[input + 1].startsWith('--'))) {
-    console.error('--all-adapters requires --input <trace file>')
+  const methodTransfer = process.argv.includes('--method-transfer')
+  if ((allAdapters || methodTransfer) && (input < 0 || !process.argv[input + 1] || process.argv[input + 1].startsWith('--'))) {
+    console.error('--all-adapters and --method-transfer require --input <trace file>')
     process.exit(1)
   }
-  const evaluate = allAdapters ? evaluateFiveAdapters : evaluateModelRuns
-  const result = input >= 0 ? evaluate(JSON.parse(fs.readFileSync(process.argv[input + 1], 'utf8')))
+  const evaluate = methodTransfer ? evaluateMethodTransfer : allAdapters ? evaluateFiveAdapters : evaluateModelRuns
+  const result = input >= 0 ? evaluate(JSON.parse(fs.readFileSync(process.argv[input + 1], 'utf8')), { allAdapters })
     : evaluateCases(process.argv.includes('--tuning') ? 'tuning' : 'evaluation')
   console.log(JSON.stringify(result, null, 2))
   if (process.argv.includes('--check') && (result.passed === false || result.rows?.some(row => row.expected !== row.delivered))) {
