@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { Ledger } from './lib/store.mjs'
 import { eventToRecords } from './lib/capture.mjs'
 import { readBlob } from './lib/evidence.mjs'
+import { search } from './lib/retrieve.mjs'
 
 const base = process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA, 'Temp/opencode') : os.tmpdir()
 fs.mkdirSync(base, { recursive: true })
@@ -19,6 +20,24 @@ const check = (name, cond, extra = '') => {
 const fresh = () => new Ledger(path.join(root, 'case-' + (++n))).open()
 
 try {
+  // Mount and append can use the ledger before the lexical index is needed.
+  {
+    const seed = fresh()
+    seed.append({ who: 'he', sid: 'old', text: 'historical export_id' })
+    seed.seal(true)
+    seed.close()
+    const l = new Ledger(seed.dir).open()
+    check('打开账本及统计原话时不建倒排表', l.stats({ includeTerms: false }).traces === 1 && l._postings === null)
+    l.append({ who: 'me', sid: 'old', text: 'current export_id' })
+    check('首次查询覆盖历史和追加的记录', search(l, 'export_id').length === 2)
+    const other = new Ledger(seed.dir).open()
+    other.append({ who: 'he', sid: 'new', text: 'interleaved export_id' })
+    other.close()
+    l.append({ who: 'me', sid: 'new', text: 'after refresh export_id' })
+    l.seal()
+    check('并行追加后首次重查仍覆盖完整账本', search(l, 'export_id').length === 4)
+    l.close()
+  }
   // 1. 完整长文本
   {
     const l = fresh()

@@ -88,7 +88,7 @@ export function append(rec) {
 }
 
 export function appendReplay(records) {
-  journal.appendStreamBatch(records.map(streamRow).filter(Boolean))
+  return journal.appendStreamBatch(records.map(streamRow).filter(Boolean))
 }
 
 export function mark(text, key = null, ws = '') {

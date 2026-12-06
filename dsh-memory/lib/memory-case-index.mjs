@@ -3,11 +3,10 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { debuglog } from 'node:util'
 import { spawn } from 'node:child_process'
-import { once } from 'node:events'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
-import { digest, key, projectCard, mode, referenceScope, renderCards } from './memory-cards.mjs'
+import { digest, key, projectCard, mode, referenceScope } from './memory-cards.mjs'
 
 const require = createRequire(import.meta.url)
 const debug = debuglog('memory-cases')
@@ -158,8 +157,7 @@ function mapRow(source, row, stream, offset, hash, bytes) {
     const evidence = (kind === 'call' ? row.input : row.output) || row.evidence
     if (evidence?.sha256) Object.assign(ref, { field: 'blob', sha256: evidence.sha256 })
     else if (source.adapter !== 'codex' || typeof row.text !== 'string') ref.coverage = 'sample'
-    const test = source.adapter === 'opencode' || (source.adapter === 'codex'
-      && row.source?.type === 'codex.hook' && row.source.hook === 'PostToolUse') ? row.caseTest : null
+    const test = row.caseTest || null
     return { ...event, kind, data: { call: row.callID || row.callId, origin: row.callEventID, tool: row.tool,
       phase, path: row.files?.[0]?.path, error: row.error, test } }
   }
@@ -240,8 +238,7 @@ function applyRow(prepare, event) {
   }
   if (!sid || turn == null) return
   const group = key('case', sid, turn)
-  const { kind: eventKind } = event
-  if (!['request', 'episode', 'test'].includes(eventKind)) return
+  if (!['request', 'episode', 'test'].includes(event.kind)) return
   if (event.kind === 'request' && typeof event.data.text === 'string') {
     event.data.text = event.data.text.slice(0, 2048)
   }
@@ -552,6 +549,7 @@ export function readCaseRef(source, value, range) {
     next: `${end}:${boundary(Math.min(end + 12000, result.text.length))}`, total: result.text.length }
 }
 
+
 export function runCaseSync(source, rebuild = false, batches = 8) {
   let result
   for (let i = 0; i < batches; i++) {
@@ -559,41 +557,6 @@ export function runCaseSync(source, rebuild = false, batches = 8) {
     if (!result.pending || !result.progress) break
   }
   return result
-}
-
-export function caseResult(source, cue, limit) {
-  return renderCards(mode() === 'off' ? unavailable() : searchCases(source, { cue }), limit)
-}
-
-export async function refreshCaseResult(source, cue) {
-  const result = caseResult(source, cue)
-  if (JSON.parse(result).state !== 'stale') return result
-  const worker = startCaseSync(source.adapter, source.root)
-  if (!worker) return result
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), 500)
-  try { await once(worker, 'close', { signal: controller.signal }) }
-  catch { return result }
-  finally { clearTimeout(timeout) }
-  return caseResult(source, cue)
-}
-
-export function caseRead(source, ref, range) {
-  return JSON.stringify(mode() === 'off' ? { state: 'denied' } : readCaseRef(source, ref, range))
-}
-
-export function caseCommand(source, command, args, recall = caseResult) {
-  if (command === 'recall' && args.includes('--cases')) return recall(source, args.filter(arg => arg !== '--cases').join(' '))
-  if (['read', 'show'].includes(command) && args[0]?.startsWith('case:')) {
-    const range = args.indexOf('--range')
-    return caseRead(source, args[0], range < 0 ? undefined : args[range + 1] ?? '')
-  }
-  if (command === 'case-index-sync' || command === 'case-index-rebuild') {
-    const result = runCaseSync(source, command === 'case-index-rebuild')
-    if (result.state !== 'ready') process.exitCode = 1
-    return JSON.stringify(result)
-  }
-  return null
 }
 
 const workers = new Map()

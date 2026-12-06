@@ -9,8 +9,43 @@ import { fileURLToPath } from 'node:url'
 import { buildMarketplace } from './install.mjs'
 import { caseSource, closeCaseIndexCache, readCaseRef, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { seedVerifiedCodexCase } from '../agent-memory/fixtures/verified-codex-case.mjs'
+import { openJournal, sha256 } from '../tools/mem-journal-write.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
+
+test('账本只复用已校验的检查点，拒绝旧正文摘要错误和字节变化', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-checked-prefix-'))
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const journal = openJournal(root)
+  const name = 'stream.jsonl'
+  const file = path.join(root, name)
+  const legacy = Buffer.from(JSON.stringify({ text: '原话', hash: sha256('另外一句') }) + '\r\n')
+  fs.writeFileSync(file, legacy)
+  journal.atomicWrite(journal.checkpoint, { version: 1, files: { [name]: { bytes: legacy.length, sha256: sha256(legacy), records: 1 } } })
+  assert.throws(() => journal.append(name, { text: 'first' }), /text hash mismatch/)
+  const valid = Buffer.from(JSON.stringify({ text: '原话', hash: sha256('原话') }) + '\r\n')
+  fs.writeFileSync(file, valid)
+  journal.atomicWrite(journal.checkpoint, { version: 1, files: { [name]: { bytes: valid.length, sha256: sha256(valid), records: 1 } } })
+  assert.equal(journal.append(name, { text: 'first' }).text, 'first')
+  assert.equal(journal.readCheckpoint().files[name].textChecked, true)
+  const bytes = fs.readFileSync(file)
+  bytes[bytes.indexOf('first')] = 0x46
+  fs.writeFileSync(file, bytes)
+  assert.throws(() => journal.append(name, { text: 'second' }), /checkpointed bytes changed/)
+})
+
+test('Codex 手动模式首条提示无需加载案例检索模块', (context) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-memory-first-prompt-'))
+  context.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const guard = encodeURIComponent("import { registerHooks } from 'node:module'; registerHooks({resolve(id,ctx,next){if (id.includes('memory-case-')) throw Error('Unneeded case module'); return next(id,ctx)}})")
+  const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + guard, path.join(here, 'hook.mjs')], {
+    env: { ...process.env, CODEX_MEMORY_HOME: root, MEMORY_CASE_RECALL: 'manual' }, encoding: 'utf8',
+    input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: 's', turn_id: 't', prompt: '启动原话' }),
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.deepEqual(JSON.parse(result.stdout), {})
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'stream.jsonl'), 'utf8')).text, '启动原话')
+})
 
 test('重建 Codex 安装包移除已淘汰的模块，保留同级文件', (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-memory-upgrade-'))

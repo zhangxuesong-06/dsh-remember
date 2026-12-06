@@ -2,9 +2,12 @@
 // A separate checkpoint detects changed/deleted/reordered bytes, including tail loss.
 import fs from 'node:fs'
 import path from 'node:path'
-import { createHash, randomUUID } from 'node:crypto'
+import * as crypto from 'node:crypto'
 
-export const sha256 = (value) => createHash('sha256').update(value).digest('hex')
+const { createHash, randomUUID, hash } = crypto
+export const sha256 = hash
+  ? value => hash('sha256', value)
+  : value => createHash('sha256').update(value).digest('hex')
 export function stamp(stat) {
   return { identity: `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`, mtime: stat.mtimeMs, ctime: stat.ctimeMs }
 }
@@ -15,7 +18,7 @@ export function scanFile(file) {
   if (!fs.existsSync(file)) return { bytes: Buffer.alloc(0), rows: [], errors: [], lineNumbers: [] }
   const bytes = fs.readFileSync(file)
   const rows = [], errors = [], lineNumbers = []
-  bytes.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/).forEach((line, i) => {
+  bytes.toString('utf8').replace(/^\uFEFF/, '').split('\n').forEach((line, i) => {
     if (!line.trim()) return
     try {
       const row = JSON.parse(line)
@@ -83,7 +86,7 @@ export function openJournal(root) {
       fs.rmdirSync(lock)
     }
   }
-  function inspect(name, saved) {
+  function inspect(name, saved, forAppend = false) {
     const file = path.join(root, name)
     const data = scanFile(file)
     const problems = [...data.errors]
@@ -91,7 +94,9 @@ export function openJournal(root) {
       if (data.bytes.length < saved.bytes) problems.push({ reason: 'truncated or missing file' })
       else if (sha256(data.bytes.subarray(0, saved.bytes)) !== saved.sha256) problems.push({ reason: 'checkpointed bytes changed, deleted or reordered' })
     }
-    for (const row of data.rows) {
+    // A byte-identical checkpoint made by this writer has already checked the same text hashes.
+    const checked = forAppend && saved?.textChecked === true && saved.bytes === data.bytes.length && !problems.length
+    if (!checked) for (const row of data.rows) {
       if (!row.hash || typeof row.text !== 'string') continue
       const actual = sha256(row.text)
       if (!(actual === row.hash || actual.slice(0, 16) === row.hash)) problems.push({ id: row.id || row.seq, reason: 'text hash mismatch' })
@@ -103,7 +108,7 @@ export function openJournal(root) {
     locked(() => {
       const state = readCheckpoint()
       const old = state.files[name]
-      const d = inspect(name, old)
+      const d = inspect(name, old, true)
       if (d.problems.length) throw new Error(`Integrity failure in ${name}: ${d.problems[0].reason}`)
       // Do not silently bless a complete/partial tail left by an interrupted writer.
       if (old && d.pending) throw new Error(`Uncheckpointed tail in ${name}; run verify and sync explicitly`)
@@ -135,7 +140,7 @@ export function openJournal(root) {
       const hash = createHash('sha256').update(d.bytes).update(tail).digest('hex')
       state.files[name] = { bytes: d.bytes.length + tail.length, sha256: hash, records: d.rows.length + rows.length,
         ...(name === 'tools.jsonl' ? { previousSha256: state.files[name].sha256 } : {}),
-        ...stamp(stat),
+        ...stamp(stat), textChecked: true,
         baselineAt: state.files[name]?.baselineAt || new Date().toISOString() }
       atomicWrite(checkpoint, state)
     })

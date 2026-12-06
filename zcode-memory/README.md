@@ -10,6 +10,8 @@
 
 ## 组成
 
+在安装目录运行 `node bin/cli.mjs --help` 可查看案例、回填与维护命令。
+
 | 部分 | 作用 |
 |---|---|
 | `hooks/hooks.json` | 挂 6 个事件：SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、PostToolUseFailure、Stop |

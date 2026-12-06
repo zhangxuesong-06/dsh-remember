@@ -435,12 +435,18 @@ try {
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
   if (compact) {
     mkdir('project/probe-compact')
+    mkdir('project/other')
     write('probe-compact/index.js', `import { Plugin } from '@opencode/plugin'
 import fs from 'node:fs'
 export default Plugin.define({ id: 'probe-compact', async setup(ctx) {
   const controller = new AbortController()
   const emit = value => fs.appendFileSync(${JSON.stringify(compactionLog)}, JSON.stringify(value) + '\\n')
+  await ctx.shell.hook('create.before', event => {
+    if (event.command === ${JSON.stringify(command)} && event.timeout === 4321) event.cwd = ${JSON.stringify(path.join(cwd, 'other'))}
+  })
   await ctx.tool.hook('execute.after', async event => {
+    if (event.tool === 'shell') emit({ type: 'shell-hook-result', sid: event.sessionID, id: event.id,
+      messageID: event.messageID, cwd: event.input?.workdir, metadata: event.result?.metadata })
     if (event.tool === 'grep' && event.input?.pattern?.startsWith(${JSON.stringify(compactCue)})) {
       await ctx.session.compact({ sessionID: event.sessionID })
     }
@@ -458,6 +464,11 @@ export default Plugin.define({ id: 'probe-compact', async setup(ctx) {
   void (async () => {
     for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
       if (event.type.startsWith('session.compaction.')) emit({ type: event.type, data: event.data })
+      if (['shell.created', 'session.tool.progress'].includes(event.type)) {
+        const { info, id, assistantMessageID, sessionID, metadata } = event.data
+        emit({ type: event.type, directory: event.location?.directory, id, assistantMessageID, sessionID, metadata,
+          shell: info && { id: info.id, cwd: info.cwd, command: info.command, metadata: info.metadata } })
+      }
     }
   })()
   return () => controller.abort()
@@ -491,11 +502,22 @@ test('${testName}', () => {
     : `import count from './count.mjs'\ntest('${testName}', () => assert.equal(count, 1))\n`))
   write(fixturePath, fullTask ? failingPolicy : 'export default 2\n')
   const args = { command, workdir: cwd, timeout: 5000 }
-  await session('Reproduce the synthetic export issue.', [['shell', args], ['shell', args, () => {
+  const seedArgs = compact ? { command, timeout: 5000 } : args
+  await session('Reproduce the synthetic export issue.', [['shell', seedArgs], ['shell', seedArgs, () => {
     // Change fixture data between runs while keeping the tested file byte-identical.
     write(fixturePath, fullTask ? fixedPolicy : 'export default 1\n')
   }]])
-  assert.deepEqual(records('tools').flatMap(row => row.caseTest ? [row.caseTest.passed] : []), [false, true])
+  const statuses = records('tools').flatMap(row => row.caseTest ? [row.caseTest.passed] : [])
+  assert.deepEqual(statuses, [false, true], compact && fs.readFileSync(compactionLog, 'utf8'))
+  if (compact) {
+    fs.copyFileSync(path.join(cwd, testPath), path.join(cwd, 'other', testPath))
+    write('other/count.mjs', 'export default 1\n')
+    await session('Check the synthetic alternate directory.', [['shell', { ...args, timeout: 4321 }]])
+    const last = records('tools').findLast(row => row.tool === 'shell' && row.phase === 'completed')
+    assert.match(JSON.parse(readBlob(ledger, last.output.sha256)).output.output, /^# pass 1$/m)
+    assert.equal(last.caseTest, undefined, 'A test executed outside the project root cannot verify local evidence')
+    assert.deepEqual(last.files, [])
+  }
   const source = caseSource('opencode', ledger, cwd)
   assert.equal(runCaseSync(source).state, 'ready')
   assert.ok(searchCases(source, { cue: testName }).cards.some(card => card.status === 'verified'))
@@ -575,7 +597,8 @@ test('${testName}', () => {
     const { hints: manual } = await session('导出断了再点别多一份', [inspect[0]])
     assert.deepEqual(manual, [undefined, undefined], 'Manual mode never emits an automatic case hint')
     assert.ok(records('stream').every(row => !row.text?.includes('<memory-case>')))
-    console.log(JSON.stringify({ shellExits: [1, 0], hintBytes: Buffer.byteLength(hints[1]), receivedBeforeWrite: true,
+    console.log(JSON.stringify({ shellExits: [1, 0], defaultCwdVerified: compact, redirectedCwdUnverified: compact,
+      hintBytes: Buffer.byteLength(hints[1]), receivedBeforeWrite: true,
       compactions: compact ? 2 : 0, silentAfterWrite: true,
       readOutputShape: readOutput.output?.type, hintedAfterDirectRead: true, hintedOnFirstRequest: true,
       silentAfterShell: true, silentInManual: true, exactEvidence: true, aliasDeniedAcrossSessions: true, canonicalHistoryClean: true }))

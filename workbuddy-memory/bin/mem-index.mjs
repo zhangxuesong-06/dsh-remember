@@ -18,28 +18,23 @@ export function indexFresh(root) {
   const db = open(root)
   if (!db) return false
   try {
-    const row = db.prepare("SELECT value FROM meta WHERE key='bytes'").get()
-    const size = fs.statSync(path.join(root, 'stream.jsonl')).size
-    return Number(row?.value || -1) === size
+    return matchesStream(db, root)
   } catch { return false } finally { db.close() }
 }
 
-export function indexBuiltAt(root) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root))) return 0
-  const db = open(root)
-  if (!db) return 0
-  try {
-    const row = db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()
-    return Number(row?.value || 0)
-  } catch { return 0 } finally { db.close() }
+function matchesStream(db, root) {
+  const row = db.prepare("SELECT value FROM meta WHERE key='bytes'").get()
+  return Number(row?.value || -1) === fs.statSync(path.join(root, 'stream.jsonl')).size
 }
 
-function open(root) {
+function open(root, readOnly = false) {
   if (!DatabaseSync) return null
+  let db
   try {
-    const db = new DatabaseSync(INDEX(root))
-    db.exec('PRAGMA journal_mode=WAL')
+    db = new DatabaseSync(INDEX(root), { readOnly })
     db.exec('PRAGMA busy_timeout=3000')
+    if (readOnly) return db
+    db.exec('PRAGMA journal_mode=WAL')
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE IF NOT EXISTS docs (
@@ -54,7 +49,7 @@ function open(root) {
       );
     `)
     return db
-  } catch { return null }
+  } catch { db?.close(); return null }
 }
 
 function tokensOf(text, tokenize) {
@@ -165,10 +160,13 @@ export function episodesByIds(root, ids) {
 }
 
 export function indexStore(root, limit = 8) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root)) || !indexFresh(root)) return null
-  const db = open(root)
+  if (!DatabaseSync || !fs.existsSync(INDEX(root))) return null
+  const db = open(root, true)
   if (!db) return null
   try {
+    db.exec('BEGIN')
+    if (!matchesStream(db, root)) return null
+    const builtAt = Number(db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()?.value || 0)
     const episodes = db.prepare('SELECT * FROM episodes ORDER BY end_ts DESC LIMIT ?').all(limit)
       .map((e) => ({
         id: e.id, from: e.from_line, to: e.to_line, startTs: e.start_ts, endTs: e.end_ts,
@@ -176,8 +174,7 @@ export function indexStore(root, limit = 8) {
         salience: e.salience, emotion: e.emotion, domain: e.domain,
       }))
     const says = Number(db.prepare("SELECT COUNT(*) AS n FROM docs WHERE who IN ('he','me')").get()?.n || 0)
-    const count = Number(db.prepare('SELECT COUNT(*) AS n FROM episodes').get()?.n || 0)
-    const span = db.prepare('SELECT MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get() || {}
-    return { episodes, says, episodeCount: count, firstTs: span.first, lastTs: span.last, marks: [], docs: [], _index: true }
+    const span = db.prepare('SELECT COUNT(*) AS n, MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get()
+    return { episodes, says, episodeCount: Number(span.n), firstTs: span.first, lastTs: span.last, marks: [], docs: [], _index: true, builtAt }
   } catch { return null } finally { db.close() }
 }

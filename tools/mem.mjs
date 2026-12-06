@@ -15,7 +15,8 @@ import * as core from './mem-core.mjs'
 import { createCapture } from './mem-capture.mjs'
 import { memoryPage } from './mem-context.mjs'
 import { recallFlags } from './mem-recall.mjs'
-import { caseRead, caseResult, caseSource } from './memory-case-index.mjs'
+import { caseSource } from './memory-case-index.mjs'
+import { caseRead, caseResult } from '../dsh-memory/lib/memory-case-tools.mjs'
 const { append, mark, recall, trace, map, stats, readAll, readPins, readMarks, setPin, addAlias, readAliases, dayOf, buildAssocIndex, assocNeighbors, readAssoc, toolStats, compact, verify, health } = core
 
 const [cmd, ...rest] = process.argv.slice(2)

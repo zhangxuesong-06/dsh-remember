@@ -20,6 +20,8 @@
     "lib/mem-recall.mjs",
     "lib/memory-cards.mjs",
     "lib/memory-case-index.mjs",
+    "lib/memory-case-prompt.mjs",
+    "lib/memory-case-tools.mjs",
     "lib/pending.mjs",
     "lib/retrieve.mjs",
     "lib/sessions.mjs",
@@ -32,7 +34,6 @@
     "hooks/hooks.json",
     ".mcp.json",
     ".zcode-plugin/plugin.json",
-    "skills/zcode-memory/SKILL.md",
-    "README.md"
+    "skills/zcode-memory/SKILL.md"
   ]
 }

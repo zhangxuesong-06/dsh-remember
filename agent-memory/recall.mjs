@@ -11,7 +11,8 @@
 import { pathToFileURL } from 'node:url'
 import { tok } from '../tools/mem-tokenize.mjs'
 import { codexRoot, readStream, streams } from './repo.mjs'
-import { caseSource, caseCommand, caseProject } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, caseProject } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseCommand } from '../dsh-memory/lib/memory-case-tools.mjs'
 import path from 'node:path'
 import { QUOTE_SIZE, compactLimit, compactQuotes, createTextSearch, quoteFor as quote, serializeRange, speakerOf } from '../tools/mem-recall.mjs'
 

@@ -6,7 +6,8 @@ import { Ledger } from '../lib/store.mjs'
 import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
 import { recallFlags, serializeRange } from '../lib/mem-recall.mjs'
 import { readBlob } from '../lib/evidence.mjs'
-import { caseSource, caseCommand } from '../lib/memory-case-index.mjs'
+import { caseSource } from '../lib/memory-case-index.mjs'
+import { caseCommand } from '../lib/memory-case-tools.mjs'
 
 const [cmd, ...rest] = process.argv.slice(2)
 const caseOutput = caseCommand(caseSource('zcode', HOME, process.env.ZCODE_PROJECT_DIR || process.cwd()), cmd, rest)
@@ -15,15 +16,8 @@ if (caseOutput !== null) {
   process.exit(process.exitCode || 0)
 }
 const ledger = () => new Ledger(HOME).open()
-const maintenance = (args) => {
-  const script = fileURLToPath(new URL('../tools/maintenance.mjs', import.meta.url))
-  const res = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: process.env })
-  if (res.stdout) process.stdout.write(res.stdout)
-  if (res.stderr) process.stderr.write(res.stderr)
-  return res.status ?? 1
-}
-const backfill = (args) => {
-  const script = fileURLToPath(new URL('../tools/backfill.mjs', import.meta.url))
+const runHelper = (name, args) => {
+  const script = fileURLToPath(new URL('../tools/' + name + '.mjs', import.meta.url))
   const res = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env: process.env })
   if (res.stdout) process.stdout.write(res.stdout)
   if (res.stderr) process.stderr.write(res.stderr)
@@ -46,11 +40,18 @@ function usage() {
   show <行号> [--range start:end]  回读记录原文
   read <sha256>        回读证据 blob
   recall <query> [--compact] [--rank passage]  按线索查
+  recall <query> --cases       查当前项目的案例
+  show <case:引用> [--range start:end]  回读案例证据
+  case-index-sync | case-index-rebuild  同步或重建案例索引
   trace <query>        按字核对`)
 }
 
 try {
   switch (cmd) {
+    case '-h':
+    case '--help':
+      usage()
+      break
     case 'stats': {
       const l = ledger()
       console.log(JSON.stringify(l.health(), null, 2))
@@ -66,11 +67,11 @@ try {
     case 'maint': {
       // `maint report` 和 `maint --report` 都认；维护脚本只接受长参数。
       const args = rest.map((a) => (a.startsWith('-') ? a : '--' + a))
-      process.exitCode = maintenance(args)
+      process.exitCode = runHelper('maintenance', args)
       break
     }
     case 'backfill': {
-      process.exitCode = backfill(rest)
+      process.exitCode = runHelper('backfill', rest)
       break
     }
     case 'workspaces': {

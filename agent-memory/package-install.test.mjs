@@ -135,6 +135,8 @@ test('Windows DSH 安装复用发布清单，升级移除开发文件并保留�
   assert.ok(!actual.some((file) => /selftest|smoke|\.test\.|验-/.test(file)))
   assert.deepEqual(json(path.join(profile, 'package.json')).dsh.profile.bundles, ['existing', 'dsh-memory'])
   assert.deepEqual(json(config), { workspaces: [], enabled: false })
+  const help = run(process.execPath, [path.join(installed, 'cli.mjs'), '--help'], env)
+  for (const entry of ['--cases', 'case-index-sync', 'show', 'verify', 'lines']) assert.ok(help.includes(entry), entry)
   assert.equal(typeof (await import(pathToFileURL(path.join(installed, 'index.js')))).apply, 'function')
 })
 
@@ -211,6 +213,13 @@ test('ZCode 默认只安装记忆，保留已有市场和 Superpowers，并可�
   assert.deepEqual(json(path.join(env.ZCODE_MARKET_HOME, 'marketplace.json')).plugins.map((item) => item.name),
     ['superpowers', 'zcode-memory'])
   assert.equal(fs.existsSync(path.join(db.plugins[0].installPath, 'test.mjs')), false)
+  const installedReadme = path.join(db.plugins[0].installPath, 'README.md')
+  assert.equal(fs.existsSync(installedReadme), false)
+  fs.writeFileSync(installedReadme, 'old installed README')
+  run(process.execPath, [path.join(repo, 'agent-memory/tools/zcode-market.mjs')], env)
+  assert.equal(fs.existsSync(installedReadme), false)
+  const help = run(process.execPath, [path.join(db.plugins[0].installPath, 'bin', 'cli.mjs'), '--help'], env)
+  for (const entry of ['--cases', 'case-index-sync', 'backfill --subagents', 'maint <参数>']) assert.ok(help.includes(entry), entry)
   const code = `import { tokenize } from ${JSON.stringify(pathToFileURL(path.join(db.plugins[0].installPath, 'lib', 'tokenize.mjs')).href)}; console.log(tokenize('check').length)`
   assert.equal(run(process.execPath, ['--input-type=module', '-e', code], env).trim(), '1')
 })

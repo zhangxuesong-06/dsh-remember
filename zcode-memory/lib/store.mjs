@@ -32,6 +32,7 @@ const INDEX_CHARS = 1600
 export class Ledger {
   constructor(dir, opts = {}) {
     this.dir = dir
+    this.arrivalOnly = opts.arrivalOnly === true
     this.meetingGapMs = opts.meetingGapMs ?? 2 * 60 * 60 * 1000
     this.maxTurnsPerEpisode = opts.maxTurnsPerEpisode ?? 14
     this.minTurnsPerEpisode = opts.minTurnsPerEpisode ?? 4
@@ -175,6 +176,7 @@ export class Ledger {
       turnID: d.turnID || null, hash: d.hash || null, evidence: d.evidence || null,
       versions: d.versions || null, status: d.status || null, artifact: !!d.artifact,
     })
+    if (this.arrivalOnly) return id
     let len = 0
     for (const [term, tf] of termFreq(text)) {
       let arr = this.postings.get(term)
@@ -434,14 +436,14 @@ export class Ledger {
 
       // 换了个话题：他这句和前一句说的几乎是两批字
       let drift = false
-      if (d.who === 'he' && d.text.length >= 8 && prevUserToks && cur && cur.turns >= this.minTurnsPerEpisode) {
-        const toks = new Set(tokenize(d.text))
+      const toks = d.who === 'he' && d.text.length >= 2 ? new Set(tokenize(d.text)) : null
+      if (toks && d.text.length >= 8 && prevUserToks && cur && cur.turns >= this.minTurnsPerEpisode) {
         let inter = 0
         for (const t of toks) if (prevUserToks.has(t)) inter += 1
         const ratio = inter / Math.max(1, Math.min(toks.size, prevUserToks.size))
         if (ratio < 0.05) drift = true
       }
-      if (d.who === 'he' && d.text.length >= 2) prevUserToks = new Set(tokenize(d.text))
+      if (toks) prevUserToks = toks
 
       let cut = false
       if (!cur) cut = true

@@ -13,12 +13,14 @@ const pick = (p, ...names) => {
 }
 
 export function fields(payload, now = Date.now()) {
-  const cwd = pick(payload, 'cwd', 'cwd_path') || process.cwd()
+  const hookCwd = pick(payload, 'cwd', 'cwd_path')
+  const cwd = hookCwd || process.cwd()
   const rawTs = Number(pick(payload, 'timestamp', 'ts'))
   return {
     event: pick(payload, 'hook_event_name', 'hookEventName') || '',
     sid: pick(payload, 'session_id', 'sessionId') || null,
     cwd,
+    hookCwd,
     ws: wsOf(cwd),
     wsName: wsNameOf(cwd),
     ts: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : now,

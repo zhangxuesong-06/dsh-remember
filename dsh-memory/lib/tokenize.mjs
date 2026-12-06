@@ -1,6 +1,6 @@
 // 中文按字二元组，英文、数字和点分版本号按词。
 const ASCII_RE = /[a-z0-9_]+(?:\.[a-z0-9_]+)*/g
-const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
+const CJK_RUN = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+/g
 
 // 带 v 和不带 v 的版本号使用同一规范词。
 function normTerm(w) {
@@ -28,9 +28,7 @@ export function tokenize(text) {
     if (w.length >= 2 || /\d/.test(w)) out.push(w)
   }
 
-  let run = ''
-  const flush = () => {
-    if (!run) return
+  for (const run of s.match(CJK_RUN) || []) {
     if (run.length === 1) {
       out.push(run)
     } else {
@@ -39,12 +37,6 @@ export function tokenize(text) {
         if (!STOP.has(bg)) out.push(bg)
       }
     }
-    run = ''
   }
-  for (const ch of s) {
-    if (CJK_RE.test(ch)) run += ch
-    else flush()
-  }
-  flush()
   return out
 }

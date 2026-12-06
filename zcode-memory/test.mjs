@@ -380,9 +380,9 @@ console.log('13) MCP 短条目索引落后一条时回查旧证据')
   const sync = cli(['case-index-sync'], caseEnv)
   ok('旧条目已入索引', sync.code === 0 && output(sync)?.state === 'ready', sync.stdout)
   hook({ hook_event_name: 'UserPromptSubmit', prompt: '现在验证另一个会话', turnId: 'new-turn' }, caseEnv)
-  const call = (name, args) => {
+  const call = (name, args, customEnv = caseEnv) => {
     const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }
-    const result = spawnSync(process.execPath, [MCP], { input: JSON.stringify(request) + '\n', env: caseEnv, encoding: 'utf8', timeout: 30000 })
+    const result = spawnSync(process.execPath, [MCP], { input: JSON.stringify(request) + '\n', env: customEnv, encoding: 'utf8', timeout: 30000 })
     const text = output(result)?.result?.content?.[0]?.text
     try { return JSON.parse(text) } catch { return { error: result.stderr || text || 'MCP 无响应' } }
   }
@@ -391,6 +391,88 @@ console.log('13) MCP 短条目索引落后一条时回查旧证据')
   ok('索引刷新后返回当前范围旧案例', found.state === 'ready' && !!ref, JSON.stringify(found))
   const read = ref && call('memory_read', { id: ref })
   ok('短条目引用逐字回读', read?.state === 'exact' && read.text === evidence, JSON.stringify(read))
+  const bare = ref && call('memory_read', { id: ref.slice('case:'.length) })
+  ok('模型省略 case: 前缀时仍逐字回读完整引用', bare?.state === 'exact' && bare.text === evidence, JSON.stringify(bare))
+  const foreign = join(root, 'separate-workspace')
+  mkdirSync(foreign)
+  const denied = ref && call('memory_read', { id: ref.slice('case:'.length) }, { ...caseEnv, ZCODE_PROJECT_DIR: foreign })
+  ok('省略前缀不跨越项目授权', denied?.state === 'denied', JSON.stringify(denied))
+}
+
+console.log('14) auto 在用户未提醒时送 verified 案例提示')
+{
+  const autoStore = join(root, 'auto-case-store')
+  mkdirSync(join(autoStore, 'blobs'), { recursive: true })
+  writeFileSync(join(autoStore, 'config.json'), JSON.stringify({ enabled: true, exclude: [], perTurnPriming: false }))
+  const autoEnv = { ...env, ZCODE_MEM_HOME: autoStore, MEMORY_CASE_RECALL: 'auto', MEMORY_DISABLE_MAINTENANCE: '1' }
+  const file = 'export.test.mjs'
+  const name = 'retries share export_id'
+  const testText = `import test from 'node:test'\ntest('${name}', () => {})\n`
+  writeFileSync(join(ws, file), testText)
+  const tapOutput = 'TAP version 13\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n'
+  const proof = sha256(tapOutput)
+  writeFileSync(join(autoStore, 'blobs', proof), tapOutput)
+  const now = Date.now()
+  const rows = [
+    { id: 'old-request', ts: now - 3, who: 'he', type: 'user/message', sid: 'old-auto', turn: 'old-turn', ws, text: '以前处理过 export_id 重试去重' },
+    { id: 'old-failure', ts: now - 2, type: 'tool/result', phase: 'completed', sid: 'old-auto', turn: 'old-turn', ws, tool: 'shell', callID: 'old-call', evidence: { sha256: proof },
+      caseTest: { path: file, name, passed: false, sha: sha256(testText) } },
+    { id: 'old-pass', ts: now - 1, type: 'tool/result', phase: 'completed', sid: 'old-auto', turn: 'old-turn', ws, tool: 'shell', callID: 'old-call', evidence: { sha256: proof },
+      caseTest: { path: file, name, passed: true, sha: sha256(testText) } },
+  ]
+  writeFileSync(join(autoStore, 'stream.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n', 'utf8')
+  const sync = cli(['case-index-sync'], autoEnv)
+  ok('auto 夹具索引就绪', sync.code === 0 && output(sync)?.state === 'ready', sync.stdout)
+  const prompt = '请修复 `export.test.mjs` 中的 `retries share export_id`。'
+  const event = { hook_event_name: 'UserPromptSubmit', prompt, session_id: 'auto-session', turnId: 'auto-turn' }
+  const contextOf = res => output(res)?.hookSpecificOutput?.additionalContext || ''
+  const res = hook(event, autoEnv)
+  const out = output(res)
+  const context = out?.hookSpecificOutput?.additionalContext || ''
+  const ref = context.match(/case:\S+/)?.[0]
+  ok('auto 输出不超过 512 B 的案例提示', context.includes('<memory-case>') && context.includes(name) && Buffer.byteLength(context) <= 512, context)
+  ok('提示要求改动前同批核对文件与证据', context.includes('改动前同批用 Read') && context.includes('memory_read') && !!ref, context)
+  const read = ref && output(cli(['show', ref], autoEnv))
+  ok('提示的完整引用逐字回读', read?.state === 'exact' && read.text === tapOutput, JSON.stringify(read))
+  const refresh = () => cli(['case-index-sync'], autoEnv)
+  refresh()
+  ok('索引追上后同轮不同文本也不重复送达', !contextOf(hook({ ...event, prompt: prompt + '跑一下测试。' }, autoEnv)))
+  const late = { ...event, session_id: 'late-session', turnId: 'late-turn' }
+  hook({ ...late, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(ws, 'late.txt') } }, autoEnv)
+  refresh()
+  ok('先收到修改工具事件时，同轮迟到请求保持静默', !contextOf(hook(late, autoEnv)))
+  refresh()
+  ok('下一轮可重新提示同一案例', contextOf(hook({ ...event, turnId: 'second-turn' }, autoEnv)).includes('<memory-case>'))
+  refresh()
+  ok('manual 模式保持静默', !contextOf(hook({ ...event, turnId: 'manual-turn' }, { ...autoEnv, MEMORY_CASE_RECALL: 'manual' })))
+  refresh()
+  const other = join(root, 'other', '记忆')
+  mkdirSync(other, { recursive: true })
+  writeFileSync(join(other, file), testText)
+  ok('同名异项目保持静默', !contextOf(hook({ ...event, cwd: other, turnId: 'foreign-turn' }, autoEnv)))
+  refresh()
+  writeFileSync(join(ws, file), testText + '// different version\n')
+  ok('当前测试已变更时静默', !contextOf(hook({ ...event, turnId: 'changed-turn' }, autoEnv)))
+  refresh()
+  writeFileSync(join(ws, file), testText)
+  appendFileSync(join(autoStore, 'stream.jsonl'), JSON.stringify({ kind: 'correction', workspace: ws, text: '旧约定撤回' }) + '\n')
+  ok('未入索引的纠正出现后保持静默', !contextOf(hook({ ...event, turnId: 'stale-turn' }, autoEnv)))
+  writeFileSync(join(autoStore, 'sessions', 'auto-session.json'), JSON.stringify({ caseTurns: 1 }))
+  const original = '派生会话状态损坏后仍需记下这句'
+  hook({ ...event, turnId: 'corrupt-state', prompt: original }, autoEnv)
+  ok('派生状态异常仍保留原话', readFileSync(join(autoStore, 'stream.jsonl'), 'utf8').includes(original))
+  const longName = name.padEnd(149, 'x')
+  const longTest = testText.replace(name, longName)
+  writeFileSync(join(ws, file), longTest)
+  const longRows = rows.map(row => ({
+    ...row, id: row.id + '-long', sid: 'old-long',
+    ...(row.caseTest && { caseTest: { ...row.caseTest, name: longName, sha: sha256(longTest) } }),
+  }))
+  appendFileSync(join(autoStore, 'stream.jsonl'), longRows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  refresh()
+  const fallback = contextOf(hook({ ...event, prompt: prompt.replace(name, longName), turnId: 'long-name' }, autoEnv))
+  ok('超出预算时回退紧凑提示', fallback.includes('改动前用 memory_read') && Buffer.byteLength(fallback) <= 512, fallback)
+
 }
 
 console.log(`\n${pass} 通过，${fail} 失败`)

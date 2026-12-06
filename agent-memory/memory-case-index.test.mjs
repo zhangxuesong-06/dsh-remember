@@ -8,8 +8,8 @@ import { once } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import * as caseIndex from '../dsh-memory/lib/memory-case-index.mjs'
-import { caseSource, caseWatermark, readCaseRef, readEvidence, searchCases, syncCaseIndex } from '../dsh-memory/lib/memory-case-index.mjs'
-import { openCodeTailPolicy } from '../dsh-memory/lib/memory-case-hint.mjs'
+import { caseSource, caseWatermark, readCaseRef, readEvidence, runCaseSync, searchCases, syncCaseIndex } from '../dsh-memory/lib/memory-case-index.mjs'
+import { buildHint, openCodeTailPolicy, verifyCase } from '../dsh-memory/lib/memory-case-hint.mjs'
 import { caseRef, digest } from '../dsh-memory/lib/memory-cards.mjs'
 import { eventToRecords } from '../dsh-memory/lib/capture.mjs'
 import { Ledger } from '../dsh-memory/lib/store.mjs'
@@ -54,7 +54,7 @@ test('同一进程重复案例查询复用只读索引连接', t => {
   assert.equal(close.mock.callCount(), 1)
 })
 
-test('同一路径换成空索引后，不沿用旧连接里的案例', t => {
+test('同一路径换成空索引后，不沿用旧连接里的案例', { concurrency: false }, t => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-replaced-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = caseSource('codex', root, root)
@@ -69,7 +69,7 @@ test('同一路径换成空索引后，不沿用旧连接里的案例', t => {
     const stat = fs.lstatSync
     t.mock.method(fs, 'lstatSync', (name, options) => {
       const result = stat(name, options)
-      if (name === file) result.ino += 1
+      if (name === file) result.birthtimeMs += 1
       return result
     })
     const close = t.mock.method(DatabaseSync.prototype, 'close')
@@ -522,6 +522,9 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     assert.equal(cards[0].summary, query, adapter)
     const args = dsh ? ['show', project] : ['show']
     assert.equal(read(file, [...args, cards[0].evidence[0].ref]).text, query, adapter)
+    const disabled = { MEMORY_CASE_RECALL: 'off' }
+    assert.equal(read(file, [...command, 'export_id', '--cases'], disabled).state, 'unavailable', adapter)
+    assert.deepEqual(read(file, [...args, cards[0].evidence[0].ref], disabled), { state: 'exact', text: query }, adapter)
     const entry = { adapter, root: ledger, project, fromProject: consumer }
     const allow = { MEMORY_CASE_SOURCES: JSON.stringify({ old: entry, mirror: entry }) }
     const shared = (args, override = allow, cwd = consumer) => read('agent-memory/recall.mjs', args, override, cwd)
@@ -533,14 +536,50 @@ test('五端入口查询同一格式，跨端授权撤销立即生效', t => {
     assert.deepEqual(shared(exact), { state: 'exact', text: query })
     assert.deepEqual(shared(exact, allow, foreign), { state: 'denied' })
     assert.deepEqual(shared(exact, {}), { state: 'denied' })
+    assert.deepEqual(shared(exact, { ...allow, ...disabled }), { state: 'exact', text: query })
+    assert.deepEqual(shared(exact, disabled), { state: 'denied' })
     if (adapter === 'opencode') {
       const { evidence } = shared(['recall', 'archived_probe', '--cases', '--source', 'old']).cards[0]
       const showTool = ['show', evidence[0].ref, '--source', 'old']
-      assert.deepEqual(shared(showTool), { state: 'exact', text: toolOutput })
+      const offline = { ...allow, ...disabled }
+      assert.deepEqual(shared(showTool, offline), { state: 'exact', text: toolOutput })
+      assert.deepEqual(shared([...showTool, '--range', '1:4'], offline), { state: 'exact', text: toolOutput.slice(1, 4) })
       fs.writeFileSync(blob, 'corrupt evidence')
-      assert.equal(shared(showTool).state, 'corrupt')
+      assert.equal(shared(showTool, offline).state, 'corrupt')
       fs.unlinkSync(blob)
-      assert.equal(shared(showTool).state, 'missing')
+      assert.equal(shared(showTool, offline).state, 'missing')
     }
+  }
+})
+
+test('五端共享索引接受带可靠退出证据的 verified 案例', { concurrency: false }, t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-case-verified-adapters-'))
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  t.after(() => caseIndex.closeCaseIndexCache?.())
+  const file = 'export.test.mjs', name = 'verified adapter case'
+  const testText = `import test from 'node:test'\ntest('${name}', () => {})\n`
+  const output = 'TAP version 13\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n'
+  const sha = digest(output), inputSha = digest('test input')
+  for (const adapter of ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']) {
+    const root = path.join(base, adapter), project = adapter === 'dsh' ? root : path.join(root, 'project')
+    fs.mkdirSync(project, { recursive: true })
+    fs.writeFileSync(path.join(project, file), testText)
+    fs.mkdirSync(path.join(root, 'blobs'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'blobs', sha), output)
+    fs.writeFileSync(path.join(root, 'blobs', inputSha), 'test input')
+    fs.writeFileSync(path.join(root, 'stream.jsonl'), [
+      { id: 'request', ts: 1, who: adapter === 'dsh' ? 'he' : 'user', type: 'user/message', sid: 'old', turnID: 'turn', ws: project, text: 'verify adapter case' },
+      { id: 'call', ts: 2, type: 'tool/call', phase: 'call', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', input: { sha256: inputSha } },
+      { id: 'failed', ts: 3, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', output: { sha256: sha },
+        caseTest: { path: file, name, passed: false, sha: digest(testText) } },
+      { id: 'result', ts: 4, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', output: { sha256: sha },
+        caseTest: { path: file, name, passed: true, sha: digest(testText) } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n')
+    const source = caseSource(adapter, root, adapter === 'dsh' ? root : project, { singleProject: adapter === 'dsh' })
+    assert.equal(runCaseSync(source).state, 'ready', adapter)
+    const cards = searchCases(source, { cue: name }).cards
+    const card = cards.find(item => item.status === 'verified')
+    assert.ok(card, adapter)
+    assert.equal(verifyCase(source, card), true, adapter)
   }
 })

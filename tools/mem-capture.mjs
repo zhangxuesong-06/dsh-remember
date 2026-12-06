@@ -8,21 +8,20 @@ import fs from 'node:fs'
 
 const keyOf = (...parts) => sha256(JSON.stringify(parts))
 const fileOperation = (tool) => /(?:^|[._])(read|write|edit|patch|glob|grep|list|ls|rg|multiedit|multi_edit|apply_patch)$/.test(String(tool))
-function testLocation(tool, input, ws) {
+function testLocation(tool, input, ws, cwd) {
   const test = tapPath(tool, input)
-  if (!test || typeof input?.workdir !== 'string' || !path.isAbsolute(input.workdir)) return null
+  if (!test || typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null
   try {
-    const directory = fs.realpathSync.native(input.workdir)
+    const directory = fs.realpathSync.native(cwd)
     if (directory !== fs.realpathSync.native(ws)) return null
     const file = fs.realpathSync.native(path.join(directory, test))
     return file === path.join(directory, test) ? file : null
   } catch { return null }
 }
 
-export function createCapture(core, ws, { caseTests = false } = {}) {
+export function createCapture(core, ws, { caseTests = false, shellEvents = false } = {}) {
   const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
-  const all = readAll()
-  const known = new Map(all.filter((r) => r.eventKey).slice(-5000).map((r) => [r.eventKey, r]))
+  let known
   const assistantSeen = new Map()
   const processedMessages = new Set()
   const lastUserBySid = new Map()
@@ -34,20 +33,44 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     if (row) m.set(key, row)
     return m.get(key)
   }
-  for (const r of all) {
-    if (r.who === 'user') lastUserBySid.set(r.sid, r)
-    if (r.kind === 'message' && r.who === 'assistant' && r.messageID) {
-      rememberAssistant(r.sid, r.messageID, r.text, r)
+  function loadHistory(rows) {
+    if (known) return
+    const all = rows ?? readAll()
+    known = new Map(all.filter(r => r.eventKey).slice(-5000).map(r => [r.eventKey, r]))
+    for (const r of all) {
+      if (r.who === 'user') lastUserBySid.set(r.sid, r)
+      if (r.kind === 'message' && r.who === 'assistant' && r.messageID) {
+        rememberAssistant(r.sid, r.messageID, r.text, r)
+      }
     }
   }
   // 工具事件很频繁；每次 before/after 都重读整个 tools.jsonl 会随库增长变慢。
   const toolByEvent = new Map()
   const toolByCall = new Map()
+  const shells = new Map(), shellDirs = new WeakMap()
+  function shellEvent(type, data) {
+    if (type === 'shell.created') {
+      const info = data.info
+      if (!info?.id || !tapPath('shell', info)) return
+      shells.set(info.id, info)
+      if (shells.size > 64) shells.delete(shells.keys().next().value)
+    } else {
+      const id = data.metadata?.shellID
+      const shell = shells.get(id)
+      const call = toolByCall.get(`${data.sessionID}|${data.id}`)
+      if (shell?.metadata?.sessionID === data.sessionID && call?.testPath && call.messageID
+        && call.messageID === data.assistantMessageID && call.testCommand === shell.command) {
+        shells.delete(id)
+        shellDirs.set(call, shellDirs.has(call) ? null : shell.cwd)
+      }
+    }
+  }
   for (const r of readTools()) {
     if (r.eventKey) toolByEvent.set(r.eventKey, r)
     if (r.phase === 'call' && r.callID) toolByCall.set(`${r.sid || ''}|${r.callID}`, r)
   }
   function rememberEvent(row) {
+    loadHistory()
     if (known.has(row.eventKey)) return known.get(row.eventKey)
     const saved = append(row)
     if (saved) known.set(row.eventKey, saved)
@@ -64,6 +87,7 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     return saved
   }
   const latestTurn = (sid) => {
+    loadHistory()
     const row = lastUserBySid.get(sid)
     return row ? row.messageID || row.id || 'legacy:' + row.seq : ''
   }
@@ -74,12 +98,10 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
   }
   function assistant(sid, messageID, ordinal, text, ts, turnID = latestTurn(sid), completion = 'text-ended') {
     if (!messageID || !String(text).trim()) return null
-    // 流式回答会以多个中间版本出现。同一消息同一段只留「首次观察」和「最终完成」两版，
-    // 不按正文 hash 建键——否则每个增量都会变成一条独立记忆。
+    loadHistory()
+    // 每段只留首次可见和最终版本。同消息同文去重，ordinal 可能变化。
     const stage = completion === 'completed' || completion === 'text-ended' ? 'final' : 'observed'
     const seen = rememberAssistant(sid, messageID, text)
-    // 同一消息里已经有相同正文：不再写第二份。上游会把同一段拆成不同 ordinal，
-    // 所以键是 messageID + 正文，不是 ordinal。
     if (seen) return seen
     const eventKey = keyOf('assistant', sid, messageID, ordinal, stage)
     const prior = known.get(eventKey)
@@ -119,7 +141,7 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     if (prior) return prior
     const input = e.input ?? {}
     const files = artifactPaths(e.tool, input, ws).map((p) => snapshot(ROOT, p))
-    const testPath = caseTests && testLocation(e.tool, input, ws)
+    const testPath = caseTests && testLocation(e.tool, input, ws, input.workdir ?? (shellEvents ? ws : null))
     if (testPath) files.push(snapshot(ROOT, testPath, 256 * 1024))
     return rememberTool({ sid, ws, callID, messageID: e.messageID, turnID: latestTurn(sid),
       tool: e.tool, phase: 'call', eventKey, fileOp: !!files.length || fileOperation(e.tool),
@@ -148,11 +170,14 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     const prior = toolByEvent.get(eventKey)
     if (prior) { project(prior); return prior }
     const call = toolByCall.get(`${sid}|${callID}`) || null
+    const cwd = shellEvents ? shellDirs.get(call) : e.input?.workdir
+    shellDirs.delete(call)
+    const testPath = caseTests && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
+      && testLocation(e.tool, e.input, ws, cwd) === call.testPath && call.testPath
     const paths = call?.files?.map((f) => f.path) || artifactPaths(e.tool, e.input, ws)
-    const files = paths.map((p) => ({ path: p, before: call?.files?.find((f) => f.path === p) || { state: 'unknown' }, after: snapshot(ROOT, p) }))
-    const testFile = caseTests && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
-      && testLocation(e.tool, e.input, ws) === call.testPath
-      && files.find(file => file.path === call.testPath)
+    const files = paths.filter(p => p !== call?.testPath || testPath)
+      .map(p => ({ path: p, before: call?.files?.find(f => f.path === p) || { state: 'unknown' }, after: snapshot(ROOT, p) }))
+    const testFile = testPath && files.find(file => file.path === testPath)
     const caseTest = testFile && e.status === 'completed'
       ? testObservation(e.input, e.result, testFile.before?.sha256, testFile.after?.sha256) : null
     const error = e.error ? { name: e.error.name, message: e.error.message || String(e.error), ...e.error } : undefined
@@ -171,7 +196,8 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     for (const row of journal.rows('episodes.jsonl')) records.push({ ...row, id: undefined, eventKey: 'episode:' + row.id })
     for (const row of core.readMarks()) records.push({ who: 'assistant', kind: 'note', text: row.text, ws: row.ws,
       source: { markID: row.id }, eventKey: 'mark:' + (row.id || keyOf(row)) })
-    appendReplay(records)
+    const rows = appendReplay(records)
+    if (rows) loadHistory(rows)
     return count
   }
   function finish(sid, status = 'completed', turnID = latestTurn(sid)) {
@@ -200,5 +226,5 @@ export function createCapture(core, ws, { caseTests = false } = {}) {
     { dedupeKey: keyOf('episode', sid, turnID, status, sourceIDs) })
     return append({ ...row, id: undefined, eventKey: 'episode:' + row.id })
   }
-  return { user, assistant, messages, before, after, replay, finish, latestTurn }
+  return { user, assistant, messages, before, after, replay, finish, latestTurn, shellEvent }
 }

@@ -164,6 +164,22 @@ test('重放在同一次验账中补齐缺项并去重，保留另一个写入�
   assert.equal(core.verify().status, 'OK')
 })
 
+test('OpenCode 启动重放直接复用已验账的对话行', async (context) => {
+  core.append({ who: 'user', sid: 'old', messageID: 'prior', text: '启动前的原话' })
+  core.journal.append('marks.jsonl', { text: '需要投影的标记' })
+  const read = fs.readFileSync
+  let scans = 0
+  const observer = context.mock.method(fs, 'readFileSync', (...args) => {
+    if (args[0] === core.STREAM) scans++
+    return read(...args)
+  })
+  const ctx = { location: { directory: root }, session: { hook() {} }, tool: { hook() {}, transform() {} } }
+  await (await setupMemory(ctx, core))()
+  observer.mock.restore()
+  assert.equal(scans, 1)
+  assert.deepEqual(core.readAll().map(row => row.text), ['启动前的原话', '需要投影的标记'])
+})
+
 for (const state of ['modified prefix', 'uncheckpointed tail']) {
   test(`重放遇到 ${state} 时停止补写且不修改现有字节`, () => {
     core.append({ text: 'trusted text' })
@@ -384,6 +400,29 @@ test('工具长输出完整保留；缺少 before 时明确标记未配对', () 
   assert.equal(core.verify().status, 'OK')
 })
 
+test('OpenCode 用宿主 shell ID 核对实际目录，相同命令的并发调用不串账', () => {
+  const test = 'verified.test.mjs'
+  const other = fs.mkdtempSync(path.join(root, 'shell-scope-'))
+  for (const dir of [root, other]) fs.writeFileSync(path.join(dir, test), 'import test from "node:test"; test("verified", () => {})\n')
+  const command = `node --test --test-reporter=tap ${test}`
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const { stdout, status } = spawnSync(process.execPath, ['--test', '--test-reporter=tap', test], { cwd: root, env, encoding: 'utf8' })
+  assert.equal(status, 0)
+  const capture = createCapture(core, root, { caseTests: true, shellEvents: true })
+  const calls = ['local', 'foreign', 'wrong-message', 'missing'].map(id => ({ tool: 'shell', sessionID: 'test',
+    messageID: 'assistant', id, input: { command, ...(id === 'foreign' ? { workdir: root } : {}) } }))
+  for (const call of calls) capture.before(call)
+  for (const call of calls.slice(0, -1).reverse()) capture.shellEvent('shell.created', { info: { id: 'sh-' + call.id,
+    command, cwd: call.id === 'foreign' ? other : root, metadata: { sessionID: 'test' } } })
+  for (const call of calls.slice(0, -1)) capture.shellEvent('session.tool.progress', { id: call.id, sessionID: 'test',
+    assistantMessageID: call.id === 'wrong-message' ? 'other-assistant' : 'assistant', metadata: { shellID: 'sh-' + call.id } })
+  const results = calls.map(call => capture.after({ ...call, status: 'completed', result: { content: stdout, exitCode: status } }))
+  assert.deepEqual(results.map(row => row.caseTest?.passed), [true, undefined, undefined, undefined])
+  assert.ok(results.slice(1).every(row => row.files.length === 0), 'Unconfirmed directories cannot produce local artifacts')
+  assert.equal(JSON.parse(core.evidence(core.readTools().find(row => row.callID === 'local' && row.phase === 'call').input.sha256)).workdir, undefined)
+})
+
 test('模糊需求在读到回归锚点后、第一次修改前收到可回读的旧案例', async (t) => {
   process.env.MEMORY_CASE_RECALL = 'auto'
   t.after(() => delete process.env.MEMORY_CASE_RECALL)
@@ -539,6 +578,23 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
   assert.equal((await read(pending, 'new')).state, 'denied')
   assert.deepEqual(await read(stable), original)
   assert.ok(core.readAll().every(row => !row.text.includes('memory-case')))
+  process.env.MEMORY_CASE_RECALL = 'off'
+  const offHooks = {}, offTools = new Map()
+  const offHook = async (name, fn) => { offHooks[name] = fn }
+  const offCleanup = await setupMemory({ location: { directory: root },
+    session: { hook: offHook, context: async () => canonical },
+    tool: { hook: offHook, transform: fn => fn({ namespace() {}, add: tool => offTools.set(tool.name, tool) }) } }, core)
+  try {
+    const offRead = async ref => (await offTools.get('read').execute({ ref }, { sessionID: 'new' })).content
+    assert.equal(await offRead(stable), JSON.stringify(original))
+    assert.equal(await offRead(ref), '{"state":"denied"}')
+    assert.equal(offTools.get('recall').input.properties.cases, undefined)
+    const e = { sessionID: 'off', messageID: 'off-user', prompt: { text: canonical[0].text } }
+    await offHooks.prompt(e)
+    const outgoing = { sessionID: e.sessionID, messages: [{ role: 'user', content: e.prompt.text }] }
+    await offHooks.context(outgoing)
+    assert.doesNotMatch(outgoing.messages[0].content, /<memory-case>/)
+  } finally { await offCleanup() }
 })
 
 test('拒绝解锁活进程；非法可变状态不会被空对象覆盖', () => {

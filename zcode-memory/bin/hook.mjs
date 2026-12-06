@@ -13,7 +13,8 @@ import { Ledger } from '../lib/store.mjs'
 import { anchorBlock, arrivalBlock, emotionCueBlock, factsBlock, primingBlock } from '../lib/assemble.mjs'
 import { assistantRecords, failToolRecords, fields, postToolRecords, preToolRecords, titleRecord, userRecords } from '../lib/events.mjs'
 import { loadSession, saveSession } from '../lib/sessions.mjs'
-import { startCaseSync } from '../lib/memory-case-index.mjs'
+import { caseSource, caseWatermark, startCaseSync } from '../lib/memory-case-index.mjs'
+import { buildHint, promptCue, selectCase, verifyCase } from '../lib/memory-case-prompt.mjs'
 
 const RULE = [
   '【先分清归属，再开口】',
@@ -37,12 +38,12 @@ function emit(eventName, extra) {
   } catch {}
 }
 
-function openLedger(budget) {
+function openLedger(budget, options) {
   try {
     const size = statSync(STREAM).size
     if (size > budget) return null
   } catch { return null }
-  return new Ledger(HOME).open()
+  return new Ledger(HOME, options).open()
 }
 
 function appendAll(records) {
@@ -79,7 +80,7 @@ function onSessionStart(f, cfg, state) {
     emit('SessionStart', parts.join('\n\n'))
     return
   }
-  const ledger = openLedger(cfg.hookBudgetBytes)
+  const ledger = openLedger(cfg.hookBudgetBytes, { arrivalOnly: true })
   if (ledger) {
     try {
       if (cfg.arrival !== false) { const b = arrivalBlock(ledger, cfg); if (b) parts.push(b) }
@@ -90,10 +91,39 @@ function onSessionStart(f, cfg, state) {
   emit('SessionStart', parts.join('\n\n'))
 }
 
+function firstCaseEvent(f, state) {
+  if (process.env.MEMORY_CASE_RECALL !== 'auto' || typeof f.sid !== 'string' || !/^[\w.-]{1,120}$/.test(f.sid)
+    || typeof f.turn !== 'string' || !f.turn || f.turn.length > 120) return false
+  const turns = state.caseTurns ?? []
+  if (!Array.isArray(turns)) {
+    state.caseTurns = [f.turn]
+    return false
+  }
+  if (turns.includes(f.turn)) return false
+  state.caseTurns = [...turns.slice(-31), f.turn]
+  return true
+}
+
+function caseHint(f, state, text) {
+  if (!firstCaseEvent(f, state)) return null
+  try {
+    const keys = promptCue(text)
+    if (!keys.length || typeof f.hookCwd !== 'string') return null
+    const source = caseSource('zcode', HOME, f.hookCwd)
+    if (!source.project) return null
+    const card = selectCase(source, keys, caseWatermark(source), f)
+    if (!verifyCase(source, card)) return null
+    const read = '用 memory_read（id 填完整 case: 引用）回读'
+    return buildHint(card, 512, '同批用 Read 读取当前测试和实现，并' + read) ?? buildHint(card, 512, read)
+  } catch (e) { diag('案例回查失败：' + e.message); return null }
+}
+
 function onUserPrompt(f, cfg) {
   const text = String(f.prompt || '')
   if (!text.trim()) return
   const state = loadSession(f.sid)
+  // The current prompt is about to make the derived index stale.
+  const hint = caseHint(f, state, text)
 
   if (cfg.capture !== false) {
     appendAll(userRecords(f, cfg))
@@ -103,6 +133,10 @@ function onUserPrompt(f, cfg) {
     }
   }
 
+  if (hint) {
+    if (saveSession(f.sid, state)) emit('UserPromptSubmit', hint)
+    return
+  }
   if (cfg.perTurnPriming === false) { saveSession(f.sid, state); return }
   if (state.lastCue === text) { saveSession(f.sid, state); return } // 同一句重发不重复浮
 
@@ -156,9 +190,14 @@ function main() {
     case 'UserPromptSubmit':
       onUserPrompt(f, cfg)
       break
-    case 'PreToolUse':
+    case 'PreToolUse': {
+      if (process.env.MEMORY_CASE_RECALL === 'auto') {
+        const state = loadSession(f.sid)
+        if (firstCaseEvent(f, state)) saveSession(f.sid, state)
+      }
       if (cfg.capture !== false) appendAll(preToolRecords(f, cfg))
       break
+    }
     case 'PostToolUse':
       if (cfg.capture !== false) appendAll(postToolRecords(f, cfg))
       break

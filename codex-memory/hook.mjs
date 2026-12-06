@@ -1,11 +1,9 @@
 import fs from 'node:fs'
 import { codexRoot } from '../agent-memory/repo.mjs'
 import { openJournal, sha256 } from '../tools/mem-journal-write.mjs'
-import { caseSource, caseWatermark, startCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
 import { mode } from '../dsh-memory/lib/memory-cards.mjs'
-import { buildHint, promptCue, selectCase, verifyCase } from '../dsh-memory/lib/memory-case-prompt.mjs'
 
-function capture() {
+async function capture() {
   const event = JSON.parse(fs.readFileSync(0, 'utf8'))
   const { hook_event_name: hook, session_id: sid, turn_id: turnID, cwd: ws } = event
   if (!sid || typeof sid !== 'string' || !turnID || typeof turnID !== 'string') return {}
@@ -27,19 +25,34 @@ function capture() {
   if (who && typeof text === 'string' && text.trim()) {
     const eventKey = sha256(JSON.stringify([hook, sid, turnID, text]))
     const root = codexRoot()
-    const keys = who === 'user' && mode() === 'auto' ? promptCue(text) : []
+    let beforeAppend
+    if (who === 'user' && mode() === 'auto') {
+      try {
+        const { buildHint, promptCue, selectCase, verifyCase } = await import('../dsh-memory/lib/memory-case-prompt.mjs')
+        const keys = promptCue(text)
+        if (keys.length) {
+          const { caseSource, caseWatermark } = await import('../dsh-memory/lib/memory-case-index.mjs')
+          beforeAppend = rows => {
+            if (rows.some(row => row.sid === sid && row.turnID === turnID && row.who === 'user')) return
+            try {
+              const source = caseSource('codex', root, ws)
+              const card = selectCase(source, keys, caseWatermark(source), { sid, turn: turnID })
+              if (verifyCase(source, card)) additionalContext = buildHint(card, 512)
+            } catch (error) { console.error('codex-memory: case lookup skipped: ' + error.message) }
+          }
+        }
+      } catch (error) { console.error('codex-memory: case tools unavailable: ' + error.message) }
+    }
     openJournal(root).append('stream.jsonl', {
       who, type: `${who}/message`, sid, turnID, ws, text,
       source: { type: 'codex.hook', hook },
-    }, { dedupeKey: eventKey, beforeAppend: keys.length ? rows => {
-      if (rows.some(row => row.sid === sid && row.turnID === turnID && row.who === 'user')) return
+    }, { dedupeKey: eventKey, beforeAppend })
+    if (hook === 'Stop' && mode() !== 'off' && process.env.MEMORY_DISABLE_MAINTENANCE !== '1') {
       try {
-        const source = caseSource('codex', root, ws)
-        const card = selectCase(source, keys, caseWatermark(source), { sid, turn: turnID })
-        if (verifyCase(source, card)) additionalContext = buildHint(card, 512)
-      } catch (error) { console.error(`codex-memory: case lookup skipped: ${error.message}`) }
-    } : undefined })
-    if (hook === 'Stop') startCaseSync('codex', root)
+        const { startCaseSync } = await import('../dsh-memory/lib/memory-case-index.mjs')
+        startCaseSync('codex', root)
+      } catch (error) { console.error('codex-memory: case sync skipped: ' + error.message) }
+    }
   }
   return additionalContext ? {
     hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext },
@@ -48,7 +61,7 @@ function capture() {
 
 let output
 try {
-  output = capture()
+  output = await capture()
 } catch (error) {
   console.error(`codex-memory: ${error.message}`)
   output = { systemMessage: 'Codex memory could not save this event. See the hook error.' }

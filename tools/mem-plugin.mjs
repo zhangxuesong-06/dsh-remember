@@ -16,9 +16,10 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   const ws = ctx.location?.directory || ''
   const cases = mode()
   const source = cases === 'off' ? null : caseSource('opencode', core.ROOT, ws, { tailPolicy: openCodeTailPolicy })
-  const atProjectRoot = source?.project && source.project === realpathSync.native(ws)
+  const atProjectRoot = source?.project && !ctx.location?.workspaceID && source.project === realpathSync.native(ws)
   const auto = cases === 'auto' && atProjectRoot
-  const capture = createCapture(core, ws, { caseTests: !!atProjectRoot })
+  const shellEvents = !!(atProjectRoot && ctx.event?.subscribe)
+  const capture = createCapture(core, ws, { caseTests: !!atProjectRoot, shellEvents })
   let timer, worker, syncRequested = false, closed = false
   const scheduleSync = () => {
     if (!source || closed || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
@@ -210,12 +211,14 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   if (ctx.event?.subscribe) {
     const types = ['session.inbox.enqueued', 'session.text.ended', 'session.execution.succeeded',
       'session.execution.failed', 'session.execution.interrupted']
+    if (shellEvents) types.push('shell.created', 'session.tool.progress')
     const consume = safe(async (event) => {
-      const d = event.data, sid = d?.sessionID
+      const d = event.data, sid = d?.sessionID ?? d?.info?.metadata?.sessionID
       if (!sid) return
       const normalize = (p) => String(p).replaceAll('\\', '/').toLowerCase()
       if (event.location?.directory ? normalize(event.location.directory) !== normalize(ws) : !states.has(sid)) return
-      if (event.type === 'session.inbox.enqueued' && d.item?.type === 'user') {
+      if (event.type === 'shell.created' || event.type === 'session.tool.progress') capture.shellEvent(event.type, d)
+      else if (event.type === 'session.inbox.enqueued' && d.item?.type === 'user') {
         capture.user(sid, d.inboxID, d.item.payload.text, event.created)
         state(sid).cue = d.item.payload.text
       } else if (event.type === 'session.text.ended') {
@@ -258,8 +261,8 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
       range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
     }, ['ref'], async (input, invocation) => {
       const ref = resolveAlias(input.ref, invocation?.sessionID)
-      if (source && ref.startsWith('case:')) {
-        const proof = readCaseRef(source, ref, input.range)
+      if (ref.startsWith('case:')) {
+        const proof = readCaseRef(source ?? caseSource('opencode', core.ROOT, ws), ref, input.range)
         if (ref !== input.ref && proof.state === 'exact') proof.ref = ref
         return { content: JSON.stringify(proof) }
       }

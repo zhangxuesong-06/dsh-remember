@@ -164,8 +164,8 @@ export function selfLines(ledger, { max = 5, until = Infinity, now = Date.now() 
 }
 
 // 身份锚：每轮都在，但内容几乎不变（变了才重新进上下文，不烧缓存）
-export function anchorBlock(ledger, cfg = {}, now = Date.now()) {
-  const lines = selfLines(ledger, { max: cfg.anchorQuotes ?? 4, until: anchorCutoff(cfg, now), now })
+export function anchorBlock(ledger, cfg = {}, now = Date.now(), lines = selfLines(ledger,
+  { max: cfg.anchorQuotes ?? 4, until: anchorCutoff(cfg, now), now })) {
   if (!lines.length) return ''
   const body = lines
     .map((l) => `· ${dayOf(l.ts)} 「${clip(l.text, cfg.anchorChars ?? 120)}」`)

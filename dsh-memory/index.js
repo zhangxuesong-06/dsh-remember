@@ -32,7 +32,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
-import { caseSource, caseRead, refreshCaseResult, startCaseSync } from './lib/memory-case-index.mjs'
+import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
+import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,
@@ -269,13 +270,14 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         // 而它可能正带着还没改正的错。
         const now = Date.now()
         const cut = anchorCutoff(cfg, now)
-        const ids = selfLines(l, { max: cfg.anchorQuotes ?? 4, until: cut, now }).map((x) => x.id)
+        const lines = selfLines(l, { max: cfg.anchorQuotes ?? 4, until: cut, now })
+        const ids = lines.map((x) => x.id)
         const saved = l.meta && l.meta.anchor
         if (saved && saved.text && String(saved.ids) === String(ids)) {
           anchorText = saved.text
           reused = true
         } else {
-          anchorText = anchorBlock(l, cfg, now)
+          anchorText = anchorBlock(l, cfg, now, lines)
           l.meta.anchor = { ids, text: anchorText }
           l.saveState()
         }
@@ -486,7 +488,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       })
     } catch (e) { diag('挂 disposer 失败：' + (e && e.message)) }
 
-    diag(`挂上 ${sid}（${cwd}）· ${l.episodes.length} 段 · ${l.stats().traces} 句原话`)
+    diag(`挂上 ${sid}（${cwd}）· ${l.episodes.length} 段 · ${l.stats({ includeTerms: false }).traces} 句原话`)
   }
 
   function sweep() {

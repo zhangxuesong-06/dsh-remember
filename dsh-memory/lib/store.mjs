@@ -21,10 +21,7 @@ import { createIntegrity, sha256, verifyBlobs, scan } from './evidence.mjs'
 
 // 切段规则一改就得加这个号：让旧索引作废，重新切一遍。
 // 第 4 版：段带上了 sid（哪场对话），预激活才能排除「当前这场」。
-// 第 5 版：分词改了（带点的数字串整体成词），旧索引里的词是切碎的，必须重算。
-// 第 6 版：分词又改了（v0.2.13.6 ≡ 0.2.13.6，全角先 NFKC），
-//         postings 本来就是每次启动从 stream 重算的，但旧 state 里的段还是按老词切的，
-//         一起作废，省得「一半新一半旧」。
+// 第 5–6 版：规范化点分版本号和全角字符，旧的切段结果须重算。
 const STATE_VERSION = 6
 // 内存里只留够检索用的前缀，全文按偏移回读
 const INDEX_CHARS = 1600
@@ -49,9 +46,7 @@ export class Ledger {
     this._eventKeys = new Set()
 
     this.docs = []            // 按行号索引
-    this.postings = new Map() // term -> [docId, tf, docId, tf, ...]
-    this.docLen = []
-    this.totalLen = 0
+    this._postings = null
     this.episodes = []
     this.marks = []
     this.meta = {}            // 别处要持久化的小东西（比如冻结下来的身份锚）
@@ -133,9 +128,8 @@ export class Ledger {
   _scanStream() {
     this.docs = []
     this._eventKeys.clear()
-    this.postings = new Map()
-    this.docLen = []
-    this.totalLen = 0
+    this._postings = null
+    this._docLen = null
     let buf
     try { buf = readFileSync(this.streamPath) } catch { buf = Buffer.alloc(0) }
     let off = 0
@@ -175,16 +169,34 @@ export class Ledger {
       turnID: d.turnID || null, hash: d.hash || null, evidence: d.evidence || null,
       versions: d.versions || null, status: d.status || null, artifact: !!d.artifact,
     })
+    if (this._postings) this._indexTerms(id, text)
+    return id
+  }
+
+  // Mount and arrival use records and episodes. Build terms on first lexical lookup.
+  get postings() {
+    if (!this._postings) {
+      this._postings = new Map()
+      this._docLen = []
+      this._totalLen = 0
+      this.docs.forEach((doc, id) => { if (doc) this._indexTerms(id, doc.text) })
+    }
+    return this._postings
+  }
+
+  get docLen() { return this._docLen ?? (this.postings && this._docLen) }
+  get totalLen() { return this.postings && this._totalLen }
+
+  _indexTerms(id, text) {
     let len = 0
     for (const [term, tf] of termFreq(text)) {
-      let arr = this.postings.get(term)
-      if (!arr) { arr = []; this.postings.set(term, arr) }
+      let arr = this._postings.get(term)
+      if (!arr) { arr = []; this._postings.set(term, arr) }
       arr.push(id, tf)
       len += tf
     }
-    this.docLen[id] = len || 1
-    this.totalLen += len || 1
-    return id
+    this._docLen[id] = len || 1
+    this._totalLen += len || 1
   }
 
   // ——— 写入：只追加 ———
@@ -372,14 +384,14 @@ export class Ledger {
 
       // 换了个话题：他这句和前一句说的几乎是两批字
       let drift = false
-      if (d.who === 'he' && d.text.length >= 8 && prevUserToks && cur && cur.turns >= this.minTurnsPerEpisode) {
-        const toks = new Set(tokenize(d.text))
+      const toks = d.who === 'he' && d.text.length >= 2 ? new Set(tokenize(d.text)) : null
+      if (toks && d.text.length >= 8 && prevUserToks && cur && cur.turns >= this.minTurnsPerEpisode) {
         let inter = 0
         for (const t of toks) if (prevUserToks.has(t)) inter += 1
         const ratio = inter / Math.max(1, Math.min(toks.size, prevUserToks.size))
         if (ratio < 0.05) drift = true
       }
-      if (d.who === 'he' && d.text.length >= 2) prevUserToks = new Set(tokenize(d.text))
+      if (toks) prevUserToks = toks
 
       let cut = false
       if (!cur) cut = true
@@ -526,7 +538,7 @@ export class Ledger {
     }
   }
 
-  stats() {
+  stats({ includeTerms = true } = {}) {
     let traces = 0
     let acts = 0
     for (const d of this.docs) {
@@ -541,7 +553,7 @@ export class Ledger {
       traces,
       acts,
       episodes: this.episodes.length,
-      terms: this.postings.size,
+      terms: includeTerms ? this.postings.size : undefined,
       marks: this.marks.length,
     }
   }

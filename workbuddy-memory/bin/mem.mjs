@@ -27,9 +27,11 @@ import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { atomicWrite, createIntegrity, putBlob, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } from './mem-evidence.mjs'
-import { buildIndex, appendIndex, searchIndex, indexStore, episodesByIds, indexBuiltAt, indexFresh } from './mem-index.mjs'
+import { buildIndex, appendIndex, searchIndex, indexStore, episodesByIds } from './mem-index.mjs'
 import { compactLimit, compactQuotes, compactRecall, recallFlags, serializeRange } from './mem-recall.mjs'
-import { caseSource, caseCommand, refreshCaseResult, startCaseSync } from './memory-case-index.mjs'
+import { caseSource, startCaseSync } from './memory-case-index.mjs'
+import { caseCommand, refreshCaseResult } from './memory-case-tools.mjs'
+import { tokenize } from './tokenize.mjs'
 
 // 库根走 mem-evidence.resolveRoot：hook、CLI、维护进程共用同一个判断。
 const ROOT = resolveRoot()
@@ -48,9 +50,8 @@ const MEMAINT = join(dirname(fileURLToPath(import.meta.url)), 'mem-maintenance.m
 const SELF = fileURLToPath(import.meta.url)
 const INDEX_LOCK = join(ROOT, '.index-building')
 
-function maybeIndex() {
-  const built = indexBuiltAt(ROOT)
-  if (built && Date.now() - built < 24 * 3600e3 && indexFresh(ROOT)) return
+function maybeIndex(builtAt) {
+  if (builtAt && Date.now() - builtAt < 24 * 3600e3) return
   try {
     if (existsSync(INDEX_LOCK)) {
       const age = Date.now() - statSync(INDEX_LOCK).mtimeMs
@@ -114,47 +115,6 @@ const cfg = loadCfg()
 function wsOf(cwd) {
   const s = String(cwd || '').replace(/[\\/]+/g, '\\').replace(/\\+$/, '')
   return (s.split('\\').filter(Boolean).pop() || 'root').slice(0, 40)
-}
-
-// ————————————————————— 分词 —————————————————————
-
-const ASCII_RE = /[a-z0-9_]+(?:\.[a-z0-9_]+)*/g
-const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/
-const STOP = new Set([
-  '我们', '你们', '他们', '她们', '这个', '那个', '这么', '那么', '什么', '怎么',
-  '就是', '还是', '也是', '只是', '但是', '可是', '因为', '所以', '如果', '然后',
-  '可以', '没有', '不是', '一个', '这样', '那样', '这些', '那些', '自己', '已经',
-  '现在', '时候', '一下', '一点', '应该', '需要', '可能', '觉得', '知道', '东西',
-  '而且', '或者', '不过', '其实', '真的', '比较', '非常', '一定', '一样', '这里',
-  '那里', '为什', '么样', '对的', '好的', '嗯嗯', '哈哈',
-])
-
-const normTerm = (w) => (w.length > 1 && w[0] === 'v' && /^\d[\d.]*$/.test(w.slice(1)) ? w.slice(1) : w)
-
-function tokenize(text) {
-  const out = []
-  if (!text) return out
-  const s = String(text).normalize('NFKC').toLowerCase()
-  for (const m of s.matchAll(ASCII_RE)) {
-    const w = normTerm(m[0])
-    if (w.length >= 2 || /\d/.test(w)) out.push(w)
-  }
-  let run = ''
-  const flush = () => {
-    if (!run) return
-    if (run.length === 1) out.push(run)
-    else for (let i = 0; i + 1 < run.length; i++) {
-      const bg = run.slice(i, i + 2)
-      if (!STOP.has(bg)) out.push(bg)
-    }
-    run = ''
-  }
-  for (const ch of s) {
-    if (CJK_RE.test(ch)) run += ch
-    else flush()
-  }
-  flush()
-  return out
 }
 
 function termFreq(text) {
@@ -315,7 +275,7 @@ function remember(cwd, text, key) {
 
 // ————————————————————— 读流、切段 —————————————————————
 
-function openStore({ quotesOnly = false } = {}) {
+function openStore({ quotesOnly = false, arrivalOnly = false } = {}) {
   let txt = ''
   try { txt = readFileSync(STREAM, 'utf8') } catch { return null }
   const ends = txt.endsWith('\n')
@@ -333,7 +293,7 @@ function openStore({ quotesOnly = false } = {}) {
     const line = lines[i]
     let rec = null
     if (line.trim()) { try { rec = JSON.parse(line) } catch {} }
-    if (!quotesOnly) records.push(rec || null)
+    if (!quotesOnly && !arrivalOnly) records.push(rec || null)
     if (!rec) { docs.push(null); docLen.push(1); totalLen += 1; continue }
     const d = {
       i,
@@ -347,7 +307,7 @@ function openStore({ quotesOnly = false } = {}) {
       text: String(rec.text || ''),
     }
     docs.push(d)
-    if (quotesOnly) continue
+    if (quotesOnly || arrivalOnly) continue
     let len = 0
     for (const [term, tf] of termFreq(d.text.slice(0, INDEX_CHARS))) {
       let arr = postings.get(term)
@@ -362,6 +322,7 @@ function openStore({ quotesOnly = false } = {}) {
   if (quotesOnly) return { docs }
   const store = { docs, records, postings, docLen, totalLen, marks: readMarks(), bytes: txt.length }
   store.episodes = episodesOf(store)
+  if (arrivalOnly) return store
   const byDoc = new Map()
   for (const e of store.episodes) for (let i = e.from; i <= e.to; i++) byDoc.set(i, e)
   store.episodeAt = (id) => byDoc.get(id) || null
@@ -416,13 +377,13 @@ function episodesOf(store) {
     const shift = d.who === 'he' && isTransition(d.text)
 
     let drift = false
-    if (d.who === 'he' && d.text.length >= 8 && prevUserToks && cur && cur.turns >= MIN_TURNS) {
-      const toks = new Set(tokenize(d.text))
+    const toks = d.who === 'he' && d.text.length >= 2 ? new Set(tokenize(d.text)) : null
+    if (toks && d.text.length >= 8 && prevUserToks && cur && cur.turns >= MIN_TURNS) {
       let inter = 0
       for (const t of toks) if (prevUserToks.has(t)) inter += 1
       if (inter / Math.max(1, Math.min(toks.size, prevUserToks.size)) < 0.05) drift = true
     }
-    if (d.who === 'he' && d.text.length >= 2) prevUserToks = new Set(tokenize(d.text))
+    if (toks) prevUserToks = toks
 
     let cut = false
     if (!cur) cut = true
@@ -1014,8 +975,8 @@ function runHook() {
       store = indexStore(ROOT, cfg.arrivalEpisodes)
       if (store) store.marks = readMarks()
     } catch {}
-    writeOut({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: arriveBlock(store || openStore()) } })
-    maybeIndex()
+    writeOut({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: arriveBlock(store || openStore({ arrivalOnly: true })) } })
+    maybeIndex(store?.builtAt)
     maybeMaintenance()
     return
   }

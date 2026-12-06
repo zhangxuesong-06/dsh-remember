@@ -1,22 +1,5 @@
 #!/usr/bin/env node
-// 离线命令行：不装插件也能先把记忆跑通、看清楚。
-//
-//   node cli.mjs stats   <工作区目录>
-//   node cli.mjs backfill<工作区目录>
-//   node cli.mjs episodes<工作区目录> [条数]
-//   node cli.mjs recall  <工作区目录> <一句话|日期|#编号>
-//   node cli.mjs trace   <工作区目录> <一句话>        按字查：谁说的、哪一场、第几行
-//   node cli.mjs prime   <工作区目录> <一句话>
-//   node cli.mjs anchor  <工作区目录>
-//   node cli.mjs arrive  <工作区目录>
-//   node cli.mjs dump    <工作区目录> [n]     看最近 n 条原始记录
-//   node cli.mjs audit   <工作区目录>         体检：每个会话多带多少运行时上下文、压缩过几次
-//   node cli.mjs verify  <工作区目录>         校验已接纳字节、正文指纹和证据
-//   node cli.mjs health  <工作区目录>         一行体检
-//   node cli.mjs sync    <工作区目录>         检查后接纳历史基线/合法尾部
-//   node cli.mjs replay  <工作区目录>         从工具结果重建缺失的产物索引
-//   node cli.mjs show    <工作区目录> <行号|ID|证据哈希>
-//   node cli.mjs lines   [add <线名> <工作区> <会话id> | join <线名> <会话id>]
+// Inspect a workspace ledger without attaching the plugin to a session.
 
 import { Ledger } from './lib/store.mjs'
 import { workspaceDir, workspaceLine, loadCfg, saveCfg } from './lib/config.mjs'
@@ -26,12 +9,21 @@ import { anchorBlock, primingBlock, recallBlock, ledgerQuotes, traceBlock, arriv
 import { recallFlags, serializeRange } from './lib/mem-recall.mjs'
 import { search, priming } from './lib/retrieve.mjs'
 import { readBlob } from './lib/evidence.mjs'
-import { caseSource, caseCommand } from './lib/memory-case-index.mjs'
+import { caseSource } from './lib/memory-case-index.mjs'
+import { caseCommand } from './lib/memory-case-tools.mjs'
 
 const [cmd, cwd, ...rest] = process.argv.slice(2)
-if (!cmd || !cwd) {
-  console.log('用法：node cli.mjs <stats|backfill|episodes|recall|trace|prime|anchor|arrive|dump|audit|lines> <工作区目录> [...]')
-  process.exit(1)
+const help = cmd === '--help' || cmd === '-h'
+if (help || !cmd || !cwd) {
+  console.log(`用法：node cli.mjs <命令> <工作区目录> [参数]
+  recall <目录> <线索> [--compact | --rank passage | --cases]
+  trace <目录> <原话>
+  show <目录> <行号|ID|哈希|case:引用> [--range start:end]
+  case-index-sync | case-index-rebuild   同步或重建案例索引
+  stats | health | verify | sync | replay | backfill | audit
+  episodes | dump | prime | anchor | arrive | dedup
+  lines <目录> [add <线名> <工作区> <会话id> | join <线名> <会话id>]`)
+  process.exit(help ? 0 : 1)
 }
 
 const cfg = { ...loadCfg(), workspaces: [cwd] }

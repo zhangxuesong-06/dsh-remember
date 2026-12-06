@@ -10,7 +10,8 @@ import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
 import { serializeRange } from '../lib/mem-recall.mjs'
 import { mark } from '../lib/journal.mjs'
 import { readBlob } from '../lib/evidence.mjs'
-import { caseSource, caseRead, refreshCaseResult } from '../lib/memory-case-index.mjs'
+import { caseSource } from '../lib/memory-case-index.mjs'
+import { caseRead, refreshCaseResult } from '../lib/memory-case-tools.mjs'
 
 const VERSION = '0.1.0'
 const PROTOCOL = '2024-11-05'
@@ -72,11 +73,11 @@ const TOOLS = [
   },
   {
     name: 'memory_read',
-    description: '按段号或证据哈希回读原文/完整工具输出。',
+    description: '按 case: 引用、行号或证据哈希回读原文/完整工具输出。',
     inputSchema: {
       type: 'object',
       properties: {
-        id: { type: 'string', description: '记录行号（从 0 开始）或 64 位 sha256。' },
+        id: { type: 'string', description: '完整 case: 引用、记录行号（从 0 开始）或 64 位 sha256。' },
         range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
       },
       required: ['id'],
@@ -131,7 +132,10 @@ async function callTool(name, args = {}) {
     return text(lines.join('\n'))
   }
   if (name === 'memory_read') {
-    if (typeof args.id === 'string' && args.id.startsWith('case:')) return text(caseRead(currentCaseSource(), args.id, args.range))
+    if (typeof args.id === 'string' && /^(?:case:|[a-f0-9]{32}:[st]:)/.test(args.id)) {
+      const ref = args.id.startsWith('case:') ? args.id : 'case:' + args.id
+      return text(caseRead(currentCaseSource(), ref, args.range))
+    }
     const id = String(args.id || '').trim()
     if (/^\d+$/.test(id)) {
       const rec = db().fullRecord(Number(id))
@@ -141,7 +145,7 @@ async function callTool(name, args = {}) {
     if (/^[a-f0-9]{64}$/.test(id)) {
       return text(readBlob(HOME, id).toString('utf8'))
     }
-    return text('id 只能是段号或 64 位 sha256。', true)
+    return text('id 需要完整 case: 引用、行号或 64 位 sha256。', true)
   }
   return text('未知工具：' + name, true)
 }

@@ -27,6 +27,7 @@
     "lib/mem-recall.mjs",
     "lib/memory-cards.mjs",
     "lib/memory-case-index.mjs",
+    "lib/memory-case-tools.mjs",
     "lib/retrieve.mjs",
     "lib/session-file.mjs",
     "lib/signal.mjs",
