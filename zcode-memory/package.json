@@ -23,6 +23,7 @@
     "lib/memory-case-prompt.mjs",
     "lib/memory-case-tools.mjs",
     "lib/memory-method-recall.mjs",
+    "lib/memory-method-tools.mjs",
     "lib/pending.mjs",
     "lib/retrieve.mjs",
     "lib/sessions.mjs",

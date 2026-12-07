@@ -34,7 +34,7 @@ import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
 import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
-import { methodTools } from './lib/memory-method-recall.mjs'
+import { methodTools } from './lib/memory-method-tools.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,

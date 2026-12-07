@@ -332,6 +332,13 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
   const find = ['find', '--mechanism', mechanism]
   const marketplace = buildMarketplace(path.join(base, 'market'))
   const codex = path.join(marketplace, 'plugins', 'codex-memory', 'agent-memory', 'recall.mjs')
+  const cliOnly = root => {
+    const module = pathToFileURL(path.join(root, 'memory-method-recall.mjs')).href
+    assert.equal(run(['--input-type=module', '-e',
+      `import * as methods from ${JSON.stringify(module)}; console.log(typeof methods.methodTools)`]), 'undefined')
+    assert.equal(fs.existsSync(path.join(root, 'memory-method-tools.mjs')), false)
+  }
+  cliOnly(path.join(marketplace, 'plugins', 'codex-memory', 'dsh-memory', 'lib'))
   const codexProof = JSON.parse(run([codex, 'methods', ...find])).proof
   assert.equal(codexProof.text, publication.text)
   const show = ['show', codexProof.source, codexProof.ref]
@@ -339,6 +346,7 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
 
   run([fileURLToPath(new URL('../workbuddy-memory/install.mjs', import.meta.url))])
   const buddy = path.join(base, '.workbuddy', 'skills', 'self-memory', 'bin', 'mem.mjs')
+  cliOnly(path.dirname(buddy))
   assert.deepEqual(JSON.parse(run([buddy, 'methods', ...find])).proof, codexProof)
   assert.deepEqual(JSON.parse(run([buddy, 'methods', ...show])), readback)
 

@@ -1,4 +1,4 @@
-import { methodTools } from '../dsh-memory/lib/memory-method-recall.mjs'
+import { methodTools } from '../dsh-memory/lib/memory-method-tools.mjs'
 
 // The caller supplies a method library scoped to this workspace.
 export async function registerMethodTools(ctx, run) {

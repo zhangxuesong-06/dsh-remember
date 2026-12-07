@@ -12,7 +12,7 @@ import { mark } from '../lib/journal.mjs'
 import { readBlob } from '../lib/evidence.mjs'
 import { caseSource } from '../lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from '../lib/memory-case-tools.mjs'
-import { methodTools } from '../lib/memory-method-recall.mjs'
+import { methodTools } from '../lib/memory-method-tools.mjs'
 
 const VERSION = '0.1.0'
 const PROTOCOL = '2024-11-05'

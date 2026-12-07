@@ -250,7 +250,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
 
 async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
   const methods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
-    ? (await import('./memory-method-recall.mjs')).methodTools : []
+    ? (await import('./memory-method-tools.mjs')).methodTools : []
   await ctx.tool.transform((editor) => {
     if (methods.length) {
       editor.namespace({ name: 'method', description: '已授权的验证方法。' })
