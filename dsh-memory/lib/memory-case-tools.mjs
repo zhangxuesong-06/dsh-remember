@@ -9,7 +9,7 @@ export function caseResult(source, cue, limit) {
 export async function refreshCaseResult(source, cue) {
   const result = caseResult(source, cue)
   if (JSON.parse(result).state !== 'stale') return result
-  const worker = startCaseSync(source.adapter, source.root)
+  const worker = startCaseSync(source.adapter, source.root, source.format)
   if (!worker) return result
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 500)

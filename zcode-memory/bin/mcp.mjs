@@ -4,7 +4,7 @@
 // 这里常驻一个进程，每次调用前只按字节偏移把新追加的行读进来（syncTail）。
 import { createInterface } from 'node:readline'
 import { writeSync } from 'node:fs'
-import { HOME, loadCfg, wsNameOf, wsOf } from '../lib/config.mjs'
+import { HOME, loadCfg, inScope, wsNameOf, wsOf } from '../lib/config.mjs'
 import { Ledger } from '../lib/store.mjs'
 import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
 import { serializeRange } from '../lib/mem-recall.mjs'
@@ -12,12 +12,15 @@ import { mark } from '../lib/journal.mjs'
 import { readBlob } from '../lib/evidence.mjs'
 import { caseSource } from '../lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from '../lib/memory-case-tools.mjs'
+import { methodTools } from '../lib/memory-method-recall.mjs'
 
 const VERSION = '0.1.0'
 const PROTOCOL = '2024-11-05'
 
 let ledger = null
-const currentCaseSource = () => caseSource('zcode', HOME, process.env.ZCODE_PROJECT_DIR || process.cwd())
+const cwd = () => process.env.ZCODE_PROJECT_DIR || process.cwd()
+const currentCaseSource = () => caseSource('zcode', HOME, cwd())
+const methods = new Map(process.env.MEMORY_CASE_SOURCES === undefined ? [] : methodTools.map(tool => ['memory_method_' + tool.name, tool]))
 function db() {
   if (!ledger) ledger = new Ledger(HOME).open()
   else ledger.syncTail()
@@ -25,6 +28,9 @@ function db() {
 }
 
 const TOOLS = [
+  ...Array.from(methods, ([name, { description, properties, required }]) => ({
+    name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false },
+  })),
   {
     name: 'recall',
     description: '按意思回看以前的事。返回段落标题、日期和原话摘录；要更完整就带 full。',
@@ -91,6 +97,9 @@ function text(value, isError = false) {
 
 async function callTool(name, args = {}) {
   const cfg = loadCfg()
+  const method = methods.get(name)
+  if (method) return text(JSON.stringify(cfg.enabled && inScope(cfg, cwd())
+    ? method.execute(args, { cwd: cwd() }) : { state: 'denied' }))
   if (name === 'recall') {
     const query = String(args.query || '').trim()
     if (query && args.cases === true) return text(await refreshCaseResult(currentCaseSource(), query))

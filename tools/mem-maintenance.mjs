@@ -16,7 +16,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createJournal, scanFile } from './mem-journal.mjs'
 import { verifyBlobs } from './mem-verify-blobs.mjs'
-import { caseSource, runCaseSync } from './memory-case-index.mjs'
+import { caseSource, portableCaseFormat, runCaseSync } from './memory-case-index.mjs'
 
 const SMALL = [
   'stream.jsonl', 'tools.jsonl', 'episodes.jsonl', 'marks.jsonl',
@@ -34,6 +34,8 @@ const root = path.resolve(arg('root', process.env.AGENT_MEMORY_ROOT
   || path.join(os.homedir(), '.opencode-mem')))
 const snapshotDir = path.join(root, 'snapshots')
 const maintenanceFile = path.join(root, 'maintenance.json')
+const adapter = arg('adapter')
+const format = arg('format')
 
 function readJson(file, fallback) {
   try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch { return fallback }
@@ -128,6 +130,7 @@ function snapshotOnce() {
       throw new Error('snapshot verify failed: ' + (v.problems[0]?.reason || bv.problems[0]?.reason || v.status))
     }
     const manifest = {
+      ...(format ? { adapter, format } : {}),
       createdAt: new Date().toISOString(), root, name: stamp,
       caseRoot: fs.realpathSync.native(root),
       files: SMALL.filter((n) => fs.existsSync(path.join(target, n))),
@@ -210,11 +213,14 @@ function due() {
 }
 
 function main() {
+  if ((adapter !== null || format !== null) && (!arg('root') || !portableCaseFormat(adapter, format))) {
+    throw new Error('账本格式需要显式 --root、唯一的适配器 ID 和 --format journal-v1')
+  }
   if (has('case-index-sync') || has('case-index-rebuild')) {
     if (!arg('root')) throw new Error('案例索引维护需要显式 --root')
     const result = lock(() => {
       if (has('case-index-rebuild') && createJournal(root).verify().status === 'BAD') return { state: 'stale' }
-      return runCaseSync(caseSource('opencode', root), has('case-index-rebuild'))
+      return runCaseSync(caseSource(adapter ?? 'opencode', root, undefined, { format: format ?? undefined }), has('case-index-rebuild'))
     })
     console.log(JSON.stringify(result))
     if (result.state !== 'ready') process.exitCode = 1

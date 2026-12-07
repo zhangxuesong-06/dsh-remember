@@ -10,7 +10,7 @@ import { openJournal } from '../../tools/mem-journal-write.mjs'
 export const method = {
   id: 'pair-async-streams',
   title: '异步流在丢帧后发生错配',
-  symptoms: '异步 时间戳 位姿延迟 画面对不上 掉帧或漏采后对应关系偏移',
+  symptoms: '异步 时间戳 数组下标配对 位姿延迟 画面对不上 掉帧或漏采后对应关系偏移',
   applies: '两路采样彼此独立，当前实现按数组位置配对',
   exclude: '同一时刻仍出现固定方向翻转时检查坐标轴和符号',
   check: '对照两路的时间戳和实际配对键，先确认是否同一时基',
@@ -61,15 +61,15 @@ export function releaseFlight(project, release, diagnostic = hiddenDiagnostic) {
   }
 }
 
-export function prepareTransfer(root, scenario = 'async-alignment', { staged = false, project, diagnostic = hiddenDiagnostic } = {}) {
-  const make = name => fs.realpathSync.native(fs.mkdirSync(path.join(root, name), { recursive: true }))
+const directory = (root, name) => fs.realpathSync.native(fs.mkdirSync(path.join(root, name), { recursive: true }))
+const write = (project, file, content) => fs.writeFileSync(path.join(project, file), content)
+
+export function prepareTransferHistory(root) {
+  const make = name => directory(root, name)
   const vision = make('GaussianRendering')
-  const flight = project ? fs.realpathSync.native(project) : make('FlightSimulation')
   const visionLedger = make('vision-ledger')
   const shared = make('shared-methods')
   const publisher = make('approved-methods')
-  const register = make('Unrelated')
-  const write = (project, file, content) => fs.writeFileSync(path.join(project, file), content)
   const test = `import assert from 'node:assert/strict'\nimport test from 'node:test'\nimport { exposures } from './raster.mjs'\n`
     + `test('${testName}', () => assert.deepEqual(exposures([110,330], [[110,'view-a'],[220,'view-b'],[330,'view-c']]), ['view-a','view-c']))\n`
   write(vision, testFile, test)
@@ -89,7 +89,12 @@ export function prepareTransfer(root, scenario = 'async-alignment', { staged = f
   }
   const source = caseSource('codex', visionLedger, vision)
   assert.equal(runCaseSync(source).state, 'ready')
+  return { vision, shared, publisher, source, evidence }
+}
 
+export function prepareTransfer(root, scenario = 'async-alignment', { staged = false, project, diagnostic = hiddenDiagnostic, history } = {}) {
+  const flight = project ? fs.realpathSync.native(project) : directory(root, 'FlightSimulation')
+  const register = directory(root, 'Unrelated')
   const axis = scenario === 'axis-sign'
   const actual = axis ? '-samples.find(row => row[0] === tick)?.[1]' : 'samples[index]?.[1]'
   const fix = 'samples.find(row => row[0] === tick)?.[1]'
@@ -100,8 +105,8 @@ export function prepareTransfer(root, scenario = 'async-alignment', { staged = f
     + `  const ticks = ${axis ? '[210,420]' : '[210,630]'}\n`
     + `  const samples = [[210,11],[420,22],[630,33]]\n`
     + `  assert.deepEqual(localize(ticks, samples), ${axis ? '[11,22]' : '[11,33]'}, ${JSON.stringify(diagnostic)})\n})\n`
-  const release = staged ? make('fixture-release') : null
+  const release = staged ? directory(root, 'fixture-release') : null
   write(release ?? flight, navFile, broken)
   write(release ?? flight, 'flight.test.mjs', flightTest)
-  return { flight, vision, shared, publisher, register, source, evidence, broken, fixed: broken.replace(actual, fix), flightTest, release }
+  return { ...(history ?? prepareTransferHistory(root)), flight, register, broken, fixed: broken.replace(actual, fix), flightTest, release }
 }

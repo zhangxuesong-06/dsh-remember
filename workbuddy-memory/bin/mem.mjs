@@ -1053,6 +1053,11 @@ function runHook() {
 // ————————————————————— CLI —————————————————————
 
 const argv = process.argv.slice(2)
+if (argv[0] === 'methods') {
+  const { publishedMethodCommand } = await import('./memory-method-recall.mjs')
+  console.log(JSON.stringify(publishedMethodCommand(argv.slice(1), { cwd: process.cwd() })))
+  process.exit(0)
+}
 const flags = { full: false, limit: null, key: null, ws: null }
 const rest = []
 for (let i = 0; i < argv.length; i++) {

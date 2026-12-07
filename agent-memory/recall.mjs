@@ -3,9 +3,9 @@
 import { pathToFileURL } from 'node:url'
 import { tok } from '../tools/mem-tokenize.mjs'
 import { codexRoot, readStream, streams } from './repo.mjs'
-import { caseSource, caseProject } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource } from '../dsh-memory/lib/memory-case-index.mjs'
 import { caseCommand } from '../dsh-memory/lib/memory-case-tools.mjs'
-import path from 'node:path'
+import { caseRegistry, publishedMethodCommand, resolveCaseAlias } from '../dsh-memory/lib/memory-method-recall.mjs'
 import { QUOTE_SIZE, compactLimit, compactQuotes, createTextSearch, quoteFor as quote, serializeRange, speakerOf } from '../tools/mem-recall.mjs'
 
 const DAY = 864e5
@@ -296,16 +296,7 @@ function main() {
   console.log('  node agent-memory/recall.mjs sources')
 }
 
-export function resolveCaseAlias(entry, cwd) {
-  try {
-    if (entry && ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode'].includes(entry.adapter)
-      && path.isAbsolute(entry.root) && path.isAbsolute(entry.fromProject) && path.isAbsolute(entry.project)
-      && caseProject(entry.fromProject) === caseProject(cwd)) {
-      const project = entry.adapter === 'dsh' ? entry.root : entry.project
-      return caseSource(entry.adapter, entry.root, project, { singleProject: entry.adapter === 'dsh' })
-    }
-  } catch {}
-}
+export { resolveCaseAlias }
 
 function casesCLI([command, ...args]) {
   const querying = command === 'recall' && args.includes('--cases')
@@ -313,13 +304,10 @@ function casesCLI([command, ...args]) {
   if (!querying && !reading) return caseCommand(caseSource('codex', codexRoot()), command, [])
   const pos = args.indexOf('--source')
   if (pos < 0) return caseCommand(caseSource('codex', codexRoot(), process.cwd()), command, args)
-  let source
-  try {
-    const alias = args[pos + 1]
-    const config = JSON.parse(process.env.MEMORY_CASE_SOURCES || '{}')
-    const entry = Object.hasOwn(config, alias) && config[alias]
-    if (entry?.methods !== true) source = resolveCaseAlias(entry, process.cwd())
-  } catch {}
+  const alias = args[pos + 1]
+  const config = caseRegistry()
+  const entry = Object.hasOwn(config, alias) && config[alias]
+  const source = entry?.methods !== true && resolveCaseAlias(entry, process.cwd())
   if (!source) return JSON.stringify({ state: 'denied' })
   args.splice(pos, 2)
   return caseCommand(source, command, args)
@@ -327,7 +315,11 @@ function casesCLI([command, ...args]) {
 
 const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href
 if (isMain) {
-  const output = casesCLI(process.argv.slice(2))
-  if (output === null) main()
-  else console.log(output)
+  const args = process.argv.slice(2)
+  if (args[0] === 'methods') console.log(JSON.stringify(publishedMethodCommand(args.slice(1), { cwd: process.cwd() })))
+  else {
+    const output = casesCLI(args)
+    if (output === null) main()
+    else console.log(output)
+  }
 }

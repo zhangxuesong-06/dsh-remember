@@ -2,7 +2,6 @@ import { createCapture } from './mem-capture.mjs'
 import { injectBackground, injectBlock, excerpt, memoryPage } from './mem-context.mjs'
 import { caseSource, caseWatermark, searchCases, readCaseRef, startCaseSync } from './memory-case-index.mjs'
 import { caseRef, digest, mode, renderCards } from './memory-cards.mjs'
-import { buildHint, openCodeTailPolicy, promptCue, selectCase, testCue, verifyCase } from './memory-case-hint.mjs'
 import { spawn } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import path from 'node:path'
@@ -15,11 +14,12 @@ const listing = cmd => directoryList.test(cmd) || psList.test(cmd)
 export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL('./mem-maintenance.mjs', import.meta.url))) {
   const ws = ctx.location?.directory || ''
   const cases = mode()
-  const source = cases === 'off' ? null : caseSource('opencode', core.ROOT, ws, { tailPolicy: openCodeTailPolicy })
+  const caseTools = cases === 'off' ? null : await import('./memory-case-hint.mjs')
+  const source = caseTools && caseSource('opencode', core.ROOT, ws, { tailPolicy: caseTools.openCodeTailPolicy })
   const atProjectRoot = source?.project && !ctx.location?.workspaceID && source.project === realpathSync.native(ws)
   const auto = cases === 'auto' && atProjectRoot
   const shellEvents = !!(atProjectRoot && ctx.event?.subscribe)
-  const capture = createCapture(core, ws, { caseTests: !!atProjectRoot, shellEvents })
+  const capture = createCapture(core, ws, { caseTools: atProjectRoot ? caseTools : null, shellEvents })
   let timer, worker, syncRequested = false, closed = false
   const scheduleSync = () => {
     if (!source || closed || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
@@ -55,7 +55,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   }
   const pick = (sid, keys) => {
     const { promptID, caseTurn } = states.get(sid)
-    return selectCase(source, keys, caseTurn.watermark, { sid, turn: promptID })
+    return caseTools.selectCase(source, keys, caseTurn.watermark, { sid, turn: promptID })
   }
   const evidenceRef = card => card.evidence?.[2] && caseRef(card.evidence[2])
   const liveCase = (sid, turn) => {
@@ -95,7 +95,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       s.lastBlockKey = ''
       s.compactPending = false
       if (auto) {
-        s.caseTurn = { watermark: caseWatermark(source), initial: promptCue(text), observed: [], delivered: false,
+        s.caseTurn = { watermark: caseWatermark(source), initial: caseTools.promptCue(text), observed: [], delivered: false,
           checkedTool: false, bytes: 0 }
       }
     }
@@ -123,9 +123,9 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       } else if (turn.delivered && turn.compactPending) {
         card = liveCase(sid, turn)
       }
-      if (verifyCase(source, card)) {
+      if (caseTools.verifyCase(source, card)) {
         const alias = s.promptID ? 'case:' + digest(sid + ':' + s.promptID).slice(0, 12) : undefined
-        const hint = buildHint(card, Math.min(512, 1536 - turn.bytes), '用 mem.read 或 mem_read 回读', alias)
+        const hint = caseTools.buildHint(card, Math.min(512, 1536 - turn.bytes), '用 mem.read 或 mem_read 回读', alias)
         if (hint && injectBlock(e, hint, { systemFallback: false })) {
           turn.delivered = alias || true
           turn.card = card
@@ -197,7 +197,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     const row = capture.after(event)
     const turn = auto && state(event.sessionID).caseTurn
     if (row && turn && !turn.mutationStarted && !turn.delivered && !turn.checkedTool) {
-      turn.observed = [...new Set([...turn.observed, ...testCue(event, source.project)])].slice(0, 4)
+      turn.observed = [...new Set([...turn.observed, ...caseTools.testCue(event, source.project)])].slice(0, 4)
     }
     scheduleSync()
     return row
@@ -249,7 +249,17 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
 }
 
 async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
+  const methods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
+    ? (await import('./memory-method-recall.mjs')).methodTools : []
   await ctx.tool.transform((editor) => {
+    if (methods.length) {
+      editor.namespace({ name: 'method', description: '已授权的验证方法。' })
+      for (const { name, description, properties, required, execute } of methods) editor.add({
+        name, description, options: { namespace: 'method', codemode: true },
+        input: { type: 'object', properties, required, additionalProperties: false },
+        execute: async input => ({ content: JSON.stringify(execute(input, { cwd: ws })) }),
+      })
+    }
     editor.namespace({ name: 'mem', description: '本地长期记忆：查原话、任务、产物和执行证据' })
     const add = (name, description, properties, required, execute) => editor.add({
       name, description, options: { namespace: 'mem', codemode: true },

@@ -13,6 +13,16 @@ const debug = debuglog('memory-cases')
 const BATCH = 1024 * 1024
 const VERSION = 3
 const CARD_ROWID_SPAN = 2 ** 40
+const LEGACY_ADAPTERS = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
+export function portableCaseFormat(adapter, format) {
+  return format === 'journal-v1' && typeof adapter === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(adapter)
+    && !LEGACY_ADAPTERS.includes(adapter)
+}
+
+function supportedSource(adapter, format) {
+  return format === undefined ? LEGACY_ADAPTERS.includes(adapter) : portableCaseFormat(adapter, format)
+}
+
 let cache
 export const RESTORE_ORIGIN_FILE = 'restore-origin.json'
 const unavailable = () => ({ state: 'unavailable', cards: [] })
@@ -27,25 +37,27 @@ export function caseProject(cwd) {
   }
 }
 
-export function caseSource(adapter, root, cwd, { singleProject = false, tailPolicy } = {}) {
-  const streams = ['opencode', 'codex'].includes(adapter) ? ['stream', 'tools'] : ['stream']
-  const origin = restoreOrigin(adapter, root, streams)
+export function caseSource(adapter, root, cwd, { singleProject = false, tailPolicy, format } = {}) {
+  if (!supportedSource(adapter, format)) throw new TypeError('Unsupported case source')
+  const inlineToolText = adapter === 'codex' || format !== undefined
+  const streams = inlineToolText || adapter === 'opencode' ? ['stream', 'tools'] : ['stream']
+  const origin = restoreOrigin(adapter, root, streams, format)
   let project
   try {
     if (singleProject) project = origin?.originalRoot || real(root)
     else if (cwd && path.isAbsolute(cwd)) project = caseProject(cwd)
   } catch {}
-  return { adapter, root, project, singleProject, streams, tailPolicy, origin }
+  return { adapter, root, project, singleProject, streams, tailPolicy, origin, format, inlineToolText }
 }
 
-function restoreOrigin(adapter, root, streams) {
+function restoreOrigin(adapter, root, streams, format) {
   if (process.env.MEMORY_CASE_RESTORE !== '1') return null
   try {
     const file = path.join(root, RESTORE_ORIGIN_FILE)
     if (!fs.lstatSync(file).isFile()) return null
     const origin = JSON.parse(fs.readFileSync(file, 'utf8'))
     const valid = stream => Number.isSafeInteger(origin.streamBytes?.[stream]) && origin.streamBytes[stream] >= 0
-    if (origin?.adapter === adapter && typeof origin.originalRoot === 'string' && path.isAbsolute(origin.originalRoot)
+    if (origin?.adapter === adapter && origin.format === format && typeof origin.originalRoot === 'string' && path.isAbsolute(origin.originalRoot)
       && streams.every(valid)) return origin
   } catch {}
   return null
@@ -156,7 +168,7 @@ function mapRow(source, row, stream, offset, hash, bytes) {
     const kind = phase === 'call' || type === 'tool/call' ? 'call' : 'result'
     const evidence = (kind === 'call' ? row.input : row.output) || row.evidence
     if (evidence?.sha256) Object.assign(ref, { field: 'blob', sha256: evidence.sha256 })
-    else if (source.adapter !== 'codex' || typeof row.text !== 'string') ref.coverage = 'sample'
+    else if (!source.inlineToolText || typeof row.text !== 'string') ref.coverage = 'sample'
     const test = row.caseTest || null
     return { ...event, kind, data: { call: row.callID || row.callId, origin: row.callEventID, tool: row.tool,
       phase, path: row.files?.[0]?.path, error: row.error, test } }
@@ -560,12 +572,13 @@ export function runCaseSync(source, rebuild = false, batches = 8) {
 }
 
 const workers = new Map()
-export function startCaseSync(adapter, root) {
+export function startCaseSync(adapter, root, format) {
   if (mode() === 'off' || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
+  if (!supportedSource(adapter, format) || !path.isAbsolute(root)) return
   const key = `${adapter}:${root}`
   if (workers.has(key)) return workers.get(key)
   const node = /[\\/]node(?:\.exe)?$/i.test(process.execPath) ? process.execPath : process.env.OPENCODE_NODE || 'node'
-  const child = spawn(node, [fileURLToPath(import.meta.url), '--sync', adapter, root], {
+  const child = spawn(node, [fileURLToPath(import.meta.url), '--sync', adapter, root, ...(format ? [format] : [])], {
     detached: true, stdio: 'ignore', windowsHide: true,
   })
   child.on('error', error => debug('worker: %s', error.message))
@@ -576,8 +589,8 @@ export function startCaseSync(adapter, root) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && process.argv[2] === '--sync') {
-  const [, , , adapter, root] = process.argv
-  if (['opencode', 'dsh', 'workbuddy', 'zcode', 'codex'].includes(adapter) && root && path.isAbsolute(root)) {
-    runCaseSync(caseSource(adapter, root, undefined, { singleProject: adapter === 'dsh' }))
+  const [, , , adapter, root, format] = process.argv
+  if (supportedSource(adapter, format) && root && path.isAbsolute(root)) {
+    runCaseSync(caseSource(adapter, root, undefined, { singleProject: adapter === 'dsh', format }))
   }
 }

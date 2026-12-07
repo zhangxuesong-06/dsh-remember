@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
 import { caseSource, closeCaseIndexCache, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
 import { openJournal } from '../tools/mem-journal-write.mjs'
@@ -12,6 +12,24 @@ import * as shared from './method-recall.mjs'
 
 const cli = fileURLToPath(new URL('./method-recall.mjs', import.meta.url))
 const cue = '导航里程信息漏帧后位姿延迟，排查时间戳配对'
+
+test('OpenCode 试点使用和安装入口相同的方法工具参数', async () => {
+  const { registerMethodTools } = await import('./opencode-method-tools.mjs')
+  const tools = new Map(), calls = []
+  const ctx = { tool: { transform: callback => callback({ namespace() {}, add: entry => tools.set(entry.name, entry) }) } }
+  await registerMethodTools(ctx, async (name, input) => {
+    calls.push([name, input])
+    return '{"state":"ready"}'
+  })
+  const find = tools.get('find'), read = tools.get('read')
+  assert.deepEqual(find.input.required, ['mechanism'])
+  assert.equal((await find.execute({ mechanism: ' 按数组位置配对 ', symptom: ' 第二段姿态错配 ' })).content, '{"state":"ready"}')
+  await read.execute({ source: 'methods', ref: 'case:exact' })
+  assert.deepEqual(calls, [
+    ['find', { mechanism: ' 按数组位置配对 ', symptom: ' 第二段姿态错配 ' }],
+    ['read', { source: 'methods', ref: 'case:exact' }],
+  ])
+})
 
 function fixture(context, scenario, options) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'method-transfer-'))
@@ -88,10 +106,40 @@ test('带出处的方法跨领域检索和逐字回读，授权可撤回，私�
   assert.notEqual(proof.origin, found.ref)
   assert.ok(publication.text.includes(proof.origin))
   assert.ok(publication.text.endsWith(f.evidence))
+  const combined = run(['recall', '--with-proof', cue])
+  assert.deepEqual(combined, { state: 'ready', proof: { id: found.id, source: found.source, ref: found.ref,
+    origin: proof.origin, text: proof.text } })
+  assert.ok(Buffer.byteLength(JSON.stringify(combined) + '\n') <= 3072)
+  // Tuning cues use the observed pairing operation from the current implementation.
+  for (const query of [
+    '第二段姿态与观测不一致',
+    'second-segment attitude mismatch',
+  ]) {
+    assert.deepEqual(run(['recall', '--with-proof', query]), { state: 'ready', methods: [] }, query)
+  }
+  for (const query of [
+    '按数组下标给不同时间戳的样本配对',
+    'pair samples with different timestamps by array index',
+    '两路独立采样，用数组位置建立对应关系',
+    'join asynchronous streams using positional indices',
+  ]) {
+    assert.deepEqual(run(['recall', '--with-proof', query]), combined, query)
+  }
+  const differentCause = run(['recall', '当前配对键已经是时间戳，固定方向翻转'])
+  assert.equal(differentCause.methods[0]?.id, method.id)
+  assert.match(differentCause.methods[0].summary, /排除：.*坐标轴和符号/)
+  const alternate = fixture(context, 'async-alignment', { staged: true, history: f })
+  assert.notEqual(alternate.flight, f.flight)
+  assert.equal(alternate.shared, f.shared)
+  assert.equal(run(['recall', '--with-proof', cue], alternate.flight).state, 'denied')
+  const alternateLibrary = { methods: { ...library.methods, fromProject: alternate.flight } }
+  assert.deepEqual(run(['recall', '--with-proof', cue], alternate.flight, alternateLibrary), combined)
   assert.equal(run(['recall', cue], f.register).state, 'denied')
+  assert.deepEqual(run(['recall', '--with-proof', cue], f.register), { state: 'denied', methods: [] })
   assert.equal(run(['show', 'methods', found.ref], f.flight, {}).state, 'denied')
   assert.equal(run(['show', 'raw', found.ref]).state, 'denied')
   assert.equal(run(['recall', cue], f.flight, library, 'off').state, 'unavailable')
+  assert.equal(run(['recall', '--with-proof', cue], f.flight, library, 'off').state, 'unavailable')
   assert.equal(run(['show', 'methods', found.ref], f.flight, library, 'off').state, 'exact')
 
   const general = spawnSync(process.execPath, [fileURLToPath(new URL('./recall.mjs', import.meta.url)), 'recall', cue, '--cases', '--source', 'methods'], {
@@ -102,9 +150,80 @@ test('带出处的方法跨领域检索和逐字回读，授权可撤回，私�
 
   journal.append('stream.jsonl', { ws: f.publisher, kind: 'correction', supersedes: found.card, text: '撤回适用结论' })
   assert.equal(run(['recall', cue]).state, 'stale')
+  assert.deepEqual(run(['recall', '--with-proof', cue]), { state: 'stale', methods: [] })
   assert.equal(runCaseSync(scope).state, 'ready')
   assert.deepEqual(run(['recall', cue]).methods, [])
+  assert.deepEqual(run(['recall', '--with-proof', cue]), { state: 'ready', methods: [] })
   assert.equal(run(['show', 'methods', found.ref]).state, 'exact')
+
+  journal.append('stream.jsonl', { ...publication, id: 'method:wide',
+    text: publication.text.replace(/^method:[^\n]+/, 'method:wide') + '长'.repeat(1200) })
+  assert.equal(runCaseSync(scope).state, 'ready')
+  const bounded = run(['recall', '--with-proof', cue])
+  assert.deepEqual(bounded, run(['recall', cue]))
+  assert.equal(bounded.methods[0].id, 'wide')
+  journal.append('stream.jsonl', { ...publication, id: 'method:another', text: publication.text.replace(/^method:[^\n]+/, 'method:another') })
+  assert.equal(runCaseSync(scope).state, 'ready')
+  const ambiguous = run(['recall', '--with-proof', cue])
+  assert.deepEqual(ambiguous, run(['recall', cue]))
+  assert.equal(ambiguous.methods.length, 2)
+})
+
+test('五端方法入口共用授权、候选去重、逐字回读和参数校验', async context => {
+  const { findPublishedMethods, readPublishedMethod, publishedMethodCommand } =
+    await import('../dsh-memory/lib/memory-method-recall.mjs')
+  const f = fixture(context)
+  const previousMode = process.env.MEMORY_CASE_RECALL
+  process.env.MEMORY_CASE_RECALL = 'manual'
+  context.after(() => {
+    if (previousMode === undefined) delete process.env.MEMORY_CASE_RECALL
+    else process.env.MEMORY_CASE_RECALL = previousMode
+  })
+  const publication = shared.createMethodRecord(f.source, f.publisher, method, { file: testFile, name: testName })
+  const journal = openJournal(f.shared)
+  journal.append('stream.jsonl', publication)
+  const source = caseSource('codex', f.shared, f.publisher)
+  assert.equal(runCaseSync(source).state, 'ready')
+  const entry = { adapter: 'codex', root: f.shared, project: f.publisher, fromProject: f.flight, methods: true }
+  const ctx = { cwd: f.flight, registryJSON: JSON.stringify({ approved: entry, duplicate: entry }) }
+  const input = { mechanism: '按数组下标配对', symptom: '第二段姿态与观测不一致' }
+  const result = findPublishedMethods(input, ctx)
+  assert.equal(result.state, 'ready')
+  assert.equal(result.proof?.id, method.id, JSON.stringify(result))
+  assert.equal(result.proof.source, 'approved')
+  assert.equal(result.proof.text, publication.text)
+  assert.ok(publication.text.includes(result.proof.origin))
+  assert.deepEqual(publishedMethodCommand(['find', '--mechanism', input.mechanism, '--symptom', input.symptom], ctx), result)
+  const ref = { source: 'duplicate', ref: result.proof.ref }
+  const read = readPublishedMethod(ref, ctx)
+  assert.equal(read.state, 'exact')
+  assert.equal(read.text, result.proof.text)
+  assert.equal(read.origin, result.proof.origin)
+  assert.deepEqual(publishedMethodCommand(['show', ref.source, ref.ref], ctx), read)
+  const general = spawnSync(process.execPath, [
+    fileURLToPath(new URL('./recall.mjs', import.meta.url)), 'methods', 'find', '--mechanism', input.mechanism, '--symptom', input.symptom,
+  ], { cwd: ctx.cwd, encoding: 'utf8', env: { ...process.env, MEMORY_CASE_SOURCES: ctx.registryJSON } })
+  assert.equal(general.status, 0, general.stderr)
+  assert.deepEqual(JSON.parse(general.stdout), result)
+
+  for (const denied of [{ cwd: f.register }, { cwd: '.' }, { registryJSON: '{' },
+    { registryJSON: JSON.stringify({ approved: { ...entry, methods: false }, duplicate: { ...entry, methods: false } }) }]) {
+    assert.deepEqual(findPublishedMethods(input, { ...ctx, ...denied }), { state: 'denied', methods: [] })
+    assert.deepEqual(readPublishedMethod(ref, { ...ctx, ...denied }), { state: 'denied' })
+  }
+  for (const invalid of [{ mechanism: '' }, { mechanism: 1 }, { mechanism: 'x'.repeat(257) },
+    { ...input, symptom: ' ' }, { ...input, symptom: 'x'.repeat(257) }, { ...input, symptom: null }]) {
+    assert.deepEqual(findPublishedMethods(invalid, ctx), { state: 'invalid' })
+  }
+  assert.deepEqual(readPublishedMethod({ source: 'approved', ref: '' }, ctx), { state: 'invalid' })
+  assert.deepEqual(publishedMethodCommand(['find', '--symptom', 'oops'], ctx), { state: 'invalid' })
+
+  const pathToStream = path.join(f.shared, 'stream.jsonl')
+  const before = fs.readFileSync(pathToStream, 'utf8')
+  fs.writeFileSync(pathToStream, before.replace('异步流', '同步流'))
+  assert.equal(readPublishedMethod(ref, ctx).state, 'corrupt')
+  fs.unlinkSync(pathToStream)
+  assert.equal(readPublishedMethod(ref, ctx).state, 'missing')
 })
 
 for (const scenario of ['async-alignment', 'axis-sign']) {
@@ -122,3 +241,166 @@ for (const scenario of ['async-alignment', 'axis-sign']) {
     assert.equal(fs.readFileSync(path.join(f.flight, 'flight.test.mjs'), 'utf8'), f.flightTest)
   })
 }
+
+test('合成第六端用同一基座索引、授权查询和恢复，无需登记宿主名称', async context => {
+  const { findPublishedMethods, readPublishedMethod } = await import('../dsh-memory/lib/memory-method-recall.mjs')
+  const { startCaseSync } = await import('../dsh-memory/lib/memory-case-index.mjs')
+  const { once } = await import('node:events')
+  const f = fixture(context)
+  const adapter = 'fixture-harness'
+  const format = 'journal-v1'
+  const previous = Object.fromEntries(['MEMORY_CASE_RECALL', 'MEMORY_DISABLE_MAINTENANCE', 'MEMORY_CASE_RESTORE'].map(name => [name, process.env[name]]))
+  Object.assign(process.env, { MEMORY_CASE_RECALL: 'manual', MEMORY_DISABLE_MAINTENANCE: '0' })
+  delete process.env.MEMORY_CASE_RESTORE
+  context.after(() => {
+    for (const [name, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+
+  assert.throws(() => caseSource(adapter, f.shared, f.publisher), /Unsupported case source/)
+  assert.throws(() => caseSource('codex', f.shared, f.publisher, { format }), /Unsupported case source/)
+  const source = caseSource(adapter, f.shared, f.publisher, { format })
+  assert.deepEqual(source.streams, ['stream', 'tools'])
+  const journal = openJournal(f.shared)
+  const publication = shared.createMethodRecord(f.source, f.publisher, method, { file: testFile, name: testName })
+  const originalToolOutput = '独立工具回执 fixture_call\r\n  保留原字节 🙂'
+  journal.append('stream.jsonl', publication)
+  journal.append('tools.jsonl', { id: 'fixture-call', ws: f.publisher, type: 'tool/result', phase: 'completed',
+    tool: 'fixture_call', text: originalToolOutput }, { dedupeKey: 'fixture-call' })
+  journal.append('tools.jsonl', { id: 'fixture-call', ws: f.publisher, type: 'tool/result', phase: 'completed',
+    tool: 'fixture_call', text: '不得覆盖' }, { dedupeKey: 'fixture-call' })
+  assert.equal(journal.rows('tools.jsonl').length, 1)
+  assert.deepEqual(await once(startCaseSync(adapter, f.shared, format), 'close'), [0, null])
+  const entry = { adapter, format, root: f.shared, project: f.publisher, fromProject: f.flight, methods: true }
+  const registry = entry => JSON.stringify({ methods: entry, tools: { ...entry, methods: false } })
+  const ctx = { cwd: f.flight, registryJSON: registry(entry) }
+  const found = findPublishedMethods({ mechanism: '数组下标配对' }, ctx)
+  assert.equal(found.proof?.text, publication.text)
+  const ref = { source: 'methods', ref: found.proof.ref }
+  assert.deepEqual(readPublishedMethod(ref, ctx), { state: 'exact', text: publication.text, origin: found.proof.origin })
+  assert.deepEqual(readPublishedMethod(ref, { ...ctx, registryJSON: '{}' }), { state: 'denied' })
+  assert.deepEqual(readPublishedMethod(ref, { ...ctx, registryJSON: registry({ ...entry, format: 'invalid' }) }), { state: 'denied' })
+  assert.deepEqual(readPublishedMethod(ref, { ...ctx, cwd: f.register }), { state: 'denied' })
+
+  const cliHere = path.dirname(cli)
+  const run = (file, args, registryJSON = ctx.registryJSON) => {
+    const run = spawnSync(process.execPath, [path.resolve(cliHere, file), ...args], { cwd: ctx.cwd, encoding: 'utf8',
+      env: { ...process.env, MEMORY_CASE_SOURCES: registryJSON } })
+    assert.equal(run.status, 0, run.stderr)
+    return JSON.parse(run.stdout)
+  }
+  const { cards } = run('recall.mjs', ['recall', 'fixture_call', '--cases', '--source', 'tools'])
+  const tool = ['show', cards[0].evidence[0].ref, '--source', 'tools']
+  assert.deepEqual(run('recall.mjs', tool), { state: 'exact', text: originalToolOutput })
+  const { snapshot: { name } } = run('../tools/mem-maintenance.mjs', ['--root', f.shared, '--backup', '--adapter', adapter, '--format', format])
+  const snapshot = path.join(f.shared, 'snapshots', name)
+  const detached = path.join(path.dirname(f.shared), 'detached-fixture')
+  closeCaseIndexCache()
+  fs.renameSync(f.shared, detached)
+  const output = run('restore-memory.mjs', ['--adapter', adapter, '--format', format,
+    '--snapshot', path.join(detached, 'snapshots', path.basename(snapshot)), '--output', f.register])
+  process.env.MEMORY_CASE_RESTORE = '1'
+  const restored = { ...entry, root: output.ledger }
+  assert.equal(runCaseSync(caseSource(adapter, restored.root, f.publisher, { format })).state, 'ready')
+  assert.deepEqual(run('recall.mjs', tool, registry(restored)), { state: 'exact', text: originalToolOutput })
+  assert.deepEqual(readPublishedMethod(ref, { ...ctx, registryJSON: registry(restored) }),
+    { state: 'exact', text: publication.text, origin: found.proof.origin })
+})
+
+test('五端方法工具的安装入口返回同一证据，DSH 另验同目录身份线', async context => {
+  const { buildMarketplace } = await import('../codex-memory/install.mjs')
+  const { buildPackage } = await import('./tools/build-package.mjs')
+  const f = fixture(context)
+  const base = path.dirname(f.shared)
+  const publication = shared.createMethodRecord(f.source, f.publisher, method, { file: testFile, name: testName })
+  openJournal(f.shared).append('stream.jsonl', publication)
+  assert.equal(runCaseSync(caseSource('codex', f.shared, f.publisher)).state, 'ready')
+  const allowed = { adapter: 'codex', root: f.shared, project: f.publisher, fromProject: f.flight, methods: true }
+  const registry = JSON.stringify({ methods: allowed })
+  const env = { ...process.env, MEMORY_CASE_RECALL: 'manual', MEMORY_CASE_SOURCES: registry,
+    MEMORY_DISABLE_MAINTENANCE: '1', OPENCODE_MEM_HOME: path.join(base, 'oc'), ZCODE_MEM_HOME: path.join(base, 'zc'),
+    DSH_HOME: path.join(base, 'dsh-home'), HOME: base, USERPROFILE: base }
+  const run = (args, input, overrides) => {
+    const run = spawnSync(process.execPath, args, { cwd: f.flight, env: { ...env, ...overrides }, input, encoding: 'utf8' })
+    assert.equal(run.status, 0, run.stderr + run.stdout)
+    return run.stdout.trim()
+  }
+  const specifier = url => JSON.stringify(new URL(url, import.meta.url).href)
+  const mechanism = '按数组下标配对'
+  const find = ['find', '--mechanism', mechanism]
+  const marketplace = buildMarketplace(path.join(base, 'market'))
+  const codex = path.join(marketplace, 'plugins', 'codex-memory', 'agent-memory', 'recall.mjs')
+  const codexProof = JSON.parse(run([codex, 'methods', ...find])).proof
+  assert.equal(codexProof.text, publication.text)
+  const show = ['show', codexProof.source, codexProof.ref]
+  const readback = JSON.parse(run([codex, 'methods', ...show]))
+
+  run([fileURLToPath(new URL('../workbuddy-memory/install.mjs', import.meta.url))])
+  const buddy = path.join(base, '.workbuddy', 'skills', 'self-memory', 'bin', 'mem.mjs')
+  assert.deepEqual(JSON.parse(run([buddy, 'methods', ...find])).proof, codexProof)
+  assert.deepEqual(JSON.parse(run([buddy, 'methods', ...show])), readback)
+
+  const zcode = path.join(base, 'zcode-package')
+  buildPackage('zcode', zcode)
+  fs.mkdirSync(env.ZCODE_MEM_HOME)
+  fs.writeFileSync(path.join(env.ZCODE_MEM_HOME, 'config.json'), JSON.stringify({ exclude: [], workspaces: [f.flight] }))
+  const rpc = (id, name, args) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+  const zResults = run([path.join(zcode, 'bin', 'mcp.mjs')],
+    [rpc(1, 'memory_method_find', { mechanism }), rpc(2, 'memory_method_read', { source: codexProof.source, ref: codexProof.ref })].join('\n') + '\n')
+    .split('\n').map(value => JSON.parse(JSON.parse(value).result.content[0].text))
+  assert.deepEqual(zResults, [{ state: 'ready', proof: codexProof }, readback])
+
+  const proof = JSON.stringify(codexProof)
+  const text = JSON.stringify(readback)
+  run(['--input-type=module', '-'], `
+    import assert from 'node:assert/strict'
+    import { registerHooks } from 'node:module'
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === '@opencode/plugin') return { url: 'data:text/javascript,export const Plugin={define:x=>x}', shortCircuit: true }
+      return next(specifier, context)
+    } })
+    const { default: plugin } = await import(${specifier('../plugin/self-memory/index.js')})
+    const tools = new Map()
+    const hook = async () => ({ dispose() {} })
+    const cleanup = await plugin.setup({ location: { directory: process.cwd() }, session: { hook },
+      tool: { hook, transform: fn => fn({ namespace() {}, add: tool => tools.set(tool.options.namespace + '.' + tool.name, tool) }) } })
+    assert.equal(typeof cleanup, 'function')
+    const find = tools.get('method.find')
+    const read = tools.get('method.read')
+    assert.deepEqual(JSON.parse((await find.execute({ mechanism: ${JSON.stringify(mechanism)} })).content).proof, ${proof})
+    assert.deepEqual(JSON.parse((await read.execute({ source: ${JSON.stringify(codexProof.source)}, ref: ${JSON.stringify(codexProof.ref)} })).content), ${text})
+    process.env.MEMORY_CASE_SOURCES = '{}'
+    assert.equal(JSON.parse((await find.execute({ mechanism: ${JSON.stringify(mechanism)} })).content).state, 'denied')
+    await cleanup()
+  `)
+
+  const dsh = path.join(base, 'dsh-package')
+  buildPackage('dsh', dsh)
+  const config = path.join(env.DSH_HOME, 'dsh-memory')
+  fs.mkdirSync(config, { recursive: true })
+  fs.writeFileSync(path.join(config, 'config.json'), JSON.stringify({
+    enabled: true, backfillOnMount: false, lines: [{ cwd: f.flight, name: 'first', root: 'first' }, { cwd: f.flight, name: 'other', root: 'other' }],
+  }))
+  run(['--input-type=module', '-'], `
+    import assert from 'node:assert/strict'
+    import { apply } from ${JSON.stringify(pathToFileURL(path.join(dsh, 'index.js')).href)}
+    const fake = id => {
+      const tools = new Map()
+      const agent = { id, session: { id, header: { cwd: process.cwd() }, deriveMessages: () => [] },
+        ctx: { on() {}, tools: { register(tool) { tools.set(tool.name, tool) } }, systemPrompt: { context() {}, section() {} } } }
+      return { agent, tools }
+    }
+    const a = fake('first'), b = fake('other')
+    apply({ on() {}, effect() {}, agents: { list: () => [a.agent, b.agent] }, interval() {}, get() {} })
+    const lookup = async tools => JSON.parse((await tools.get('memory_method_find').execute({ mechanism: ${JSON.stringify(mechanism)} })).text)
+    assert.deepEqual((await lookup(a.tools)).proof, ${proof})
+    assert.deepEqual(JSON.parse((await a.tools.get('memory_method_read').execute({
+      source: ${JSON.stringify(codexProof.source)}, ref: ${JSON.stringify(codexProof.ref)},
+    })).text), ${text})
+    assert.equal((await lookup(b.tools)).state, 'denied')
+    process.env.MEMORY_CASE_SOURCES = '{}'
+    assert.equal((await lookup(a.tools)).state, 'denied')
+  `, { MEMORY_CASE_SOURCES: JSON.stringify({ methods: { ...allowed, fromLine: 'first' } }), DSH_DISABLE_MAINTENANCE: '1' })
+})

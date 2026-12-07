@@ -34,6 +34,7 @@ import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
 import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
+import { methodTools } from './lib/memory-method-recall.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,
@@ -481,6 +482,24 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     push(() => agent.ctx.tools.register(rememberTool(l, cfg)))
     push(() => agent.ctx.tools.register(statsTool(l, cfg)))
     push(() => agent.ctx.tools.register(readTool(l, cfg)))
+    if (process.env.MEMORY_CASE_SOURCES !== undefined) {
+      for (const { name, description, properties, required, execute } of methodTools) {
+        push(() => agent.ctx.tools.register({
+          name: 'memory_method_' + name, description,
+          parameters: { type: 'object', properties, required, additionalProperties: false },
+          output: {
+            schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
+            render: (_args, result) => [{ type: 'text', text: result.text }],
+          },
+          async execute(input) {
+            const current = lineOf(cwd, sid)
+            const result = current && current.name === line.name
+              ? execute(input, { cwd, identityLine: line.name }) : { state: 'denied' }
+            return { text: JSON.stringify(result) }
+          },
+        }))
+      }
+    }
 
     try {
       ctx.effect(() => () => {

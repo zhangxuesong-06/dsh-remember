@@ -10,6 +10,7 @@ import { snapshot, readBlob, artifactPaths } from '../mem-artifacts.mjs'
 import { injectBackground } from '../mem-context.mjs'
 import { setupMemory } from '../mem-plugin.mjs'
 import { caseSource, closeCaseIndexCache, runCaseSync } from '../memory-case-index.mjs'
+import * as caseTools from '../memory-case-hint.mjs'
 
 const base = process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA, 'Temp/opencode') : os.tmpdir()
 fs.mkdirSync(base, { recursive: true })
@@ -409,7 +410,7 @@ test('OpenCode 用宿主 shell ID 核对实际目录，相同命令的并发调�
   delete env.NODE_TEST_CONTEXT
   const { stdout, status } = spawnSync(process.execPath, ['--test', '--test-reporter=tap', test], { cwd: root, env, encoding: 'utf8' })
   assert.equal(status, 0)
-  const capture = createCapture(core, root, { caseTests: true, shellEvents: true })
+  const capture = createCapture(core, root, { caseTools, shellEvents: true })
   const calls = ['local', 'foreign', 'wrong-message', 'missing'].map(id => ({ tool: 'shell', sessionID: 'test',
     messageID: 'assistant', id, input: { command, ...(id === 'foreign' ? { workdir: root } : {}) } }))
   for (const call of calls) capture.before(call)
@@ -429,7 +430,7 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
   const file = 'export.test.mjs'
   const name = 'retries share export_id'
   fs.writeFileSync(path.join(root, file), `import test from 'node:test'\nimport assert from 'node:assert/strict'\nimport count from './count.mjs'\ntest('${name}', () => assert.equal(count, 1))\n`)
-  const capture = createCapture(core, root, { caseTests: true })
+  const capture = createCapture(core, root, { caseTools })
   capture.user('old', 'old-user', '导出断了再点别多一份', 1)
   const env = { ...process.env }
   delete env.NODE_TEST_CONTEXT

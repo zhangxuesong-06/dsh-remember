@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util'
 import { createJournal, scanFile } from '../tools/mem-journal.mjs'
 import { verifyBlobs as verifyOpenCodeBlobs } from '../tools/mem-verify-blobs.mjs'
 import { createIntegrity, scan, verifyBlobs as verifyDshBlobs } from '../dsh-memory/lib/evidence.mjs'
-import { RESTORE_ORIGIN_FILE } from '../dsh-memory/lib/memory-case-index.mjs'
+import { portableCaseFormat, RESTORE_ORIGIN_FILE } from '../dsh-memory/lib/memory-case-index.mjs'
 
 const journal = {
   origin: 'root',
@@ -92,13 +92,16 @@ function verifyCopy(ledger, format, blobs) {
   }
 }
 
-function restore(adapter, input, output) {
-  const format = formats[adapter]
+function restore(adapter, input, output, layout) {
+  const format = layout ? formats.codex : formats[adapter]
   const snapshot = fs.realpathSync.native(input)
   const parent = fs.realpathSync.native(output)
   let manifest
   try { manifest = readJson(regularFile(snapshot, 'manifest.json', true)) }
   catch (error) { throw corrupt(`manifest.json: ${error.message}`) }
+  if (layout && (manifest?.adapter !== adapter || manifest.format !== layout)) {
+    throw corrupt('manifest.json: adapter or journal format mismatch')
+  }
   const originalPath = manifest?.[format.origin]
   const originalRoot = manifest?.caseRoot ?? originalPath
   const files = [...format.journals, ...format.state]
@@ -151,7 +154,7 @@ function restore(adapter, input, output) {
     if (!manifest.blobHashes && count(backupBlobs) && entries.length < backupBlobs) {
       throw new Error(`MISSING_BLOB: legacy manifest recorded ${backupBlobs} entries, found ${entries.length}`)
     }
-    fs.writeFileSync(path.join(ledger, RESTORE_ORIGIN_FILE), JSON.stringify({ adapter, originalRoot, streamBytes }), { flag: 'wx' })
+    fs.writeFileSync(path.join(ledger, RESTORE_ORIGIN_FILE), JSON.stringify({ adapter, originalRoot, streamBytes, format: layout }), { flag: 'wx' })
     return { adapter, root, ledger, verification }
   } catch (error) {
     if (path.dirname(root) === parent) fs.rmSync(root, { recursive: true, force: true })
@@ -160,11 +163,13 @@ function restore(adapter, input, output) {
 }
 
 try {
-  const { values } = parseArgs({ options: { adapter: { type: 'string' }, snapshot: { type: 'string' }, output: { type: 'string' } } })
-  if (!Object.hasOwn(formats, values.adapter) || !values.snapshot || !values.output) {
-    throw new Error(`用法: node agent-memory/restore-memory.mjs --adapter ${Object.keys(formats).join('|')} --snapshot <快照目录> --output <已存在的输出父目录>`)
+  const { values } = parseArgs({ options: { adapter: { type: 'string' }, format: { type: 'string' },
+    snapshot: { type: 'string' }, output: { type: 'string' } } })
+  const supported = values.format === undefined ? Object.hasOwn(formats, values.adapter) : portableCaseFormat(values.adapter, values.format)
+  if (!supported || !values.snapshot || !values.output) {
+    throw new Error(`用法: node agent-memory/restore-memory.mjs --adapter ${Object.keys(formats).join('|')}|<id> --snapshot <快照目录> --output <已存在的输出父目录> [--format journal-v1]`)
   }
-  console.log(JSON.stringify(restore(values.adapter, values.snapshot, values.output), null, 2))
+  console.log(JSON.stringify(restore(values.adapter, values.snapshot, values.output, values.format), null, 2))
 } catch (error) {
   console.error(error.code === 'ERR_STRING_TOO_LONG' ? 'UNVERIFIED_SNAPSHOT: journal exceeds the verifier string limit' : error.message)
   process.exitCode = 1

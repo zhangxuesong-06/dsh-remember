@@ -2,13 +2,12 @@
 import { sha256 } from './mem-journal-write.mjs'
 import { artifactPaths, snapshot, putBlob } from './mem-artifacts.mjs'
 import { excerpt } from './mem-context.mjs'
-import { tapPath, testObservation } from './memory-case-hint.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
 
 const keyOf = (...parts) => sha256(JSON.stringify(parts))
 const fileOperation = (tool) => /(?:^|[._])(read|write|edit|patch|glob|grep|list|ls|rg|multiedit|multi_edit|apply_patch)$/.test(String(tool))
-function testLocation(tool, input, ws, cwd) {
+function testLocation(tapPath, tool, input, ws, cwd) {
   const test = tapPath(tool, input)
   if (!test || typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null
   try {
@@ -19,7 +18,7 @@ function testLocation(tool, input, ws, cwd) {
   } catch { return null }
 }
 
-export function createCapture(core, ws, { caseTests = false, shellEvents = false } = {}) {
+export function createCapture(core, ws, { caseTools, shellEvents = false } = {}) {
   const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
   let known
   const assistantSeen = new Map()
@@ -51,7 +50,7 @@ export function createCapture(core, ws, { caseTests = false, shellEvents = false
   function shellEvent(type, data) {
     if (type === 'shell.created') {
       const info = data.info
-      if (!info?.id || !tapPath('shell', info)) return
+      if (!info?.id || !caseTools?.tapPath('shell', info)) return
       shells.set(info.id, info)
       if (shells.size > 64) shells.delete(shells.keys().next().value)
     } else {
@@ -141,7 +140,7 @@ export function createCapture(core, ws, { caseTests = false, shellEvents = false
     if (prior) return prior
     const input = e.input ?? {}
     const files = artifactPaths(e.tool, input, ws).map((p) => snapshot(ROOT, p))
-    const testPath = caseTests && testLocation(e.tool, input, ws, input.workdir ?? (shellEvents ? ws : null))
+    const testPath = caseTools && testLocation(caseTools.tapPath, e.tool, input, ws, input.workdir ?? (shellEvents ? ws : null))
     if (testPath) files.push(snapshot(ROOT, testPath, 256 * 1024))
     return rememberTool({ sid, ws, callID, messageID: e.messageID, turnID: latestTurn(sid),
       tool: e.tool, phase: 'call', eventKey, fileOp: !!files.length || fileOperation(e.tool),
@@ -172,14 +171,14 @@ export function createCapture(core, ws, { caseTests = false, shellEvents = false
     const call = toolByCall.get(`${sid}|${callID}`) || null
     const cwd = shellEvents ? shellDirs.get(call) : e.input?.workdir
     shellDirs.delete(call)
-    const testPath = caseTests && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
-      && testLocation(e.tool, e.input, ws, cwd) === call.testPath && call.testPath
+    const testPath = caseTools && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
+      && testLocation(caseTools.tapPath, e.tool, e.input, ws, cwd) === call.testPath && call.testPath
     const paths = call?.files?.map((f) => f.path) || artifactPaths(e.tool, e.input, ws)
     const files = paths.filter(p => p !== call?.testPath || testPath)
       .map(p => ({ path: p, before: call?.files?.find(f => f.path === p) || { state: 'unknown' }, after: snapshot(ROOT, p) }))
     const testFile = testPath && files.find(file => file.path === testPath)
     const caseTest = testFile && e.status === 'completed'
-      ? testObservation(e.input, e.result, testFile.before?.sha256, testFile.after?.sha256) : null
+      ? caseTools.testObservation(e.input, e.result, testFile.before?.sha256, testFile.after?.sha256) : null
     const error = e.error ? { name: e.error.name, message: e.error.message || String(e.error), ...e.error } : undefined
     const row = rememberTool({ sid, ws, callID, messageID: e.messageID, turnID: call?.turnID || latestTurn(sid),
       tool: e.tool, phase: e.status === 'completed' ? 'completed' : 'error', eventKey, fileOp: !!files.length || fileOperation(e.tool),

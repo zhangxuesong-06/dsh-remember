@@ -84,6 +84,8 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 五端总验收使用 `node agent-memory/eval-cases.mjs --check --all-adapters --input "<模型试验结果.json>"`。每条运行额外记录 `adapter`（`opencode`、`codex`、`dsh`、`workbuddy` 或 `zcode`）和 `provider`。`provider: "real"` 只用于实际模型会话。自动组声称正确复用时，还需填写同一可复查轨迹中的 `trace.delivered`、`trace.checked` 和 `trace.firstAction` 事件序号，并记录最终测试结果。验证器按宿主分别评分，校验事件顺序，要求任务首查与工具后出现线索两类均有正确复用，并排除无关场景的复用计分。缺少任何一端都保持待验。保存原始会话证据供复核，输入记录本身属于试验报告。
 
+用开发侧 `memory/five-adapter-eval.mjs collect --suite same-project --root <试验根> --out <评分输入>` 从登记的 `<adapter>/<suite>/<scenario>/<repetition>/<mode>/result.json` 生成输入。采集器核对实际请求的模型、时间和用量，生成供正式评分读取的 `evidence`，并单独列出不能计分的轨迹。能确认失败且有完整用量的运行仍参与评分。保留原始请求元数据供复核。
+
 自动组的负例也要记录送达情况。核对完整请求轨迹并确认全程没有案例提示时，填写 `"trace": {"delivered": null}`。如果出现提示，记录首次送达的事件序号。观测缺失时省略该字段，验证器会保留静默待验状态。
 
 ### 开发中途跨项目回查试验
@@ -92,9 +94,19 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 `node agent-memory/method-recall.mjs show <source> <case:ref>` 回读获授权的方法及当时发布的逐字验证结果，同时附原始证据引用 `origin`。撤回方法会停止推荐，旧发布引用仍可在授权范围回读。撤回来源授权会拒绝之后的回读。试验用程序生成记录后通过 `runCaseSync` 更新现有案例索引。发布样本见 `agent-memory/fixtures/method-transfer.mjs` 和 `agent-memory/method-recall.test.mjs`。该入口目前从源码执行，安装版仍分开验收。
 
+`node agent-memory/method-recall.mjs recall --with-proof "<故障线索>"` 将查找和明确请求的逐字回读合成一次调用。所有授权来源索引就绪、候选唯一且完整响应可放进 3,072 UTF-8 字节时，`proof` 同时给出正文、发布引用和原始出处。候选存在歧义、索引有滞后或证据超过预算时，沿现有候选列表和 `show` 核对。模型仍需在首次修改前核对当前代码和证据适用条件。
+
+共享运行时的命令入口是 `node agent-memory/recall.mjs methods find --mechanism "<当前代码中的操作>"`，可加 `--symptom "<简单现象>"`。已有引用用 `methods show <source> <case:ref>`。发布与旧试验命令仍由 `method-recall.mjs` 提供。
+
+OpenCode 提供 `method.find({mechanism, symptom})` 和 `method.read({source, ref})`。DSH 与 ZCode 使用 `memory_method_find` 和 `memory_method_read`。配置 `MEMORY_CASE_SOURCES` 后宿主注册方法工具。Codex 与 WorkBuddy 通过各自安装包的 `methods find` 和 `methods show` 调用同一实现。DSH 命名身份线只接纳 `fromLine` 与当前线名一致的授权条目。模型用当前代码或测试中观察到的操作查询，可再补一句现象。
+
+候选适配器可在显式来源授权中指定唯一的 `adapter` 和 `"format":"journal-v1"`。账本沿用共享只追加写入，`stream.jsonl` 保存正文和发布记录，`tools.jsonl` 保存工具证据。归档和恢复使用相同的 `--adapter <id> --format journal-v1` 参数。该格式已做合成登记、授权查找和脱离原账本恢复，宿主钩子与真实模型行为仍需按同一契约验收。
+
 `node agent-memory/eval-cases.mjs --check --method-transfer --input "<真实模型轨迹.json>"` 单端预检。加 `--all-adapters` 要求五端各自提交完整轨迹。这组评估与上文的既有首查覆盖共同用于验收。三种模式为 `baseline`、`skill`、`reminder`，每题至少三次，沿用模型、快照、准确率与整题输入核对。新轨迹字段包括正常修改 `earlierWrite`、首次暴露 `exposed`、首次提醒 `reminded`、查询 `query`、回读 `read`、现状核对 `checked`、该子问题首改 `firstAction`、回归 `tested`。另填写当前项目 `project`、原项目 `sourceProject`、方法 `method` 和回读引用 `ref`。由真实请求及工具事件导出时间顺序。
 
 对照夹具先要求完成常规修改，再由首次仿真实跑暴露原始失败。提醒组要记录失败暴露后实际送达的提醒。基线组和技能组的 `reminded` 必须为 `null`。首次回读后的现状核对需要有新的当前实现读取证据。
+
+使用相同采集入口并指定 `--suite method-transfer`。未授权场景至少要保留一次技能组在故障暴露后实际查得 `denied` 的 `trace.lookup`。
 
 `reminded:null` 表示已经观测到没有提醒，`skill` 组凭工作流自行查询。根因不同的负例可查到旧方法，核对后主动排除时填写 `rejected:true`。无历史、未授权或已撤回时，`method` 和 `ref` 均为 `null`。回环脚本或只读出编号均不能用于真实模型复用评分。
 

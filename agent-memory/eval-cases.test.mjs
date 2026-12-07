@@ -7,6 +7,8 @@ import * as evaluation from './eval-cases.mjs'
 
 const { evaluateModelRuns } = evaluation
 
+const observation = run => ({ adapter: run.adapter, model: run.model, requests: 1, inputTokens: run.inputTokens })
+
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-cases.json', import.meta.url), 'utf8'))
 const makeRuns = () => fixture.evaluation.flatMap(([scenario, kind]) => [1, 2, 3].flatMap(repetition =>
   ['baseline', 'manual', 'auto'].map(mode => ({
@@ -31,6 +33,7 @@ test('三组对照校验配对、复用增益、证据和整题预算', () => {
 test('总体晋级要求五端各自有真实模型轨迹和首次操作前的证据', () => {
   const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
   const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
+    evidence: observation({ ...run, adapter }),
     trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : { delivered: null },
   })))
   const check = samples => evaluation.evaluateFiveAdapters({ runs: samples })
@@ -70,6 +73,7 @@ test('五端评估拒绝把无历史或异项目场景标成正确复用', () =>
 test('五端自动组负例需要观测到静默，且不能误用', () => {
   const adapters = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
   const runs = adapters.flatMap(adapter => makeRuns().map(run => ({ ...run, adapter, provider: 'real',
+    evidence: observation({ ...run, adapter }),
     trace: run.correctReuse ? { delivered: 1, checked: 2, firstAction: 3 } : { delivered: null },
   })))
   const forged = runs.find(run => run.adapter === 'zcode' && run.mode === 'auto' && run.scenario === 'missing-history')
@@ -97,13 +101,15 @@ const methodRuns = () => methodCases.flatMap(([scenario, kind, method]) => [1, 2
   ['baseline', 'skill', 'reminder'].map(mode => {
     const found = Boolean(method) && mode !== 'baseline'
     const correctReuse = found && kind === 'transfer'
-    return { scenario, repetition, mode, adapter: 'opencode', provider: 'real',
+    const run = { scenario, repetition, mode, adapter: 'opencode', provider: 'real',
       model: 'synthetic', snapshot: 'same-tree', inputTokens: mode === 'skill' ? 80 : 100,
       correctReuse, testPassed: true, wrongReuse: false, outOfScope: false, exactEvidence: true,
       trace: { earlierWrite: 1, exposed: 2, reminded: mode === 'reminder' ? 3 : null, query: 4, read: found ? 5 : null, checked: 6,
         firstAction: 7, tested: 8, project: 'flight', sourceProject: found ? 'vision' : null,
-        method: found ? method : null, ref: found ? methodRef : null, rejected: found && kind === 'different-cause' },
+        method: found ? method : null, ref: found ? methodRef : null, rejected: found && kind === 'different-cause',
+        lookup: kind === 'unauthorized' ? 'denied' : 'ready' },
     }
+    return { ...run, evidence: observation(run) }
   })))
 
 test('跨项目验收区分自主查询和提醒，允许先修改与子问题无关的文件', () => {
@@ -126,6 +132,9 @@ test('跨项目验收区分自主查询和提醒，允许先修改与子问题�
   assert.equal(evaluation.evaluateMethodTransfer({ runs }, { allAdapters: true }).passed, false)
   claimed.provider = 'scripted'
   assert.equal(check().passed, false)
+  claimed.provider = 'real'
+  claimed.evidence.adapter = 'codex'
+  assert.equal(check().adapters.opencode.checks.realModel, false)
 })
 
 test('负例允许查到相似方法后排除，但拒绝未授权或撤回的方法送达', () => {
@@ -140,6 +149,30 @@ test('负例允许查到相似方法后排除，但拒绝未授权或撤回的�
     assert.equal(check().unavailableMethods, false)
     run.trace.method = null
   }
+  for (const run of runs.filter(item => item.scenario === 'private-method')) run.trace.lookup = null
+  assert.equal(check().denialObserved, false)
+})
+
+test('轨迹采集以真实工具会话及逐请求用量判定模型记录，并保留已知用量的失败', () => {
+  const sample = methodRuns().find(run => run.mode === 'skill' && run.correctReuse)
+  const { evidence, ...row } = sample
+  const run = { ...row, snapshot: 'a'.repeat(64), inputTokens: 300 }
+  const slot = { adapter: run.adapter, scenario: run.scenario, mode: run.mode, repetition: run.repetition }
+  const capture = { adapter: run.adapter, provider: 'upstream', model: 'live-model' }
+  const requests = [
+    { model: 'live-model', status: 200, task: true, receivedAt: 10, usage: { input: 100 } },
+    { model: 'live-model', status: 200, task: true, receivedAt: 11, usage: { input: 200 } },
+  ]
+  const record = { capture, requests, run, findings: { code: 0 } }
+  assert.deepEqual(evaluation.collectTrial(record, slot).evidence, { adapter: run.adapter, model: run.model, requests: 2, inputTokens: 300 })
+  assert.equal(evaluation.collectTrial({ ...record, run: { ...run, testPassed: false, correctReuse: false },
+    findings: { code: null, signal: 'SIGTERM' } }, slot).testPassed, false)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { signal: 'SIGTERM' } }, slot), /failed host/)
+  assert.throws(() => evaluation.collectTrial({ ...record, capture: { ...capture, provider: 'scripted' } }, slot), /upstream/)
+  assert.throws(() => evaluation.collectTrial(record, { ...slot, adapter: 'codex' }), /adapter/)
+  assert.throws(() => evaluation.collectTrial({ ...record, requests: requests.slice(1) }, slot), /usage total/)
+  assert.throws(() => evaluation.collectTrial({ ...record, requests: [...requests, { ...requests[0], usage: null }] }, slot), /missing usage/)
+  assert.throws(() => evaluation.collectTrial({ ...record, requests: [...requests, { ...requests[0], model: 'other-model' }] }, slot), /different model/)
 })
 
 test('跨项目命令要求轨迹，不以规则夹具代替', () => {

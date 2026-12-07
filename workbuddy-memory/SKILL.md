@@ -17,6 +17,7 @@ $M = Join-Path $env:USERPROFILE '.workbuddy/skills/self-memory/bin/mem.mjs'
 | 继续旧会话 | `node "$M" arrive`，选中相关段后用 `node "$M" recall "#7"` |
 | 按线索找原话 | `node "$M" recall "线索" --compact`。查长回复里的具体措辞时加 `--rank passage` |
 | 找当前项目的旧案例 | 设置 `MEMORY_CASE_RECALL=manual` 后用 `node "$M" recall "线索" --cases`。拿到 `case:` 引用后用 `node "$M" show "<引用>"` 读证据。索引返回 `stale` 或 `unavailable` 时查原话 |
+| 开发遇到意外故障 | `node "$M" methods find --mechanism "<当前代码中的操作>"`。只有候选时用 `node "$M" methods show <source> <ref>` 回读，改动前核对适用条件 |
 | 核对谁说过某句话 | `node "$M" trace "原话片段"`，至少 3 个字 |
 | 逐字回读摘录 | `node "$M" show "<ref>" --range start:end`，按摘录返回的偏移 |
 | 看完整记录或证据 | `node "$M" show "<行号、ID 或 64 位证据哈希>"` |

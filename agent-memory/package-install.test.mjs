@@ -99,6 +99,7 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
     await cleanup?.()
   `
   const config = { ...env, OPENCODE_MEM_HOME: dir, MEMORY_CASE_RECALL: 'off', MEMORY_DISABLE_MAINTENANCE: '0' }
+  delete config.MEMORY_CASE_SOURCES
   const result = JSON.parse(run(process.execPath, ['--input-type=module', '-e', code], config))
   assert.equal(result.maintenance.root, dir)
   assert.ok(result.maintenance.snapshot)
@@ -106,6 +107,8 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
   assert.ok(!result.cacheFiles.includes('mem-maintenance.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-core.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-journal.mjs'))
+  assert.ok(!result.cacheFiles.includes('memory-case-hint.mjs'))
+  assert.ok(!result.cacheFiles.includes('memory-method-recall.mjs'))
   assert.ok(result.cacheFiles.includes('mem-runtime.mjs'))
   const baselineBytes = 87_469 // ccfde0f, CRLF runtime bytes
   assert.ok(result.cacheBytes - baselineBytes <= 32 * 1024, `OpenCode runtime growth: ${result.cacheBytes - baselineBytes} B`)

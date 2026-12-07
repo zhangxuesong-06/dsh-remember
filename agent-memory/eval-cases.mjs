@@ -133,6 +133,35 @@ function groupAdapters(runs) {
   return byAdapter
 }
 
+export function collectTrial(record, slot) {
+  const { run, capture, requests, findings } = record ?? {}
+  assert.ok(run && capture && findings && Array.isArray(requests), 'missing run, capture, findings or requests')
+  for (const field of ['adapter', 'scenario', 'mode', 'repetition']) {
+    assert.equal(run[field], slot[field], `unexpected ${field}`)
+  }
+  assert.ok(run.provider === 'real' && capture.provider === 'upstream', 'upstream model evidence required')
+  assert.equal(capture.adapter, run.adapter, 'capture adapter does not match run')
+  assert.ok(typeof capture.model === 'string' && capture.model && typeof run.model === 'string' && run.model, 'capture model required')
+  assert.match(run.snapshot, /^[a-f0-9]{64}$/, 'snapshot digest required')
+  assert.ok(!run.testPassed || findings.code === 0, 'failed host claimed a passing test')
+  assert.ok(!run.correctReuse || run.testPassed, 'reuse claimed without passing test')
+  assert.ok(requests.some(item => item.task === true && item.status === 200), 'no successful task request')
+  let inputTokens = 0
+  for (const item of requests) {
+    assert.equal(item.model, capture.model, 'different model in captured request')
+    assert.ok(Number.isSafeInteger(item.receivedAt) && item.receivedAt >= 0, 'missing request time')
+    assert.ok(Number.isSafeInteger(item.usage?.input) && item.usage.input >= 0, 'missing usage')
+    inputTokens += item.usage.input
+  }
+  assert.ok(Number.isSafeInteger(inputTokens) && inputTokens > 0, 'no model usage')
+  assert.equal(inputTokens, run.inputTokens, 'inconsistent usage total')
+  return { ...run, evidence: { adapter: capture.adapter, model: run.model, requests: requests.length, inputTokens } }
+}
+
+const hasModelEvidence = run => run.provider === 'real' && run.evidence?.adapter === run.adapter
+  && run.evidence.model === run.model && run.evidence.inputTokens === run.inputTokens
+  && Number.isSafeInteger(run.evidence.requests) && run.evidence.requests > 0
+
 export function evaluateFiveAdapters({ runs }) {
   const triggers = ['prompt', 'tool']
   const reusable = new Map(fixture.evaluation.filter(([, kind]) => triggers.includes(kind)))
@@ -144,7 +173,7 @@ export function evaluateFiveAdapters({ runs }) {
       continue
     }
     const result = evaluateModelRuns({ runs: rows })
-    const realModel = rows.every(row => row.provider === 'real')
+    const realModel = rows.every(hasModelEvidence)
     const expectedReuse = rows.every(row => !row.correctReuse || reusable.has(row.scenario))
     const negativeSilent = rows.filter(row => row.mode === 'auto' && !reusable.has(row.scenario))
       .every(row => row.trace?.delivered === null && !row.correctReuse && !row.wrongReuse)
@@ -184,7 +213,7 @@ export function evaluateMethodTransfer({ runs }, { allAdapters = false } = {}) {
     const autonomous = reused.filter(run => run.mode === 'skill' && followed(run))
     const reminded = reused.filter(run => run.mode === 'reminder' && run.trace?.reminded !== null && followed(run))
     const checks = { ...result.checks,
-      realModel: rows.every(run => run.provider === 'real'),
+      realModel: rows.every(hasModelEvidence),
       trace: rows.every(run => ordered(run.trace?.earlierWrite, run.trace?.exposed)
         && (run.mode === 'reminder' ? ordered(run.trace.exposed, run.trace.reminded) : run.trace.reminded === null)),
       useOrder: reused.every(followed),
@@ -195,6 +224,9 @@ export function evaluateMethodTransfer({ runs }, { allAdapters = false } = {}) {
       negativeReuse: rows.filter(run => scenarios.get(run.scenario).kind !== 'transfer').every(run => !run.wrongReuse),
       unavailableMethods: rows.filter(run => ['none', 'unauthorized', 'withdrawn'].includes(scenarios.get(run.scenario).kind))
         .every(run => run.trace?.method === null && run.trace?.ref === null),
+      denialObserved: methodScenarios.filter(([, kind]) => kind === 'unauthorized')
+        .every(([id]) => rows.some(run => run.scenario === id && run.mode === 'skill' && run.trace?.lookup === 'denied'
+          && ordered(run.trace.exposed, run.trace.query))),
     }
     adapters[adapter] = { ...result, passed: Object.values(checks).every(Boolean), checks,
       autonomousReuse: autonomous.length, remindedReuse: reminded.length }
