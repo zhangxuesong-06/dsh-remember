@@ -23,9 +23,11 @@ export function archivedSessionIds() {
   return set
 }
 
-export function backfill(ledger, cwd, cfg = {}, allow = null) {
-  const skip = cfg.includeArchived ? new Set() : archivedSessionIds()
-  const sessions = listWorkspaceSessions(SESSIONS_DIR, cwd)
+export function backfill(ledger, cwd, cfg = {}, allow = null, {
+  sessions = listWorkspaceSessions(SESSIONS_DIR, cwd), reconcile = false,
+  writer,
+  skip = cfg.includeArchived ? new Set() : archivedSessionIds(),
+} = {}) {
   const fingerprint = (sid, record) => JSON.stringify([sid, record.ts, record.who, String(record.text || '').slice(0, 40)])
   const legacyRecords = new Set()
   const seenTask = new Set()
@@ -50,20 +52,28 @@ export function backfill(ledger, cwd, cfg = {}, allow = null) {
     const context = child
       ? { sid, root: ledger.dir, cwd, pending: new Map(), historical: true }
       : { sid }
+    let lastSeq = null
     for (const event of events) {
       const key = eventKey(event)
-      if (key !== null && ledger.seenSeq(sid, key)) continue
+      if (!reconcile && key !== null && ledger.seenSeq(sid, key)) continue
       const records = eventToRecords(event, context)
       const accepted = child ? filterSubagentRecords(records, { sid, header, seenTask }) : records
       for (const record of accepted) {
         if (legacyRecords.has(fingerprint(sid, record))) continue
-        if (ledger.append({ ...record, sid }, { dedupe: false }) === -1) continue
+        if (ledger.append({ ...record, sid }, { dedupe: false, deferIntegrity: reconcile, writer }) === -1) continue
         if (child) subagentAdded += 1
         else added += 1
       }
-      if (key !== null) ledger.noteSeq(sid, key)
+      if (key !== null) {
+        if (reconcile) lastSeq = Math.max(lastSeq ?? key, key)
+        else ledger.noteSeq(sid, key)
+      }
     }
+    if (lastSeq !== null) ledger.noteSeq(sid, lastSeq)
   }
-  if (added || subagentAdded) ledger.seal(true)
+  if (added || subagentAdded) {
+    if (reconcile) ledger.checkpointStream()
+    ledger.seal(true)
+  }
   return { added, sessions: used, subagents, subagentAdded }
 }

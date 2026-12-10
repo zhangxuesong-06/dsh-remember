@@ -82,7 +82,7 @@ function listAll(sessionsRoot, cwd, subagents) {
   return listWorkspaceSessions(sessionsRoot, cwd).filter((session) => isSubagent(session.header) === subagents)
 }
 
-export function listWorkspaceSessions(sessionsRoot, cwd) {
+export function listWorkspaceSessions(sessionsRoot, cwd, { seen, allow } = {}) {
   const out = []
   let dirs = []
   try { dirs = readdirSync(sessionsRoot, { withFileTypes: true }) } catch { return out }
@@ -99,11 +99,20 @@ export function listWorkspaceSessions(sessionsRoot, cwd) {
       // 只有旧格式 `session.jsonl.zstd` 的老会话也要能用，不能因为文件名不同就丢掉。
       for (const name of ['session.v4.jsonl.zstd', 'session.jsonl.zstd']) {
         const path = join(base, name)
+        let version
+        if (seen) {
+          try {
+            const stat = statSync(path)
+            version = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+          } catch { continue }
+          if (seen.get(path) === version) break
+        }
         const parsed = readSessionFile(path)
         if (!parsed?.header?.id || parsed.events.length < 2) continue
-        if (sameWorkspace(parsed.header.cwd, cwd)) {
-          out.push({ id: parsed.header.id, path, mtime: parsed.mtime, header: parsed.header, events: parsed.events })
-        }
+        if ((cwd === undefined || sameWorkspace(parsed.header.cwd, cwd)) && (!allow || allow(parsed.header))) {
+          out.push({ id: parsed.header.id, path, mtime: parsed.mtime, header: parsed.header, events: parsed.events,
+            ...(seen && { version }) })
+        } else if (seen) seen.set(path, version)
         break
       }
     }

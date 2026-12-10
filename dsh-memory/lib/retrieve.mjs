@@ -363,14 +363,14 @@ function probes(raw) {
   return out.slice(0, 5)
 }
 
-export function traceHits(ledger, raw) {
+export function traceHits(ledger, raw, filter = () => true) {
   const scan = (needle, dropQuotes) => {
     const q = normTrace(needle, dropQuotes)
     if (q.length < 3) return []
     const hits = []
     for (let i = 0; i < ledger.docs.length; i++) {
       const d = ledger.docs[i]
-      if (!d || !d.text) continue
+      if (!d || !d.text || !filter(d)) continue
       const full = ledger.fullText(i)   // 超过索引长度的会回读原文
       if (!full || !normTrace(full, dropQuotes).includes(q)) continue
       hits.push({ id: i, d, text: full })
@@ -386,7 +386,7 @@ export function traceHits(ledger, raw) {
   const meCorpus = () => {
     if (corpus === null) {
       corpus = ledger.docs
-        .filter((d) => d && d.who === 'me')
+        .filter((d) => d && d.who === 'me' && filter(d))
         .map((d) => normTrace(d.text))
         .join('\u0000')
     }

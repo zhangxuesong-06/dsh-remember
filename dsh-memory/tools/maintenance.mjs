@@ -9,7 +9,7 @@ import { verifyBlobs } from '../lib/evidence.mjs'
 const root = process.env.DSH_MEMORY_HOME || HOME
 const snapshotsRoot = path.join(root, 'snapshots')
 const maintenanceFile = path.join(root, 'maintenance.json')
-const SMALL = ['integrity.json', 'state.json', 'seqs.json', 'stream.jsonl', 'marks.jsonl']
+const SMALL = ['integrity.json', 'state.json', 'seqs.json', 'stream.jsonl', 'marks.jsonl', 'personal-workspace.json']
 const arg = (name, fallback = null) => {
   const i = process.argv.indexOf('--' + name)
   return i >= 0 ? (process.argv[i + 1] || '') : fallback

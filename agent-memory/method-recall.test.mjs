@@ -412,3 +412,88 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
     assert.equal((await lookup(a.tools)).state, 'denied')
   `, { MEMORY_CASE_SOURCES: JSON.stringify({ methods: { ...allowed, fromLine: 'first' } }), DSH_DISABLE_MAINTENANCE: '1' })
 })
+
+test('DSH 安装包从本地配置查询发布方法，按登记目录和身份线授权，撤权立即生效', async context => {
+  const { buildPackage } = await import('./tools/build-package.mjs')
+  const f = fixture(context)
+  const base = path.dirname(f.shared)
+  const pkg = path.join(base, 'dsh-config-package')
+  buildPackage('dsh', pkg)
+  const publication = shared.createMethodRecord(f.source, f.publisher, method, { file: testFile, name: testName })
+  openJournal(f.shared).append('stream.jsonl', publication)
+  assert.equal(runCaseSync(caseSource('codex', f.shared, f.publisher)).state, 'ready')
+  // 两个同名登记目录处在同一个 Git 根下，DSH 仍视为不同工作区。
+  const gitRoot = path.join(base, 'monorepo')
+  const allowed = path.join(gitRoot, 'first', 'project')
+  const sibling = path.join(gitRoot, 'second', 'project')
+  const memory = path.join(base, 'dsh-config-ledger')
+  for (const folder of [path.join(gitRoot, '.git'), allowed, sibling, memory]) fs.mkdirSync(folder, { recursive: true })
+  const config = {
+    enabled: true, anchor: false, arrival: false, backfillOnMount: false, workspaces: [],
+    lines: [{ cwd: allowed, name: 'dev', root: 'first' }, { cwd: allowed, name: 'other', root: 'other' },
+      { cwd: sibling, name: 'dev', root: 'sibling' }],
+  }
+  const methodSources = { library: { adapter: 'codex', root: f.shared, project: f.publisher,
+    fromProject: allowed, fromLine: 'dev', methods: true } }
+  const env = { ...process.env, DSH_HOME: path.join(base, 'dsh'), DSH_MEMORY_HOME: memory, DSH_DISABLE_MAINTENANCE: '1' }
+  delete env.MEMORY_CASE_SOURCES
+  delete env.MEMORY_CASE_RECALL
+  const run = spawnSync(process.execPath, ['--input-type=module', '-'], { env, cwd: allowed, encoding: 'utf8', input: `
+    import assert from 'node:assert/strict'
+    import fs from 'node:fs'
+    import { apply } from ${JSON.stringify(pathToFileURL(path.join(pkg, 'index.js')).href)}
+    const config = ${JSON.stringify(config)}
+    const sources = ${JSON.stringify(methodSources)}
+    const configPath = ${JSON.stringify(path.join(memory, 'config.json'))}
+    const write = patch => fs.writeFileSync(configPath, '\\uFEFF' + JSON.stringify({ ...config, ...patch }))
+    const toolsFor = (id, cwd) => {
+      const tools = new Map()
+      const agent = { id, session: { id, header: { cwd }, deriveMessages: () => [] },
+        ctx: { tools: { register(tool) { tools.set(tool.name, tool) } }, systemPrompt: { context() {}, section() {} } } }
+      return { agent, tools }
+    }
+    const a = toolsFor('first', process.cwd()), other = toolsFor('other', process.cwd())
+    const sibling = toolsFor('sibling', ${JSON.stringify(sibling)}), unknown = toolsFor('unknown', process.cwd())
+    write({ methodSources: sources })
+    const stop = []
+    apply({ on() {}, effect(fn) { stop.push(fn()) }, agents: { list: () => [a.agent, other.agent, sibling.agent, unknown.agent] } })
+    try {
+      const call = async (session, name, input) => {
+        assert.ok(session.tools.has(name), 'DSH did not register ' + name)
+        return JSON.parse((await session.tools.get(name).execute(input)).text)
+      }
+      const find = session => call(session, 'memory_method_find', { mechanism: '按数组下标配对' })
+      const found = await find(a)
+      assert.equal(found.proof?.text, ${JSON.stringify(publication.text)})
+      const ref = { source: found.proof.source, ref: found.proof.ref }
+      const read = session => call(session, 'memory_method_read', ref)
+      const exact = { state: 'exact', origin: found.proof.origin, text: ${JSON.stringify(publication.text)} }
+      assert.deepEqual(await read(a), exact)
+      const local = await call(a, 'recall', { query: '按数组下标配对', cases: true })
+      assert.equal(JSON.stringify(local).includes(found.proof.ref), false)
+      for (const excluded of [other, sibling]) {
+        assert.equal((await find(excluded)).state, 'denied')
+        assert.deepEqual(await read(excluded), { state: 'denied' })
+      }
+      assert.equal(unknown.tools.size, 0)
+      process.env.MEMORY_CASE_RECALL = 'off'
+      assert.equal((await find(a)).state, 'unavailable')
+      process.env.MEMORY_CASE_RECALL = 'manual'
+      process.env.MEMORY_CASE_SOURCES = JSON.stringify(sources)
+      write({ methodSources: {} })
+      assert.equal((await find(a)).state, 'denied')
+      assert.deepEqual(await read(a), { state: 'denied' })
+      write({ methodSources: [] })
+      assert.deepEqual(await read(a), { state: 'denied' })
+      write({ methodSources: sources, enabled: false })
+      assert.deepEqual(await read(a), { state: 'denied' })
+      write({ methodSources: sources })
+      assert.deepEqual(await read(a), exact)
+      fs.writeFileSync(configPath, '{')
+      assert.deepEqual(await read(a), { state: 'denied' })
+      fs.unlinkSync(configPath)
+      assert.deepEqual(await read(a), { state: 'denied' })
+    } finally { for (const dispose of stop) dispose() }
+  ` })
+  assert.equal(run.status, 0, run.stderr + run.stdout)
+})

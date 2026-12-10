@@ -30,6 +30,7 @@
     "lib/memory-case-tools.mjs",
     "lib/memory-method-recall.mjs",
     "lib/memory-method-tools.mjs",
+    "lib/personal-scope.mjs",
     "lib/retrieve.mjs",
     "lib/session-file.mjs",
     "lib/signal.mjs",

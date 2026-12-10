@@ -34,8 +34,9 @@ function allowedSources({ cwd, registryJSON, identityLine } = {}) {
   return sources
 }
 
-export function recallMethods(sources, cue, { withProof = false } = {}) {
-  if (mode() === 'off') return { state: 'unavailable', methods: [] }
+export function recallMethods(sources, cue, { withProof = false, defaultMode = 'off' } = {}) {
+  const activeMode = process.env.MEMORY_CASE_RECALL === undefined ? defaultMode : mode()
+  if (activeMode === 'off') return { state: 'unavailable', methods: [] }
   if (!sources.size) return { state: 'denied', methods: [] }
   const methods = [], seen = new Set()
   let state = 'unavailable'
@@ -88,7 +89,7 @@ export function findPublishedMethods(input, context) {
   const { mechanism, symptom } = input ?? {}
   if (!bounded(mechanism) || (symptom !== undefined && !bounded(symptom))) return invalid()
   const cue = [mechanism.trim(), symptom?.trim()].filter(Boolean).join(' ')
-  return recallMethods(allowedSources(context), cue, { withProof: true })
+  return recallMethods(allowedSources(context), cue, { withProof: true, defaultMode: context?.defaultMode })
 }
 
 export function readPublishedMethod(input, context) {

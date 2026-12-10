@@ -26,19 +26,21 @@
 //   · 不替你总结人生，不生成「人格档案」；
 //   · 不在你不问的时候把整段往事塞进上下文。
 
-import { statSync, readFileSync } from 'node:fs'
+import { statSync, readFileSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { Ledger } from './lib/store.mjs'
 import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
 import { methodTools } from './lib/memory-method-tools.mjs'
+import { caseRegistry } from './lib/memory-method-recall.mjs'
 import { serializeRange } from './lib/mem-recall.mjs'
 import {
-  loadCfg, workspaceDir, workspaceLine, diag, SESSIONS_DIR, CFG_PATH,
+  loadCfg, workspaceDir, workspaceLine, personalWorkspace, sameWorkspace, diag, SESSIONS_DIR, CFG_PATH,
 } from './lib/config.mjs'
+import { personalMemory, registerPersonalWorkspace } from './lib/personal-scope.mjs'
 import { eventToRecords, setCaptureLog, setCaptureHuman } from './lib/capture.mjs'
 import { backfill } from './lib/backfill.mjs'
 import { isSubagent, filterSubagentRecords } from './lib/subagent.mjs'
@@ -101,6 +103,29 @@ function startMaintenance() {
   } catch (error) { diag('维护启动失败：' + error.message) }
 }
 
+function localMethodSources(cfg) {
+  const sources = cfg.methodSources
+  return sources && typeof sources === 'object' && !Array.isArray(sources) ? sources : {}
+}
+
+function methodContext(cwd, sid, identityLine) {
+  const config = loadCfg({ authorization: true })
+  if (!config || !Array.isArray(config.lines) || !Array.isArray(config.workspaces)) return null
+  const current = workspaceLine(config, cwd, sid)
+  if (!current || current.name !== identityLine) return null
+  const local = Object.hasOwn(config, 'methodSources')
+  const sources = local ? localMethodSources(config) : caseRegistry()
+  try {
+    const directory = realpathSync.native(cwd)
+    // DSH 的登记目录可能是同一 Git 项目下的两个独立工作区。
+    const registry = Object.entries(sources).filter(([, entry]) => {
+      try { return isAbsolute(entry?.fromProject) && realpathSync.native(entry.fromProject) === directory }
+      catch { return false }
+    })
+    return { cwd, identityLine, registryJSON: JSON.stringify(Object.fromEntries(registry)), defaultMode: local ? 'manual' : undefined }
+  } catch { return null }
+}
+
 export function apply(ctx) {
   // 把 diag 交给 capture：群消息那几行的「收到几条/记了几条/拒收原因」要落到同一个 diag.log，
   // 不另开一套日志文件——验收的人只看一处。
@@ -113,6 +138,7 @@ export function apply(ctx) {
   let cfgMtime = 0
   try { cfgMtime = statSync(CFG_PATH).mtimeMs } catch {}
   const ledgers = new Map()   // `${cwd}|${线名}` -> Ledger
+  const personal = personalMemory(ledgers)
   const pendingTools = new Map() // ledger.dir -> Map<callId, {paths,before}>（同一进程内的调用/结果配对）
   const mounted = new Set()
   const held = new Set()      // 多线文件夹里没登记的会话（只喊一次）
@@ -139,6 +165,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     let l = ledgers.get(key)
     if (l) return l
     l = new Ledger(key, { meetingGapMs: cfg.meetingGapMs }).open()
+    if (!line.name && personalWorkspace(cfg, line.cwd)) registerPersonalWorkspace(l, line.cwd)
     ledgers.set(key, l)
     return l
   }
@@ -227,10 +254,16 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     const line = lineOf(cwd, sid)
     if (line === undefined) return
     if (line === false) { holdNotice(sid, cwd); return }
-    mounted.add(sid)
 
     let l
     try { l = ledgerFor(line) } catch (e) { diag('开库失败：' + (e && e.message)); return }
+    mounted.add(sid)
+    const authorizedConfig = () => {
+      const current = loadCfg({ authorization: true })
+      return current && Array.isArray(current.lines) && Array.isArray(current.workspaces)
+        && sameWorkspace(session.header?.cwd, cwd) && workspaceLine(current, cwd, sid)?.name === line.name
+        ? current : null
+    }
 
     // 回填要读一堆会话文件，大库能把挂载卡住几秒——那几秒里新窗口已经在说话了，
     // 说出来的第一句就没有锚（19:04 那次就是这么翻的）。
@@ -238,19 +271,23 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     // 空库（第一次装）才同步倒，不然锚算不出来。
     const doBackfill = () => {
         try {
+          if (!authorizedConfig()) return
           // 多线文件夹只倒自己那条线的成员；单线文件夹整folder倒
           const allow = (id) => lineOf(cwd, id)?.name === line.name
           const r = backfill(l, cwd, cfg, allow)
           diag(`回填 ${sid}：${r.sessions} 份会话，${r.added} 条`)
         } catch (e) { diag('回填失败：' + (e && e.message)) }
     }
-    if (cfg.backfillOnMount) {
+    if (cfg.backfillOnMount && (line.name || !personalWorkspace(cfg, cwd))) {
       if ((l.docs || []).length > 0) setTimeout(doBackfill, 0)
       else doBackfill()
     }
 
     const offs = []
     const push = (fn) => { try { const o = fn(); if (typeof o === 'function') offs.push(o) } catch (e) { diag('注册失败：' + (e && e.message)) } }
+    const context = ({ text, ...provider }) => push(() => agent.ctx.systemPrompt.context({
+      ...provider, text: () => authorizedConfig() ? text() : '',
+    }))
 
     // 身份锚 —— 放**系统提示区**，不放进对话历史。
     //
@@ -287,7 +324,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         push(() => agent.ctx.systemPrompt.section({
           name: 'hippocampus-self',
           order: ORDER_SELF,
-          text: anchorText,
+          text: () => authorizedConfig() ? anchorText : '',
         }))
         // 这个「沿用 / 新算」以前是永远写「沿用」的（判据写成了自比较），日志会骗人，改掉。
         diag(`锚 ${sid.slice(0, 16)}：${byteLen(anchorText)}B（${reused ? '沿用' : '新算'}）`)
@@ -313,7 +350,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     let cueFromInbox = null
     let userTurns = 0
     try {
-      agent.ctx.on('agent/inbox/inserted', (payload) => {
+      push(() => agent.ctx.on('agent/inbox/inserted', (payload) => {
         try {
           const msg = payload && payload.message
           if (msg && msg.source && msg.source.kind !== 'user' && msg.source.kind !== 'user-approval') return
@@ -321,7 +358,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
           const text = textOfMessage(msg)
           if (text) cueFromInbox = text
         } catch {}
-      })
+      }))
     } catch {}
 
     // 线索不是只有「他刚说的那句」。人在想事情的时候，cue 是**眼前这一小段**：
@@ -355,7 +392,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     }
 
     if (cfg.perTurnPriming) {
-      push(() => agent.ctx.systemPrompt.context({
+      context({
         name: 'hippocampus-prime',
         order: ORDER_PRIME,
         text: () => {
@@ -401,7 +438,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             return primeText
           } catch { return '' }
         },
-      }))
+      })
     }
 
     // 上下文被压掉之后，说一次「你丢过东西」。
@@ -411,7 +448,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     // ⚠ 和「到达」同一个坑：不能靠「说一次就关闸」——每步会被问两遍，
     // 第二遍（refresh）拿到空，就等于没送。所以用「回合差 ≤ 1」当窗口：
     // 同一回合里问几遍都给，下一回合自动收。
-    push(() => agent.ctx.systemPrompt.context({
+    context({
       name: 'hippocampus-lost',
       order: ORDER_PRIME - 5,
       text: () => {
@@ -428,17 +465,17 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             + '**不记得就直说记不清，别拿像的东西凑。**'
         } catch { return '' }
       },
-    }))
+    })
 
     // 显式记下的（承诺、他的稳定信息）
     if (cfg.facts) {
-      push(() => agent.ctx.systemPrompt.context({
+      context({
         name: 'hippocampus-facts',
         order: ORDER_ANCHOR + 5,
         text: () => {
           try { return factsBlock(l, cfg) } catch { return '' }
         },
-      }))
+      })
     }
 
     // 到达：新会话第一次醒来。
@@ -460,7 +497,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
           return msgs.some((m) => m && m.role === 'assistant' && Array.isArray(m.content) && m.content.length > 0)
         } catch { return true }
       }
-      push(() => agent.ctx.systemPrompt.context({
+      context({
         name: 'hippocampus-arrival',
         order: 940,
         text: () => {
@@ -473,16 +510,26 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             return arrivalText || ''
           } catch { return '' }
         },
-      }))
+      })
     }
 
     // ——— ③ 工具：想起来 / 特意记下 ———
-    push(() => agent.ctx.tools.register(recallTool(l, cfg, sid)))
-    push(() => agent.ctx.tools.register(traceTool(l, cfg, sid)))
-    push(() => agent.ctx.tools.register(rememberTool(l, cfg)))
-    push(() => agent.ctx.tools.register(statsTool(l, cfg)))
-    push(() => agent.ctx.tools.register(readTool(l, cfg)))
-    if (process.env.MEMORY_CASE_SOURCES !== undefined) {
+    const register = tool => push(() => agent.ctx.tools.register({
+      ...tool,
+      async execute(input) {
+        const current = authorizedConfig()
+        if (!current) return { text: '（此会话目前没有该账本的访问权限。）' }
+        return tool.execute(input, personalWorkspace(current, cwd) ? personal : null, current)
+      },
+    }))
+    register(recallTool(l, cfg, sid, personalWorkspace(cfg, cwd)))
+    register(traceTool(l, cfg, sid))
+    register(rememberTool(l, cfg))
+    register(statsTool(l, cfg))
+    register(readTool(l, cfg))
+    const hasMethodSources = Object.hasOwn(cfg, 'methodSources')
+      ? Object.keys(localMethodSources(cfg)).length > 0 : process.env.MEMORY_CASE_SOURCES !== undefined
+    if (hasMethodSources) {
       for (const { name, description, properties, required, execute } of methodTools) {
         push(() => agent.ctx.tools.register({
           name: 'memory_method_' + name, description,
@@ -492,9 +539,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             render: (_args, result) => [{ type: 'text', text: result.text }],
           },
           async execute(input) {
-            const current = lineOf(cwd, sid)
-            const result = current && current.name === line.name
-              ? execute(input, { cwd, identityLine: line.name }) : { state: 'denied' }
+            const context = sameWorkspace(session.header?.cwd, cwd) && methodContext(cwd, sid, line.name)
+            const result = context ? execute(input, context) : { state: 'denied' }
             return { text: JSON.stringify(result) }
           },
         }))
@@ -513,10 +559,11 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
   function sweep() {
     // 配置文件改了要能当场生效——不然「给某条线开记忆」还得重装插件。
     try {
-      const m = statSync(CFG_PATH).mtimeMs
+      const m = statSync(CFG_PATH, { throwIfNoEntry: false })?.mtimeMs ?? 0
       if (m !== cfgMtime) {
         cfgMtime = m
-        cfg = loadCfg()
+        // 删除配置视为撤回当前权限，保留文件缺失状态供用户恢复。
+        cfg = m ? loadCfg() : { ...cfg, enabled: false }
         setCaptureHuman(cfg.humanName)
         diag('配置重读 · 工作区 ' + JSON.stringify(cfg.workspaces) + ' · 开 ' + cfg.enabled)
       }
@@ -548,6 +595,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
   try {
     ctx.effect(() => () => {
       clearInterval(timer)
+      personal.close()
       for (const t of settleTimers.values()) clearTimeout(t)
       settleTimers.clear()
       for (const l of ledgers.values()) { try { l.seal(); l.saveState(); l.close() } catch {} }
@@ -561,7 +609,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
 // ——— 工具 ———
 
-function recallTool(ledger, cfg, sid) {
+function recallTool(ledger, cfg, sid, personal) {
   return {
     name: 'recall',
     description:
@@ -569,7 +617,8 @@ function recallTool(ledger, cfg, sid) {
       + '它会分两种口气：【想起来了】是有把握的；【有点像是这一段】只是字面上最接近，**不是确认**——'
       + '对不上就当没想起来，别拿它当发生过的事去接话。\n'
       + '什么时候用：预激活那几行里有你正在说的事、他说「你忘了？」、或者你需要知道以前怎么定的。\n'
-      + '想不起来的东西就是没记住，不要拿相似的东西凑。',
+      + '想不起来的东西就是没记住，不要拿相似的东西凑。'
+      + (personal ? '\n开发中遇到似曾解决的问题，可以用当前线索查个人工作区的历史。命中后用 memory_read 核对引用。' : ''),
     parameters: {
       type: 'object',
       properties: {
@@ -587,7 +636,7 @@ function recallTool(ledger, cfg, sid) {
       schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
-    async execute(args) {
+    async execute(args, scope, current) {
       const a = args || {}
       const cap = cfg.recallMaxChars
       const full = a.full === true
@@ -601,6 +650,10 @@ function recallTool(ledger, cfg, sid) {
       if (query && a.cases === true) {
         const source = caseSource('dsh', ledger.dir, ledger.dir, { singleProject: true })
         return { text: await refreshCaseResult(source, query) }
+      }
+      if (scope && query && !full) {
+        try { return { text: scope.recall(current, { ...a, query }) } }
+        catch (error) { return { text: `（个人记忆查询失败：${error.message}。）` } }
       }
       const when = String(a.when || '').trim()
       if (query && !full && (a.passage || a.compact)) {
@@ -695,10 +748,11 @@ function traceTool(ledger, cfg, sid) {
       schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
-    async execute(args) {
+    async execute(args, scope, current) {
       const raw = String((args && args.query) || '').trim()
       if (!raw) return { text: '（要给一句话。）' }
       try {
+        if (scope) return { text: scope.trace(current, raw) }
         return { text: traceBlock(ledger, raw, { sid }) }
       } catch (e) {
         return { text: '（查的时候出错了：' + (e && e.message) + '。这次不算查过，别当成「没有」。）' }
@@ -805,7 +859,7 @@ function readTool(ledger, cfg) {
       type: 'object',
       properties: {
         id: { type: 'number', description: '记录行号（从 0 开始）。' },
-        ref: { type: 'string', description: '记录 ID 或 64 位证据哈希。' },
+        ref: { type: 'string', description: '记录 ID、含工作区的 dsh: 引用或 64 位证据哈希。' },
         offset: { type: 'number', description: '从第几个字符开始，默认 0。' },
         limit: { type: 'number', description: '最多返回多少字符，默认 12000，最多 24000。' },
         range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
@@ -816,14 +870,16 @@ function readTool(ledger, cfg) {
       schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
-    async execute(args) {
+    async execute(args, scope, current) {
       const a = args || {}
       let rec = null
       const ref = a.ref ? String(a.ref).replace(/^#/, '') : ''
       if (ref.startsWith('case:')) {
         return { text: caseRead(caseSource('dsh', ledger.dir, ledger.dir, { singleProject: true }), ref, a.range) }
       }
-      if (Number.isInteger(a.id)) rec = ledger.fullRecord(a.id)
+      if (ref.startsWith('dsh:')) {
+        if (scope) rec = scope.read(current, ref)
+      } else if (Number.isInteger(a.id)) rec = ledger.fullRecord(a.id)
       else if (/^\d+$/.test(ref)) rec = ledger.fullRecord(Number(ref))
       else if (/^[a-f0-9]{64}$/.test(ref)) {
         try { return { text: readBlob(ledger.dir, ref).toString('utf8') } } catch (e) { return { text: '（证据读不出来：' + e.message + '）' } }

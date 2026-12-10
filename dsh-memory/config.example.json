@@ -1,10 +1,11 @@
 {
   "_说明": [
     "这份文件会被自动生成到 ~/.dsh/dsh-memory/config.json。",
-    "最省事的路：只填 workspaces 一个字段，让它跑起来。",
-    "enabled=false 或 workspaces 为空时，插件什么都不做。"
+    "scope=workspace 按 workspaces 和 lines 登记。单人跨项目使用可设 scope=personal。",
+    "scope=personal 自动接入普通工作区。命名身份线继续以 lines 为准。"
   ],
   "enabled": true,
+  "scope": "workspace",
 
   "workspaces": [
     "D:\\your-workspace"

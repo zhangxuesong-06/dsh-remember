@@ -28,7 +28,7 @@ const formats = {
   dsh: {
     ...stream,
     origin: 'dir',
-    state: ['integrity.json', 'seqs.json', 'state.json'],
+    state: ['integrity.json', 'seqs.json', 'state.json', 'personal-workspace.json'],
   },
   codex: { ...journal, journals: ['stream.jsonl', 'tools.jsonl'], state: ['integrity.json'] },
   workbuddy: flatStream,

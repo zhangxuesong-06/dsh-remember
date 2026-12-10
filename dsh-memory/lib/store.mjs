@@ -58,9 +58,12 @@ export class Ledger {
   }
 
   // ——— 打开 ———
-  open() {
-    mkdirSync(this.dir, { recursive: true })
-    if (!existsSync(this.streamPath)) writeFileSync(this.streamPath, '', 'utf8')
+  open({ readOnly = false } = {}) {
+    this.readOnly = readOnly
+    if (!readOnly) {
+      mkdirSync(this.dir, { recursive: true })
+      if (!existsSync(this.streamPath)) writeFileSync(this.streamPath, '', 'utf8')
+    }
     this._loadMarks()
 
     const onDisk = statSync(this.streamPath).size
@@ -168,6 +171,7 @@ export class Ledger {
       id: d.id || null, eventKey: d.eventKey || null, messageID: d.messageID || null,
       turnID: d.turnID || null, hash: d.hash || null, evidence: d.evidence || null,
       versions: d.versions || null, status: d.status || null, artifact: !!d.artifact,
+      parentSession: d.source?.parentSession || null,
     })
     if (this._postings) this._indexTerms(id, text)
     return id
@@ -200,6 +204,23 @@ export class Ledger {
   }
 
   // ——— 写入：只追加 ———
+
+  refresh() {
+    const stat = statSync(this.streamPath)
+    if (stat.size === this.bytes) return stat
+    if (this._fd !== null) { closeSync(this._fd); this._fd = null }
+    this.bytes = stat.size
+    this._scanStream()
+    this.episodes = []
+    this.seal(true)
+    return stat
+  }
+
+  withAppendStream(run) {
+    const writer = { fd: null, stat: null }
+    try { return run(writer) }
+    finally { if (writer.fd !== null) closeSync(writer.fd) }
+  }
   //
   // opts.dedupe=false 用于**回填**：回填是一口气把几年的记录写进来，
   // 写进来的时刻全都一样，于是「十分钟内说过两遍」这种判断会误伤——
@@ -210,14 +231,7 @@ export class Ledger {
     if (!text) return -1
     // 别的会话可能也在写同一个流：发现对不上就整个重新对齐。
     // 注意要连段一起重切——文档下标变了，旧段的位置就全错位了。
-    let onDisk = 0
-    try { onDisk = statSync(this.streamPath).size } catch {}
-    if (onDisk !== this.bytes) {
-      this.bytes = onDisk
-      this._scanStream()
-      this.episodes = []
-      this.seal(true)
-    }
+    const stat = this.refresh()
 
     // 来源事件 ID 优先：同一事件重放多少次都只落一条。
     if (rec.eventKey && this._eventKeys.has(rec.eventKey)) return -1
@@ -254,7 +268,19 @@ export class Ledger {
     const bytes = Buffer.byteLength(line, 'utf8') + 1
 
     const off = this.bytes
-    appendFileSync(this.streamPath, line + '\n', 'utf8')
+    const writer = opts.writer
+    if (writer) {
+      // Reopen if another process replaced the file between historical appends.
+      if (writer.fd !== null && (writer.stat.ino !== stat.ino || writer.stat.dev !== stat.dev)) {
+        closeSync(writer.fd)
+        writer.fd = null
+      }
+      if (writer.fd === null) {
+        writer.fd = openSync(this.streamPath, 'a')
+        writer.stat = stat
+      }
+    }
+    appendFileSync(writer?.fd ?? this.streamPath, line + '\n', 'utf8')
     this.bytes += bytes
     if (d.eventKey) this._eventKeys.add(d.eventKey)
     const id = this._indexDoc(d, off, bytes)
@@ -267,9 +293,14 @@ export class Ledger {
       for (const [k, v] of this._recent) if (v < cut) this._recent.delete(k)
       if (this._recent.size > 6000) this._recent.clear()
     }
-    try { this.integrity.record('stream.jsonl') } catch (e) { this._lastIntegrityError = e && e.message }
+    if (!opts.deferIntegrity) this.checkpointStream()
     this._dirty = true
     return id
+  }
+
+  checkpointStream() {
+    try { this.integrity.record('stream.jsonl'); this._lastIntegrityError = null }
+    catch (e) { this._lastIntegrityError = e && e.message }
   }
 
   // ——— 全文回读（索引里只留前缀）———
@@ -287,7 +318,7 @@ export class Ledger {
   }
 
   // 完整记录（含来源、证据哈希、前后版本）。索引里只有前缀，正文按偏移回读。
-  fullRecord(id) {
+  fullRecord(id, { exact = false } = {}) {
     const d = this.docs[id]
     if (!d) return null
     try {
@@ -295,7 +326,7 @@ export class Ledger {
       const buf = Buffer.alloc(d.bytes)
       readSync(this._fd, buf, 0, d.bytes, d.off)
       return JSON.parse(buf.toString('utf8'))
-    } catch { return { ...d } }
+    } catch { return exact ? null : { ...d } }
   }
 
   rows() {
@@ -499,6 +530,7 @@ export class Ledger {
   }
 
   saveState() {
+    if (this.readOnly) return
     const tmp = this.statePath + '.tmp'
     const payload = {
       v: STATE_VERSION,

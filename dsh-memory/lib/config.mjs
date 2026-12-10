@@ -5,7 +5,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { createHash } from 'node:crypto'
 
 export const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -28,6 +28,7 @@ export const SESSIONS_DIR = join(DSH_HOME, 'sessions')
 
 export const DEFAULT_CFG = {
   enabled: true,
+  scope: 'workspace',
   // 单线文件夹：整个文件夹就是一个人。空数组 = 哪都不生效。
   workspaces: [],
   // 多线文件夹：同一个文件夹里住着不止一只时，用这个把会话分到不同的线上。
@@ -126,7 +127,7 @@ function readJsonFile(p) {
 // 上一次读到的好配置原文。只在内容变了时刷 .bak，免得每 2 秒写一次盘。
 let _lastGoodRaw = null
 
-export function loadCfg() {
+export function loadCfg({ authorization = false } = {}) {
   let raw = null
   // 去掉 BOM：Windows 上用 PowerShell 写出来的 UTF-8 会带 BOM，
   // 而 JSON.parse 见到 BOM 直接抛，配置文件就"读不到"了。
@@ -134,6 +135,7 @@ export function loadCfg() {
 
   // 第一次装：没有配置文件，写一份默认的
   if (raw === null) {
+    if (authorization) return null
     try {
       mkdirSync(HOME, { recursive: true })
       writeAtomic(CFG_PATH, JSON.stringify(DEFAULT_CFG, null, 2))
@@ -144,6 +146,7 @@ export function loadCfg() {
   let parsed = null
   try { parsed = JSON.parse(raw) } catch {}
   if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    if (authorization) return { ...DEFAULT_CFG, ...parsed }
     // 好配置：留一份 .bak。手滑存坏一次时，退回来的就是这一份。
     if (raw !== _lastGoodRaw) {
       _lastGoodRaw = raw
@@ -151,6 +154,7 @@ export function loadCfg() {
     }
     return { ...DEFAULT_CFG, ...parsed }
   }
+  if (authorization) return null
 
   // 文件在，但读不出来：**不写盘**。
   //
@@ -160,7 +164,8 @@ export function loadCfg() {
   // 现在：留一句话在 diag 里，退回上一份好的；改好那个文件，下次 mtime 一变就自动恢复。
   diag('配置读不出来（格式坏了）：这次用上一份好的，没有就用默认值；**没有写盘**，把文件改好就会自动恢复。')
   const bak = readJsonFile(CFG_BAK)
-  return { ...DEFAULT_CFG, ...(bak || {}) }
+  // 个人范围须由可读的主配置显式开启。
+  return { ...DEFAULT_CFG, ...(bak || {}), scope: DEFAULT_CFG.scope }
 }
 
 export function saveCfg(cfg) {
@@ -186,7 +191,7 @@ export function workspaceLine(cfg, cwd, sid) {
   if (!cfg.enabled || !cwd || !sid) return undefined
   const lines = (cfg.lines || []).filter((line) => line && sameWorkspace(line.cwd, cwd))
   if (!lines.length) {
-    if (!(cfg.workspaces || []).some((workspace) => sameWorkspace(workspace, cwd))) return undefined
+    if (!personalWorkspace(cfg, cwd) && !(cfg.workspaces || []).some((workspace) => sameWorkspace(workspace, cwd))) return undefined
     return { cwd, name: null }
   }
   for (const line of lines) {
@@ -196,6 +201,11 @@ export function workspaceLine(cfg, cwd, sid) {
   }
   if (lines.length === 1 && lines[0].autoJoin === true) return { cwd, name: lines[0].name || 'line' }
   return false
+}
+
+export function personalWorkspace(cfg, cwd) {
+  return cfg.enabled === true && cfg.scope === 'personal' && typeof cwd === 'string' && isAbsolute(cwd)
+    && Array.isArray(cfg.lines) && !cfg.lines.some(line => line?.cwd && sameWorkspace(line.cwd, cwd))
 }
 
 // 每个工作区（或每条线）一个库：目录名可读（用文件夹名/线名），后缀用路径哈希，避免同名撞车

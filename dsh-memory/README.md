@@ -29,7 +29,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Profile desktop -Workspa
 
 然后：
 
-1. 打开安装器打印的 `config.json`，确认 `workspaces` 包含会话工作区的绝对路径，或在 `lines` 中登记对应会话
+1. 打开安装器打印的 `config.json`。按工作区启用时填 `workspaces` 或 `lines`。同一用户跨工作区使用时，将顶层字段设为 `"scope": "personal"`。
 2. 重启 DSH
 
 Web 端使用 `-Profile web`。如果 DSH 启动器设置了 `DSH_HOME` 或 `DSH_MEMORY_HOME`，在同样的环境下运行安装器。`-Workspace` 只在首次创建配置时写入。
@@ -47,6 +47,16 @@ powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
 卸载会取消所选 profile 的 bundle 登记并移除其 pnpm 依赖（如有），再删除共享插件目录。记忆数据留在安装器打印的目录（默认 `~/.dsh/dsh-memory/`，共享布局下是 `~/.agent-memory/dsh/`）。
+
+---
+
+## 个人模式
+
+在安装器打印的记忆配置 `config.json` 中设置 `"scope": "personal"`，并保持 `"enabled": true`。新建普通工作区和会话会自动接入。`recall` 按线索跨个人工作区返回简短摘录，`trace` 按原文找出处。把 `dsh:` 引用和 `start:end` 范围交给 `memory_read` 可逐字回读。开场提示、按段号回查和 `recall` 的 `full: true`、`cases: true` 以当前账本为范围。
+
+已有原文保留在各工作区账本。开启 `backfillOnMount` 时，个人模式在首次查找时补录本 DSH 数据目录里仍可读取的普通会话，后续查询跳过本进程已处理的未变日志。第一次查询的耗时取决于历史量。`lines` 登记的目录由对应身份线使用。默认跳过归档会话，`includeArchived` 可修改这一设置。切回 `"scope": "workspace"` 可恢复按登记工作区使用，切换后建议重开会话以刷新开场内容。
+
+已验证方法可在同一配置中用 `methodSources` 登记，字段与 `MEMORY_CASE_SOURCES` 一致。`fromProject` 填消费方工作区的绝对目录，命名身份线再填 `fromLine`，每个来源明确设 `methods: true`。配置字段存在时覆盖环境变量，设为 `{}` 可撤销所有来源。首次配置后打开新会话，以注册 `memory_method_find` 和 `memory_method_read`。已注册工具在每次调用时检查最新授权。未显式设置 `MEMORY_CASE_RECALL` 时，配置登记的方法可以手动查询。
 
 ---
 
