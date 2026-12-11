@@ -190,23 +190,27 @@ function prune() {
 
 async function due() {
   const interval = Number(arg('interval-hours', process.env.MEM_MAINTENANCE_INTERVAL_HOURS || 12))
+  const notDue = (state) => !has('force') && state.lastRun && Date.now() - state.lastRun < interval * 3600e3
   const last = readJson(maintenanceFile, {})
-  if (!has('force') && last.lastRun && Date.now() - last.lastRun < interval * 3600e3) {
+  const recoverProjections = has('replay-projections')
+  if (!recoverProjections && notDue(last)) {
     return { skipped: true, reason: 'not due', lastRun: last.lastRun, intervalHours: interval }
   }
   let replay
-  if (has('replay-projections')) {
+  if (recoverProjections) {
     process.env.OPENCODE_MEM_HOME = root
     const [core, { createCapture }] = await Promise.all([import('./mem-runtime.mjs'), import('./mem-capture.mjs')])
     replay = createCapture(core, '').replay
   }
   return lock(() => {
     const again = readJson(maintenanceFile, {})
-    if (!has('force') && again.lastRun && Date.now() - again.lastRun < interval * 3600e3) {
+    const skipSnapshot = notDue(again)
+    if (skipSnapshot && !replay) {
       return { skipped: true, reason: 'another instance did it', lastRun: again.lastRun }
     }
     const v = verifyRoot()
     if (v.status !== 'BAD' && v.status !== 'BUSY') replay?.()
+    if (skipSnapshot) return { skipped: true, reason: 'not due', lastRun: again.lastRun, intervalHours: interval }
     const snap = snapshot()
     const dropped = retention()
     const report = {

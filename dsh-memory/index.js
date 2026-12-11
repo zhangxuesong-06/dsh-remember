@@ -217,7 +217,9 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         }
         if (['user/message', 'assistant/message', 'tool/call', 'tool/result', 'session/title'].includes(type)) {
           const l = ledgerFor(line)
+          // 先补旧话再写首条提问，保证开场概况的时间顺序。
           const seq = event.seq
+          if (type === 'user/message' && !l.episodes.length && (cfg.anchor || cfg.arrival)) historyBySid.get(sid)?.(event)
           if (typeof seq === 'number' && l.seenSeq(sid, seq)) return
           // 群消息按身份线去重。子代理只记任务和工具证据。
           const recs = eventToRecords(event, { sid, line: line.name, root: l.dir, cwd, pending: pendingFor(l) })
@@ -270,27 +272,47 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         ? current : null
     }
 
-    // 首次查历史或会话完成回合后再导入。挂载及实时采集不等导入完成。
+    // 空账本的历史导入推迟到首轮，其余留给显式查询或回合结束。
     let backfilled = false
-    const ensureHistory = (current) => {
-      if (backfilled || !current.backfillOnMount || (!line.name && personalWorkspace(current, cwd))) return
+    let openingPrepared = false
+    const ensureHistory = (current, beforeSeq) => {
+      if (backfilled || !current.backfillOnMount || (!line.name && personalWorkspace(current, cwd))) return true
       try {
         const allow = id => workspaceLine(current, cwd, id)?.name === line.name
         const l = ledger()
-        const r = l.withAppendStream(writer => backfill(l, cwd, current, allow, { reconcile: true, writer }))
-        backfilled = true
+        const before = Number.isFinite(beforeSeq) ? { sid, seq: beforeSeq } : null
+        const r = l.withAppendStream(writer => backfill(l, cwd, current, allow, { reconcile: true, writer, before }))
+        backfilled = !r.deferred
         diag(`回填 ${sid}：${r.sessions} 份会话，${r.added} 条`)
-      } catch (e) { diag('回填失败：' + (e && e.message)) }
+        return true
+      } catch (e) {
+        diag('回填失败：' + (e && e.message))
+        return false
+      }
     }
-    historyBySid.set(sid, () => {
+    const prepareOpening = (current, beforeSeq) => {
+      if (!openingPrepared) openingPrepared = ensureHistory(current, beforeSeq)
+      return openingPrepared
+    }
+    historyBySid.set(sid, (openingEvent) => {
       const current = authorizedConfig()
-      if (current) ensureHistory(current)
+      if (!current) return
+      if (openingEvent) prepareOpening(current, openingEvent.seq)
+      else ensureHistory(current)
     })
+    const openingLedger = (current) => {
+      const l = ledger()
+      if (!l.episodes.length && !prepareOpening(current)) return null
+      return l
+    }
 
     const offs = []
     const push = (fn) => { try { const o = fn(); if (typeof o === 'function') offs.push(o) } catch (e) { diag('注册失败：' + (e && e.message)) } }
     const context = ({ text, ...provider }) => push(() => agent.ctx.systemPrompt.context({
-      ...provider, text: () => authorizedConfig() ? text() : '',
+      ...provider, text: () => {
+        const current = authorizedConfig()
+        return current ? text(current) : ''
+      },
     }))
 
     // 身份锚 —— 放**系统提示区**，不放进对话历史。
@@ -303,10 +325,11 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     // 身份锚本来就是「这场对话里我是谁」，中途换才不对。
     if (cfg.anchor) {
       let anchorText
-      const identityAnchor = () => {
+      const identityAnchor = (current) => {
         if (anchorText !== undefined) return anchorText
         try {
-          const l = ledger()
+          const l = openingLedger(current)
+          if (!l) return ''
           // 选句不变时沿用旧锚，保持模型的前缀缓存。
           const now = Date.now()
           const lines = selfLines(l, { max: cfg.anchorQuotes ?? 4, until: anchorCutoff(cfg, now), now })
@@ -327,7 +350,10 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       push(() => agent.ctx.systemPrompt.section({
         name: 'hippocampus-self',
         order: ORDER_SELF,
-        text: () => authorizedConfig() ? identityAnchor() : '',
+        text: () => {
+          const current = authorizedConfig()
+          return current ? identityAnchor(current) : ''
+        },
       }))
     }
 
@@ -501,11 +527,13 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       context({
         name: 'hippocampus-arrival',
         order: 940,
-        text: () => {
+        text: (current) => {
           try {
             if (replied()) return ''
             if (arrivalText === null) {
-              arrivalText = arrivalBlock(ledger(), cfg)
+              const l = openingLedger(current)
+              if (!l) return ''
+              arrivalText = arrivalBlock(l, cfg)
               if (arrivalText) diag(`到达 ${sid.slice(0, 16)}：${byteLen(arrivalText)}B`)
             }
             return arrivalText || ''

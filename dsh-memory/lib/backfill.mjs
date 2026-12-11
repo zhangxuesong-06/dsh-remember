@@ -25,7 +25,7 @@ export function archivedSessionIds() {
 
 export function backfill(ledger, cwd, cfg = {}, allow = null, {
   sessions = listWorkspaceSessions(SESSIONS_DIR, cwd), reconcile = false,
-  writer,
+  writer, before = null,
   skip = cfg.includeArchived ? new Set() : archivedSessionIds(),
 } = {}) {
   const fingerprint = (sid, record) => JSON.stringify([sid, record.ts, record.who, String(record.text || '').slice(0, 40)])
@@ -41,6 +41,7 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
   let used = 0
   let subagents = 0
   let subagentAdded = 0
+  let deferred = false
   for (const { id: sid, header, events } of sessions) {
     const child = isSubagent(header)
     const owner = child ? header.parentSession || sid : sid
@@ -55,6 +56,11 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
     let lastSeq = null
     for (const event of events) {
       const key = eventKey(event)
+      // 宿主可能先落盘当前提问，再通知采集钩子。当前轮仍交由实时采集。
+      if (before?.sid === sid && key !== null && key >= before.seq) {
+        if (key > before.seq) deferred = true
+        continue
+      }
       if (!reconcile && key !== null && ledger.seenSeq(sid, key)) continue
       const records = eventToRecords(event, context)
       const accepted = child ? filterSubagentRecords(records, { sid, header, seenTask }) : records
@@ -75,5 +81,5 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
     if (reconcile) ledger.checkpointStream()
     ledger.seal(true)
   }
-  return { added, sessions: used, subagents, subagentAdded }
+  return { added, sessions: used, subagents, subagentAdded, deferred }
 }

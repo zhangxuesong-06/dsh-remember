@@ -679,6 +679,26 @@ test('维护 CLI：快照、verify、due 幂等', () => {
   assert.match(due1.stdout, /lastRun/)
   const due2 = run('--due')
   assert.match(due2.stdout, /skipped/)
+
+  const checkpoint = fs.readFileSync(path.join(root, 'maintenance.json'))
+  const snapshots = fs.readdirSync(path.join(root, 'snapshots'))
+  core.journal.append('marks.jsonl', { text: '上次维护后漏掉的标记投影' })
+  const recover = () => run('--due', '--replay-projections')
+  const recovered = recover()
+  assert.equal(recovered.status, 0, recovered.stderr)
+  assert.match(recovered.stdout, /not due/)
+  assert.ok(core.readAll().some(row => row.text === '上次维护后漏掉的标记投影'))
+  const restored = fs.readFileSync(core.STREAM)
+  assert.equal(recover().status, 0)
+  assert.deepEqual(fs.readFileSync(core.STREAM), restored)
+  assert.deepEqual(fs.readFileSync(path.join(root, 'maintenance.json')), checkpoint)
+  assert.deepEqual(fs.readdirSync(path.join(root, 'snapshots')), snapshots)
+
+  core.journal.append('marks.jsonl', { text: '账本损坏时禁止补写' })
+  const corrupt = Buffer.from(restored.toString('utf8').replace('maintenance test', 'maintenance fake'))
+  fs.writeFileSync(core.STREAM, corrupt)
+  assert.equal(recover().status, 0)
+  assert.deepEqual(fs.readFileSync(core.STREAM), corrupt)
 })
 
 test('中断回复保留已观察到的可见文本，排除隐藏推理', () => {
