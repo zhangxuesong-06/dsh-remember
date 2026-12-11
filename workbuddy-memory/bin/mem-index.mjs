@@ -13,12 +13,14 @@ export function indexExists(root) {
   return !!DatabaseSync && fs.existsSync(INDEX(root))
 }
 
-export function indexFresh(root) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root))) return false
-  const db = open(root)
+export function indexFresh(root, maxAge) {
+  if (!indexExists(root)) return false
+  const db = open(root, true)
   if (!db) return false
   try {
+    db.exec('BEGIN')
     return matchesStream(db, root)
+      && Date.now() - Number(db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()?.value) < maxAge
   } catch { return false } finally { db.close() }
 }
 
@@ -80,7 +82,7 @@ export function buildIndex(root, store, tokenize) {
       insertEp.run(e.id, e.from, e.to, e.startTs, e.endTs, e.turns || 0, e.chars || 0,
         e.sid || '', e.ws || '', e.title || '', e.salience || 0, e.emotion || 0, e.domain || '')
     }
-    const bytes = (() => { try { return fs.statSync(path.join(root, 'stream.jsonl')).size } catch { return 0 } })()
+    const bytes = store.bytes
     db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('lines', String(store.docs.length))
     db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('bytes', String(bytes))
     db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('builtAt', String(Date.now()))
@@ -98,6 +100,7 @@ export function appendIndex(root, row, tokenize) {
   const db = open(root)
   if (!db) return false
   try {
+    db.exec('BEGIN IMMEDIATE')
     const get = db.prepare('SELECT value FROM meta WHERE key=?')
     const lines = Number(get.get('lines')?.value || 0)
     const beforeBytes = Number(get.get('bytes')?.value || 0)
@@ -119,8 +122,8 @@ export function appendIndex(root, row, tokenize) {
       }
     }
     db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('lines', String(lines + 1))
-    const bytes = (() => { try { return fs.statSync(path.join(root, 'stream.jsonl')).size } catch { return 0 } })()
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('bytes', String(bytes))
+    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('bytes', String(size))
+    db.exec('COMMIT')
     return true
   } catch { return false } finally { db.close() }
 }
@@ -131,50 +134,38 @@ function ftsQuery(cue, tokenize) {
   return terms.map((t) => `"${String(t).replace(/"/g, '""')}"`).join(' OR ')
 }
 
-export function searchIndex(root, cue, limit, tokenize) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root)) || !indexFresh(root)) return null
-  const match = ftsQuery(cue, tokenize)
-  if (!match) return []
-  const db = open(root)
-  if (!db) return null
-  try {
-    return db.prepare(`SELECT d.id,d.ts,d.who,d.ws,d.sid,d.type,d.tool,d.episode_id,d.text,bm25(docs_fts) AS rank
-      FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
-      WHERE docs_fts MATCH ? ORDER BY rank LIMIT ?`).all(match, limit)
-  } catch { return null } finally { db.close() }
+function episode(row) {
+  return {
+    id: row.id, from: row.from_line, to: row.to_line, startTs: row.start_ts, endTs: row.end_ts,
+    turns: row.turns, chars: row.chars, sid: row.sid, ws: row.ws, title: row.title,
+    salience: row.salience, emotion: row.emotion, domain: row.domain,
+  }
 }
 
-export function episodesByIds(root, ids) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root)) || !ids.length) return []
-  const db = open(root)
-  if (!db) return []
-  try {
-    const marks = ids.map(() => '?').join(',')
-    return db.prepare(`SELECT * FROM episodes WHERE id IN (${marks})`).all(...ids)
-      .map((e) => ({
-        id: e.id, from: e.from_line, to: e.to_line, startTs: e.start_ts, endTs: e.end_ts,
-        turns: e.turns, chars: e.chars, sid: e.sid, ws: e.ws, title: e.title,
-        salience: e.salience, emotion: e.emotion, domain: e.domain,
-      }))
-  } catch { return [] } finally { db.close() }
-}
-
-export function indexStore(root, limit = 8) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root))) return null
+export function promptIndex(root, cue, tokenize, sid, arrivalLimit) {
+  if (!indexExists(root)) return null
   const db = open(root, true)
   if (!db) return null
   try {
     db.exec('BEGIN')
     if (!matchesStream(db, root)) return null
-    const builtAt = Number(db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()?.value || 0)
-    const episodes = db.prepare('SELECT * FROM episodes ORDER BY end_ts DESC LIMIT ?').all(limit)
-      .map((e) => ({
-        id: e.id, from: e.from_line, to: e.to_line, startTs: e.start_ts, endTs: e.end_ts,
-        turns: e.turns, chars: e.chars, sid: e.sid, ws: e.ws, title: e.title,
-        salience: e.salience, emotion: e.emotion, domain: e.domain,
-      }))
-    const says = Number(db.prepare("SELECT COUNT(*) AS n FROM docs WHERE who IN ('he','me')").get()?.n || 0)
-    const span = db.prepare('SELECT COUNT(*) AS n, MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get()
-    return { episodes, says, episodeCount: Number(span.n), firstTs: span.first, lastTs: span.last, marks: [], docs: [], _index: true, builtAt }
+    const opening = sid && !db.prepare("SELECT 1 FROM docs WHERE sid=? AND who='he' LIMIT 1").get(sid)
+    const recent = db.prepare('SELECT * FROM episodes ORDER BY end_ts DESC, id LIMIT ?')
+      .all(opening ? Math.max(2, arrivalLimit) : 2).map(episode)
+    const match = ftsQuery(cue, tokenize)
+    const rows = match ? db.prepare(`SELECT d.episode_id,bm25(docs_fts) AS rank
+      FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
+      WHERE docs_fts MATCH ? ORDER BY rank LIMIT 80`).all(match) : []
+    const ids = [...new Set(rows.map(row => row.episode_id).filter(Boolean))]
+    const episodes = ids.length
+      ? db.prepare(`SELECT * FROM episodes WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids).map(episode)
+      : []
+    let arrival = null
+    if (opening) {
+      const says = db.prepare("SELECT COUNT(*) AS n FROM docs WHERE who IN ('he','me')").get().n
+      const span = db.prepare('SELECT COUNT(*) AS n, MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get()
+      arrival = { episodes: recent, says, episodeCount: span.n, firstTs: span.first, lastTs: span.last }
+    }
+    return { rows, episodes, recent: recent.slice(0, 2), arrival }
   } catch { return null } finally { db.close() }
 }

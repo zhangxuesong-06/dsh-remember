@@ -27,7 +27,7 @@ $M = Join-Path $env:USERPROFILE '.workbuddy/skills/self-memory/bin/mem.mjs'
 
 ## 记录与维护
 
-- `SessionStart` 提供最近几段并触发定期维护，`UserPromptSubmit` 记用户原话及最多三条线索，`Stop` 记助手答复。工具前后分别记调用与成败，有明确写入路径时留文件前后版本。子代理报告取决于宿主是否发出 `SubagentStop`。更改钩子登记后重开 WorkBuddy。
+- `UserPromptSubmit` 记用户原话、提供最多三条相关线索，并在首次有效提示附上最近几段。`SessionStart` 在压缩后提醒回查。`Stop` 记助手答复并按需调度维护。工具前后分别记调用与成败，有明确写入路径时留文件前后版本。子代理报告取决于宿主是否发出 `SubagentStop`。更改钩子登记后重开 WorkBuddy。
 - 默认库是 `~/.agent-memory/workbuddy/`。`WORKBUDDY_MEM_HOME` 可覆盖。`stream.jsonl` 只追加，`blobs/` 保存工具与版本证据，`integrity.json` 保存完整性基线。轻量读取工具只保留必要样本，文件快照上限 8 MiB。普通 SQLite 索引可重建，缺失时回退到原账本。避免整库外发。
 - 用 `node "$M" health` 核对账本路径、证据与维护状态，采集异常看库内 `diag.log`。`verify` 验证接纳基线后的字节，证据内容的真实性要回读核对。`sync` 接纳合法尾部，`replay` 补齐缺失产物索引。
 - 定期维护默认每 12 小时尝试，保留最近 14 份快照。手动运行 `maintenance --backup` 可生成快照，`maintenance --prune` 默认只试算。采集配置在库内 `config.json`。

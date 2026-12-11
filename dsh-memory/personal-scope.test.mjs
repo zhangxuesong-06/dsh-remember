@@ -79,6 +79,8 @@ test('DSH 个人模式自动接入新目录，跨目录逐字回读并隔离命�
     agents: { list: () => [freshHost.agent, privateHost.agent, unassigned.agent] } })
   assert.ok(freshHost.tools.has('recall'), '新工作区应自动挂载记忆')
   assert.equal(fs.existsSync(workspaceDir(old)), false, '挂载时不导入全局历史')
+  listeners.get('session/event')(freshHost.agent.session, { type: 'session/created', seq: 0 })
+  assert.equal(fs.existsSync(workspaceDir(fresh)), false, '挂载和空会话事件无需开库')
   assert.equal(unassigned.tools.size, 0)
   listeners.get('session/event')(freshHost.agent.session, event(liveText, 2))
   const call = async (target, tool, args) => (await target.tools.get(tool).execute(args)).text

@@ -45,12 +45,14 @@ console.log('备份 ' + backup)
 
 settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}
 const command = 'node "' + path.join(binDir, 'mem.mjs').replace(/\\/g, '/') + '" hook 2>/dev/null || true'
-const hasSelf = (group) => (group.hooks || []).some((h) => String(h && h.command || '').includes('self-memory'))
+const isSelf = (hook) => /(?:^|[/\\])self-memory[/\\]bin[/\\]mem\.mjs(?=["'\s]|$)/.test(String(hook?.command || ''))
 
 // 覆盖式注册：每次安装都按当前清单重写和 self-memory 有关的条目，
 // 这样工具范围（matcher）升级才真的能生效；别人的 hook 一个不动。
 function upsert(event, { matcher = null, timeout = 10 } = {}) {
-  const list = (Array.isArray(settings.hooks[event]) ? settings.hooks[event] : []).filter((g) => !hasSelf(g))
+  const list = (Array.isArray(settings.hooks[event]) ? settings.hooks[event] : [])
+    .map(group => ({ ...group, hooks: (group.hooks || []).filter(hook => !isSelf(hook)) }))
+    .filter(group => group.hooks.length)
   const group = { hooks: [{ type: 'command', command, timeout }] }
   if (matcher) group.matcher = matcher
   list.push(group)
@@ -62,7 +64,7 @@ function upsert(event, { matcher = null, timeout = 10 } = {}) {
 const TOOLS = 'Bash|Write|Edit|MultiEdit|NotebookEdit|PowerShell|Read|Grep|Glob|Task|Agent|WebFetch|WebSearch'
 
 const registered = []
-upsert('SessionStart')
+upsert('SessionStart', { matcher: '^compact$' })
 upsert('UserPromptSubmit')
 upsert('PreToolUse', { matcher: TOOLS })
 upsert('PostToolUse', { matcher: TOOLS, timeout: 20 })

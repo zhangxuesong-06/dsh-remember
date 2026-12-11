@@ -134,13 +134,13 @@ export function apply(ctx) {
   // 群里「人」的显示名从配置来，别再写死——别人那边的人不叫这个名字。
   // 必须放在 loadCfg() 之后：这一行写在它前面，会直接报 `Cannot access 'cfg' before initialization`。
   setCaptureHuman(cfg.humanName)
-  startMaintenance()
   let cfgMtime = 0
   try { cfgMtime = statSync(CFG_PATH).mtimeMs } catch {}
   const ledgers = new Map()   // `${cwd}|${线名}` -> Ledger
   const personal = personalMemory(ledgers)
   const pendingTools = new Map() // ledger.dir -> Map<callId, {paths,before}>（同一进程内的调用/结果配对）
   const mounted = new Set()
+  const historyBySid = new Map()
   const held = new Set()      // 多线文件夹里没登记的会话（只喊一次）
   const settleTimers = new Map()
   const compactNotes = new Map() // sid -> { tokens, from, to, at, delivered }
@@ -182,12 +182,14 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     diag(`按住 ${sid}（${cwd}）：这个文件夹是多线的，但它没登记在任一 lines 里。要给它记忆，把它加进 config.lines 的某个 members。`)
   }
 
-  function settleSoon(l) {
+  function settleSoon(l, sid) {
     const key = l.dir
     if (settleTimers.has(key)) return
     const t = setTimeout(() => {
       settleTimers.delete(key)
+      try { historyBySid.get(sid)?.() } catch (e) { diag('settle 回填失败：' + e.message) }
       try { l.seal(); l.saveState() } catch (e) { diag('settle 出错：' + (e && e.message)) }
+      startMaintenance()
       startCaseSync('dsh', key)
     }, 2500)
     if (t && typeof t.unref === 'function') t.unref()
@@ -207,20 +209,23 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         const line = lineOf(cwd, child ? header.parentSession || sid : sid)
         if (line === undefined) return
         if (line === false) { holdNotice(sid, cwd); return }
-        const l = ledgerFor(line)
-        const seq = event && event.seq
-        if (typeof seq === 'number' && l.seenSeq(sid, seq)) return
-        // sid 和线名都要传进去：群消息的去重键按**线**隔离（不是按会话），
-        // 否则同一条线开个新会话，同一批消息会在同一个库里再记一遍。
-        const recs = eventToRecords(event, { sid, line: line && line.name, root: l.dir, cwd, pending: pendingFor(l) })
-        // 子代理：只留任务提示(meta) + 工具/产物，不把模型之间的对话写成「他说的/我说的」。
-        const use = child
-          ? filterSubagentRecords(recs, { sid, header, seenTask: subagentTasks })
-          : recs
-        for (const r of use) l.append({ ...r, sid })
-        if (typeof seq === 'number') l.noteSeq(sid, seq)
-        if (event && (event.type === 'turn/end' || event.type === 'session/title')) settleSoon(l)
-        if (event && event.type === 'turn/start') turnStamp.set(sid, (turnStamp.get(sid) || 0) + 1)
+        const type = event?.type
+        if (type === 'turn/start') turnStamp.set(sid, (turnStamp.get(sid) || 0) + 1)
+        if (type === 'turn/end') {
+          const existing = ledgers.get(workspaceDir(line.cwd, line.name))
+          if (existing) settleSoon(existing, sid)
+        }
+        if (['user/message', 'assistant/message', 'tool/call', 'tool/result', 'session/title'].includes(type)) {
+          const l = ledgerFor(line)
+          const seq = event.seq
+          if (typeof seq === 'number' && l.seenSeq(sid, seq)) return
+          // 群消息按身份线去重。子代理只记任务和工具证据。
+          const recs = eventToRecords(event, { sid, line: line.name, root: l.dir, cwd, pending: pendingFor(l) })
+          const use = child ? filterSubagentRecords(recs, { sid, header, seenTask: subagentTasks }) : recs
+          for (const r of use) l.append({ ...r, sid })
+          if (typeof seq === 'number') l.noteSeq(sid, seq)
+          if (type === 'session/title') settleSoon(l)
+        }
 
         // 上下文被压掉了：记一笔，下次组装时告诉它「你丢过东西」。
         // 这是这套系统存在的理由本身——压掉之后必须有人提醒「那些我这儿还有」。
@@ -255,8 +260,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     if (line === undefined) return
     if (line === false) { holdNotice(sid, cwd); return }
 
-    let l
-    try { l = ledgerFor(line) } catch (e) { diag('开库失败：' + (e && e.message)); return }
+    let openedLedger
+    const ledger = () => openedLedger ??= ledgerFor(line)
     mounted.add(sid)
     const authorizedConfig = () => {
       const current = loadCfg({ authorization: true })
@@ -265,23 +270,22 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         ? current : null
     }
 
-    // 回填要读一堆会话文件，大库能把挂载卡住几秒——那几秒里新窗口已经在说话了，
-    // 说出来的第一句就没有锚（19:04 那次就是这么翻的）。
-    // 所以：库里有东西就把回填推到后台，先让锚/到达挂上（身份优先，历史后补）；
-    // 空库（第一次装）才同步倒，不然锚算不出来。
-    const doBackfill = () => {
-        try {
-          if (!authorizedConfig()) return
-          // 多线文件夹只倒自己那条线的成员；单线文件夹整folder倒
-          const allow = (id) => lineOf(cwd, id)?.name === line.name
-          const r = backfill(l, cwd, cfg, allow)
-          diag(`回填 ${sid}：${r.sessions} 份会话，${r.added} 条`)
-        } catch (e) { diag('回填失败：' + (e && e.message)) }
+    // 首次查历史或会话完成回合后再导入。挂载及实时采集不等导入完成。
+    let backfilled = false
+    const ensureHistory = (current) => {
+      if (backfilled || !current.backfillOnMount || (!line.name && personalWorkspace(current, cwd))) return
+      try {
+        const allow = id => workspaceLine(current, cwd, id)?.name === line.name
+        const l = ledger()
+        const r = l.withAppendStream(writer => backfill(l, cwd, current, allow, { reconcile: true, writer }))
+        backfilled = true
+        diag(`回填 ${sid}：${r.sessions} 份会话，${r.added} 条`)
+      } catch (e) { diag('回填失败：' + (e && e.message)) }
     }
-    if (cfg.backfillOnMount && (line.name || !personalWorkspace(cfg, cwd))) {
-      if ((l.docs || []).length > 0) setTimeout(doBackfill, 0)
-      else doBackfill()
-    }
+    historyBySid.set(sid, () => {
+      const current = authorizedConfig()
+      if (current) ensureHistory(current)
+    })
 
     const offs = []
     const push = (fn) => { try { const o = fn(); if (typeof o === 'function') offs.push(o) } catch (e) { diag('注册失败：' + (e && e.message)) } }
@@ -298,37 +302,33 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     // 代价：section 一变，DeepSeek 的前缀缓存全废 → 所以这里**只算一次、整场冻结**。
     // 身份锚本来就是「这场对话里我是谁」，中途换才不对。
     if (cfg.anchor) {
-      let anchorText = ''
-      let reused = false
-      try {
-        // 只有「挑出来的句子」真的变了才重算。
-        // 不然每次开会话锚都会微调一个字，而锚在系统提示里——一变就把整个前缀缓存废掉。
-        // 用「旧话」：最近 90 分钟说的先不进锚。
-        // 理由在 anchorCutoff 的注释里——刚说的话（尤其是认错、纠错）会被挑成身份，
-        // 而它可能正带着还没改正的错。
-        const now = Date.now()
-        const cut = anchorCutoff(cfg, now)
-        const lines = selfLines(l, { max: cfg.anchorQuotes ?? 4, until: cut, now })
-        const ids = lines.map((x) => x.id)
-        const saved = l.meta && l.meta.anchor
-        if (saved && saved.text && String(saved.ids) === String(ids)) {
-          anchorText = saved.text
-          reused = true
-        } else {
-          anchorText = anchorBlock(l, cfg, now, lines)
-          l.meta.anchor = { ids, text: anchorText }
-          l.saveState()
-        }
-      } catch (e) { diag('锚算不出来：' + (e && e.message)) }
-      if (anchorText) {
-        push(() => agent.ctx.systemPrompt.section({
-          name: 'hippocampus-self',
-          order: ORDER_SELF,
-          text: () => authorizedConfig() ? anchorText : '',
-        }))
-        // 这个「沿用 / 新算」以前是永远写「沿用」的（判据写成了自比较），日志会骗人，改掉。
-        diag(`锚 ${sid.slice(0, 16)}：${byteLen(anchorText)}B（${reused ? '沿用' : '新算'}）`)
+      let anchorText
+      const identityAnchor = () => {
+        if (anchorText !== undefined) return anchorText
+        try {
+          const l = ledger()
+          // 选句不变时沿用旧锚，保持模型的前缀缓存。
+          const now = Date.now()
+          const lines = selfLines(l, { max: cfg.anchorQuotes ?? 4, until: anchorCutoff(cfg, now), now })
+          const ids = lines.map(x => x.id)
+          const saved = l.meta?.anchor
+          const reused = saved?.text && String(saved.ids) === String(ids)
+          if (reused) {
+            anchorText = saved.text
+          } else {
+            anchorText = anchorBlock(l, cfg, now, lines)
+            l.meta.anchor = { ids, text: anchorText }
+            l.saveState()
+          }
+          diag(`锚 ${sid.slice(0, 16)}：${byteLen(anchorText)}B（${reused ? '沿用' : '新算'}）`)
+        } catch (e) { diag('锚算不出来：' + (e && e.message)) }
+        return anchorText || ''
       }
+      push(() => agent.ctx.systemPrompt.section({
+        name: 'hippocampus-self',
+        order: ORDER_SELF,
+        text: () => authorizedConfig() ? identityAnchor() : '',
+      }))
     }
 
     // 归属规则：常驻。它不入库，也不随会话变——它管的是「我该怎么答」。
@@ -411,6 +411,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             const idle = idleTurns.get(sid) || 0
             const allowRecent = idle >= Number(cfg.primeRecentCooldown ?? 8)
             let pickedIds = []
+            const l = ledger()
             const primePart = primingBlock(l, cue, cfg, sid, {
               excludeIds: shown,
               allowRecent,
@@ -473,7 +474,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         name: 'hippocampus-facts',
         order: ORDER_ANCHOR + 5,
         text: () => {
-          try { return factsBlock(l, cfg) } catch { return '' }
+          try { return factsBlock(ledger(), cfg) } catch { return '' }
         },
       })
     }
@@ -489,7 +490,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     //   正确做法：用一个**在整个第一回合里都成立**的条件——
     //   「这场对话还没有任何一条我的发言」。它在 assemble 和 refresh 之间不会变，
     //   等我真的开过口了，这段就该收了。
-    if (cfg.arrival && !hasHistory(session)) {
+    if (cfg.arrival) {
       let arrivalText = null
       const replied = () => {
         try {
@@ -504,7 +505,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
           try {
             if (replied()) return ''
             if (arrivalText === null) {
-              arrivalText = arrivalBlock(l, cfg)
+              arrivalText = arrivalBlock(ledger(), cfg)
               if (arrivalText) diag(`到达 ${sid.slice(0, 16)}：${byteLen(arrivalText)}B`)
             }
             return arrivalText || ''
@@ -519,14 +520,15 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       async execute(input) {
         const current = authorizedConfig()
         if (!current) return { text: '（此会话目前没有该账本的访问权限。）' }
+        if (tool.name !== 'remember') ensureHistory(current)
         return tool.execute(input, personalWorkspace(current, cwd) ? personal : null, current)
       },
     }))
-    register(recallTool(l, cfg, sid, personalWorkspace(cfg, cwd)))
-    register(traceTool(l, cfg, sid))
-    register(rememberTool(l, cfg))
-    register(statsTool(l, cfg))
-    register(readTool(l, cfg))
+    register(recallTool(ledger, cfg, sid, personalWorkspace(cfg, cwd)))
+    register(traceTool(ledger, cfg, sid))
+    register(rememberTool(ledger, cfg))
+    register(statsTool(ledger, cfg))
+    register(readTool(ledger, cfg))
     const hasMethodSources = Object.hasOwn(cfg, 'methodSources')
       ? Object.keys(localMethodSources(cfg)).length > 0 : process.env.MEMORY_CASE_SOURCES !== undefined
     if (hasMethodSources) {
@@ -549,11 +551,12 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
     try {
       ctx.effect(() => () => {
+        historyBySid.delete(sid)
         for (const off of offs) { try { off() } catch {} }
       })
     } catch (e) { diag('挂 disposer 失败：' + (e && e.message)) }
 
-    diag(`挂上 ${sid}（${cwd}）· ${l.episodes.length} 段 · ${l.stats({ includeTerms: false }).traces} 句原话`)
+    diag(`挂上 ${sid}（${cwd}）`)
   }
 
   function sweep() {
@@ -609,7 +612,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
 // ——— 工具 ———
 
-function recallTool(ledger, cfg, sid, personal) {
+function recallTool(getLedger, cfg, sid, personal) {
   return {
     name: 'recall',
     description:
@@ -637,6 +640,7 @@ function recallTool(ledger, cfg, sid, personal) {
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
     async execute(args, scope, current) {
+      const ledger = getLedger()
       const a = args || {}
       const cap = cfg.recallMaxChars
       const full = a.full === true
@@ -727,7 +731,7 @@ function recallTool(ledger, cfg, sid, personal) {
 // 2026-10-26 我犯的错正好踩在这个缝上：我拿印象认了归属，说「那是另一个窗口的鱼说的」，
 // 而那句话就在我这条线的第 886 行。我当时甚至查了，输出里两个文件都列着，
 // 我还是只报了其中一个——因为「归属」在结果里不是一个可核对的东西，只是一个形容词。
-function traceTool(ledger, cfg, sid) {
+function traceTool(getLedger, cfg, sid) {
   return {
     name: 'trace',
     description:
@@ -749,6 +753,7 @@ function traceTool(ledger, cfg, sid) {
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
     async execute(args, scope, current) {
+      const ledger = getLedger()
       const raw = String((args && args.query) || '').trim()
       if (!raw) return { text: '（要给一句话。）' }
       try {
@@ -761,7 +766,7 @@ function traceTool(ledger, cfg, sid) {
   }
 }
 
-function rememberTool(ledger, cfg) {
+function rememberTool(getLedger, cfg) {
   return {
     name: 'remember',
     description:
@@ -783,6 +788,7 @@ function rememberTool(ledger, cfg) {
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
     async execute(args) {
+      const ledger = getLedger()
       const a = args || {}
       const text = String(a.text || '').trim()
       if (!text) return { text: '（没有内容，没记。）' }
@@ -794,7 +800,7 @@ function rememberTool(ledger, cfg) {
 
 // ——— 记忆库概览 ———
 // 你问「攒了多少、都记了些什么」时用它。也可以当健康检查：数字不动就是没在记。
-function statsTool(ledger, cfg) {
+function statsTool(getLedger, cfg) {
   return {
     name: 'memory_stats',
     description:
@@ -812,6 +818,7 @@ function statsTool(ledger, cfg) {
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
     async execute(args) {
+      const ledger = getLedger()
       const a = args || {}
       const n = Math.min(20, Math.max(0, Number(a.recent) || 5))
       const s = ledger.stats()
@@ -849,7 +856,7 @@ function statsTool(ledger, cfg) {
 }
 
 // ——— 小工具 ———
-function readTool(ledger, cfg) {
+function readTool(getLedger, cfg) {
   return {
     name: 'memory_read',
     description:
@@ -871,6 +878,7 @@ function readTool(ledger, cfg) {
       render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
     },
     async execute(args, scope, current) {
+      const ledger = getLedger()
       const a = args || {}
       let rec = null
       const ref = a.ref ? String(a.ref).replace(/^#/, '') : ''
@@ -924,14 +932,6 @@ function textOfMessage(msg) {
   const t = parts.join('\n').trim()
   if (!t && !images) return ''
   return images ? `${t} [图×${images}]`.trim() : t
-}
-
-function hasHistory(session) {
-  try {
-    const msgs = session.deriveMessages() || []
-    return msgs.some((m) => m && m.role === 'user' && (!m.source || m.source.kind === 'user')
-      && !String(textOfMessage(m)).startsWith('Current runtime context'))
-  } catch { return true }
 }
 
 function byteLen(s) {

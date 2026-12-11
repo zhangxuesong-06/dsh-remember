@@ -36,17 +36,20 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     }, 200)
     timer.unref()
   }
-  try {
-    if (process.env.MEMORY_DISABLE_MAINTENANCE !== '1') {
+  let maintenanceStarted = false
+  const startMaintenance = () => {
+    if (maintenanceStarted || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
+    maintenanceStarted = true
+    try {
       const node = /^node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : process.env.OPENCODE_NODE || 'node'
-      const child = spawn(node, [maintenance, '--root', core.ROOT, '--due'], {
+      const child = spawn(node, [maintenance, '--root', core.ROOT, '--due', '--replay-projections'], {
         detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
       })
       child.on('error', (error) => core.diag('维护进程失败：' + error.message))
       child.on('exit', (code) => { if (code) core.diag('维护进程退出：' + code) })
       child.unref()
-    }
-  } catch (error) { core.diag('维护启动失败：' + error.message) }
+    } catch (error) { core.diag('维护启动失败：' + error.message) }
+  }
   const states = new Map()
   const state = (sid) => {
     if (!states.has(sid)) states.set(sid, { cue: '', wake: '', prime: '', hits: [], hitsCue: '', turn: 0, wakeTurn: -1,
@@ -70,9 +73,8 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   const safe = (fn) => async (e) => {
     try { return await fn(e) } catch (error) { core.diag('hook 出错：' + error.message) }
   }
-  const hooks = []
   const hook = async (domain, name, fn) => {
-    try { hooks.push(await domain.hook(name, safe(fn))) } catch (error) { core.diag(`挂 ${name} 失败：${error.message}`) }
+    try { return await domain.hook(name, safe(fn)) } catch (error) { core.diag(`挂 ${name} 失败：${error.message}`) }
   }
   const persisted = async (sid) => {
     const value = await ctx.session.context({ sessionID: sid })
@@ -84,7 +86,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     else if (!s.cue) s.cue = core.readAll().filter((r) => r.sid === sid && r.who === 'user').at(-1)?.text || ''
     return rows
   }
-  await hook(ctx.session, 'prompt', (e) => {
+  const promptHook = hook(ctx.session, 'prompt', (e) => {
     const text = String(e.prompt?.text || '').trim()
     const s = state(e.sessionID)
     s.cue = text
@@ -102,7 +104,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     if (text) capture.user(e.sessionID, e.messageID, text)
     scheduleSync()
   })
-  await hook(ctx.session, 'context', async (e) => {
+  const contextHook = hook(ctx.session, 'context', async (e) => {
     const sid = e.sessionID, s = state(sid)
     const rows = await persisted(sid)
     if (auto && s.caseTurn) {
@@ -167,7 +169,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       s.lastInjectedAt = Date.now()
     }
   })
-  await hook(ctx.session, 'compaction', async (e) => {
+  const compactionHook = hook(ctx.session, 'compaction', async (e) => {
     await persisted(e.sessionID)
     const s = state(e.sessionID)
     const id = e.compactionID ?? e.id
@@ -186,14 +188,14 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     s.pendingCompactionID = id
     core.append({ who: 'system', kind: 'compaction', text: '发起上下文压缩请求（完成状态待事件确认）', ws, sid: e.sessionID })
   })
-  await hook(ctx.tool, 'execute.before', (event) => {
+  const beforeHook = hook(ctx.tool, 'execute.before', (event) => {
     const turn = auto && state(event.sessionID).caseTurn
     if (turn && !/^(?:[\w-]+[._])?(?:read|grep|rg|glob|list|ls)$/i.test(event.tool)
       && !(event.tool === 'shell' && !event.input?.background
         && String(event.input?.command ?? '').split(';').every(cmd => listing(cmd.trim().replace(/[ \t]+/g, ' '))))) turn.mutationStarted = true
     return capture.before(event)
   })
-  await hook(ctx.tool, 'execute.after', (event) => {
+  const afterHook = hook(ctx.tool, 'execute.after', (event) => {
     const row = capture.after(event)
     const turn = auto && state(event.sessionID).caseTurn
     if (row && turn && !turn.mutationStarted && !turn.delivered && !turn.checkedTool) {
@@ -202,11 +204,13 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     scheduleSync()
     return row
   })
-  await hook(ctx.session, 'experimental.idle', async (e) => {
+  const idleHook = hook(ctx.session, 'experimental.idle', async (e) => {
     await persisted(e.sessionID)
     capture.finish(e.sessionID, e.background?.length ? 'background-pending' : 'completed')
+    startMaintenance()
     scheduleSync()
   })
+  const hooks = await Promise.all([promptHook, contextHook, compactionHook, beforeHook, afterHook, idleHook])
   const controller = new AbortController()
   if (ctx.event?.subscribe) {
     const types = ['session.inbox.enqueued', 'session.text.ended', 'session.execution.succeeded',
@@ -226,6 +230,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       } else if (event.type.startsWith('session.execution.')) {
         await persisted(sid)
         capture.finish(sid, event.type.split('.').at(-1))
+        startMaintenance()
         scheduleSync()
       }
     })
@@ -235,10 +240,16 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       } catch (error) { if (!controller.signal.aborted) core.diag('事件流中断：' + error.message) }
     })()
   }
-  await registerMemoryTools(ctx, core, ws, source, resolveAlias)
-  try { capture.replay() } catch (error) { core.diag('重放失败：' + error.message) }
+  let replayed = false
+  const ensureProjections = () => {
+    if (replayed) return
+    try {
+      capture.replay()
+      replayed = true
+    } catch (error) { core.diag('重放失败：' + error.message) }
+  }
+  await registerMemoryTools(ctx, core, ws, source, resolveAlias, ensureProjections)
   core.diag(`plugin v2 载入 · ws=${ws}`)
-  scheduleSync()
   return async () => {
     closed = true
     clearTimeout(timer)
@@ -248,7 +259,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   }
 }
 
-async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
+async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensureProjections) {
   const methods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
     ? (await import('./memory-method-tools.mjs')).methodTools : []
   await ctx.tool.transform((editor) => {
@@ -276,6 +287,7 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
         if (ref !== input.ref && proof.state === 'exact') proof.ref = ref
         return { content: JSON.stringify(proof) }
       }
+      ensureProjections()
       let row = core.getRecord(input.ref)
       if (!row && /^[a-f0-9]{64}$/.test(input.ref)) row = { id: input.ref, text: core.evidence(input.ref).toString('utf8') }
       return { content: memoryPage(row, input) }
@@ -289,6 +301,7 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
       if (source && input.cases) {
         return { content: renderCards(searchCases(source, { cue: input.query, pendingRecall: true }), input.n) }
       }
+      ensureProjections()
       if (input.passage || input.compact) {
         return { content: core.recallQuotes(input.query, { n: input.n, scope: input.scope, passages: input.passage }) }
       }
@@ -300,10 +313,14 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias) {
     add('trace', '按字核对原话和归属；系统派生记录不算助手说过的话。', {
       query: { type: 'string' },
     }, ['query'], async (input) => {
+      ensureProjections()
       const hits = core.trace(input.query).slice(-10)
       return { content: hits.length ? hits.map((h) => `#${h.seq} ${h.attribution}\n${h.text.slice(Math.max(0, h.text.indexOf(input.query) - 80), Math.max(0, h.text.indexOf(input.query) - 80) + 1200)}`).join('\n\n') : '（按字没有这句。）' }
     })
-    add('map', '记忆地图：有哪些主题、各多少条。', {}, [], async () => ({ content: core.map() }))
+    add('map', '记忆地图：有哪些主题、各多少条。', {}, [], async () => {
+      ensureProjections()
+      return { content: core.map() }
+    })
     add('alias', '给主词添加逗号分隔的同义词。', {
       term: { type: 'string' }, synonyms: { type: 'string' },
     }, ['term', 'synonyms'], async (input) => ({ content: JSON.stringify(core.addAlias(input.term, input.synonyms)) }))

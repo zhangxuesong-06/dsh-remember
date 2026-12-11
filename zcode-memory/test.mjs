@@ -62,13 +62,13 @@ function output(res) {
   try { return JSON.parse(res.stdout) } catch { return { __bad: res.stdout } }
 }
 
-console.log('1) SessionStart')
+console.log('1) 开场与压缩')
 {
   const res = hook({ hook_event_name: 'SessionStart', source: 'startup' })
-  const out = output(res)
   ok('退出码 0', res.code === 0, res.stderr)
-  ok('输出是合法 hookSpecificOutput', Boolean(out && !out.__bad && out.hookSpecificOutput && out.hookSpecificOutput.hookEventName === 'SessionStart'), res.stdout.slice(0, 120))
-  ok('注入里有归属规则', Boolean(out && String(out.hookSpecificOutput.additionalContext).includes('先分清归属')))
+  ok('普通开场保持静默', !res.stdout)
+  const compact = output(hook({ hook_event_name: 'SessionStart', source: 'compact' }))
+  ok('压缩后仍提示回读', compact?.hookSpecificOutput?.additionalContext?.includes('上下文刚被压缩'))
 }
 
 console.log('2) 用户原话')
@@ -79,7 +79,9 @@ console.log('2) 用户原话')
   ok('落盘一条 user/message', user.length === 1 && user[0].text === prompt)
   ok('带 ws / wsName', user[0] && Boolean(user[0].ws) && user[0].wsName === '记忆')
   ok('带 hash 与 eventKey', Boolean(user[0] && user[0].hash === sha256(prompt) && user[0].eventKey))
-  ok('输出可为空或合法 JSON', !res.stdout || Boolean(output(res) && output(res).hookSpecificOutput), res.stdout.slice(0, 120))
+  ok('首条正常使用提示含归属规则', output(res)?.hookSpecificOutput?.additionalContext?.includes('先分清归属'), res.stdout.slice(0, 120))
+  const duplicate = output(hook({ hook_event_name: 'UserPromptSubmit', prompt }))
+  ok('重复提交不重复提示归属规则', !duplicate?.hookSpecificOutput?.additionalContext?.includes('先分清归属'))
 }
 
 console.log('3) 重复事件去重')
@@ -429,8 +431,10 @@ console.log('14) auto 在用户未提醒时送 verified 案例提示')
   const res = hook(event, autoEnv)
   const out = output(res)
   const context = out?.hookSpecificOutput?.additionalContext || ''
+  const caseBlock = value => value.match(/<memory-case>[\s\S]*?<\/memory-case>/)?.[0] || ''
   const ref = context.match(/case:\S+/)?.[0]
-  ok('auto 输出不超过 512 B 的案例提示', context.includes('<memory-case>') && context.includes(name) && Buffer.byteLength(context) <= 512, context)
+  ok('auto 首条提示也带开场归属规则', context.includes('先分清归属'), context)
+  ok('auto 案例提示不超过 512 B', caseBlock(context).includes(name) && Buffer.byteLength(caseBlock(context)) <= 512, context)
   ok('提示要求改动前同批核对文件与证据', context.includes('改动前同批用 Read') && context.includes('memory_read') && !!ref, context)
   const read = ref && output(cli(['show', ref], autoEnv))
   ok('提示的完整引用逐字回读', read?.state === 'exact' && read.text === tapOutput, JSON.stringify(read))
@@ -440,11 +444,11 @@ console.log('14) auto 在用户未提醒时送 verified 案例提示')
   const late = { ...event, session_id: 'late-session', turnId: 'late-turn' }
   hook({ ...late, hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(ws, 'late.txt') } }, autoEnv)
   refresh()
-  ok('先收到修改工具事件时，同轮迟到请求保持静默', !contextOf(hook(late, autoEnv)))
+  ok('先收到修改工具事件时，同轮迟到请求没有案例提示', !caseBlock(contextOf(hook(late, autoEnv))))
   refresh()
   ok('下一轮可重新提示同一案例', contextOf(hook({ ...event, turnId: 'second-turn' }, autoEnv)).includes('<memory-case>'))
   refresh()
-  ok('manual 模式保持静默', !contextOf(hook({ ...event, turnId: 'manual-turn' }, { ...autoEnv, MEMORY_CASE_RECALL: 'manual' })))
+  ok('manual 模式不送自动案例', !contextOf(hook({ ...event, turnId: 'manual-turn' }, { ...autoEnv, MEMORY_CASE_RECALL: 'manual' })).includes('<memory-case>'))
   refresh()
   const other = join(root, 'other', '记忆')
   mkdirSync(other, { recursive: true })

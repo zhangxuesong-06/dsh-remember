@@ -9,12 +9,8 @@ import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { HOME, STREAM, diag, inScope, loadCfg } from '../lib/config.mjs'
 import { append } from '../lib/journal.mjs'
-import { Ledger } from '../lib/store.mjs'
-import { anchorBlock, arrivalBlock, emotionCueBlock, factsBlock, primingBlock } from '../lib/assemble.mjs'
 import { assistantRecords, failToolRecords, fields, postToolRecords, preToolRecords, titleRecord, userRecords } from '../lib/events.mjs'
 import { loadSession, saveSession } from '../lib/sessions.mjs'
-import { caseSource, caseWatermark, startCaseSync } from '../lib/memory-case-index.mjs'
-import { buildHint, promptCue, selectCase, verifyCase } from '../lib/memory-case-prompt.mjs'
 
 const RULE = [
   '【先分清归属，再开口】',
@@ -38,11 +34,12 @@ function emit(eventName, extra) {
   } catch {}
 }
 
-function openLedger(budget, options) {
+async function openLedger(budget, options) {
   try {
     const size = statSync(STREAM).size
     if (size > budget) return null
   } catch { return null }
+  const { Ledger } = await import('../lib/store.mjs')
   return new Ledger(HOME, options).open()
 }
 
@@ -66,29 +63,37 @@ function startMaintenance() {
   } catch (e) { diag('维护启动失败：' + (e && e.message)) }
 }
 
-function onSessionStart(f, cfg, state) {
-  startMaintenance()
-  const source = f.source || 'startup'
-  if (source === 'compact') {
-    state.compacted = true
-    saveSession(f.sid, state)
-    emit('SessionStart', '上下文刚被压缩过一次：更早的对话不在眼前了，但记录还在。拿不准的事用 trace/recall 查，不要当没发生过。')
-    return
-  }
-  const parts = [HINT, RULE]
-  if (source === 'resume') {
-    emit('SessionStart', parts.join('\n\n'))
-    return
-  }
-  const ledger = openLedger(cfg.hookBudgetBytes, { arrivalOnly: true })
-  if (ledger) {
-    try {
-      if (cfg.arrival !== false) { const b = arrivalBlock(ledger, cfg); if (b) parts.push(b) }
-      if (cfg.anchor !== false) { const b = anchorBlock(ledger, cfg); if (b) parts.push(b) }
-      if (cfg.facts !== false) { const b = factsBlock(ledger, cfg); if (b) parts.push(b) }
-    } catch (e) { diag('开场注入失败：' + (e && e.message)) } finally { try { ledger.close() } catch {} }
-  }
-  emit('SessionStart', parts.join('\n\n'))
+function onSessionStart(f) {
+  if (f.source !== 'compact') return
+  const state = loadSession(f.sid)
+  state.compacted = true
+  saveSession(f.sid, state)
+  emit('SessionStart', '上下文刚被压缩过一次：更早的对话不在眼前了，但记录还在。拿不准的事用 trace/recall 查，不要当没发生过。')
+}
+
+async function promptBlocks(f, cfg, state, text, hint) {
+  const firstPrompt = !state.openingShown
+  const blocks = firstPrompt ? [HINT, RULE] : []
+  if (hint) blocks.push(hint)
+  const opening = firstPrompt && !state.titleWritten && !state.compacted
+    && [cfg.arrival, cfg.anchor, cfg.facts].some(value => value !== false)
+  const prime = !hint && cfg.perTurnPriming !== false && state.lastCue !== text
+  let ledger
+  try {
+    if (opening || prime) ledger = await openLedger(cfg.hookBudgetBytes, { arrivalOnly: !prime })
+    if (ledger) {
+      const assemble = await import('../lib/assemble.mjs')
+      if (opening) {
+        if (cfg.arrival !== false) blocks.push(assemble.arrivalBlock(ledger, cfg))
+        if (cfg.anchor !== false) blocks.push(assemble.anchorBlock(ledger, cfg))
+        if (cfg.facts !== false) blocks.push(assemble.factsBlock(ledger, cfg))
+      }
+      if (prime) appendPriming(assemble, ledger, text, cfg, f.sid, state, blocks)
+    }
+  } catch (error) { diag('首次提示或预激活失败：' + error.message) }
+  finally { if (ledger) ledger.close() }
+  if (firstPrompt) state.openingShown = true
+  return blocks.filter(Boolean).join('\n\n')
 }
 
 function firstCaseEvent(f, state) {
@@ -104,11 +109,13 @@ function firstCaseEvent(f, state) {
   return true
 }
 
-function caseHint(f, state, text) {
+async function caseHint(f, state, text) {
   if (!firstCaseEvent(f, state)) return null
   try {
+    const { buildHint, promptCue, selectCase, verifyCase } = await import('../lib/memory-case-prompt.mjs')
     const keys = promptCue(text)
     if (!keys.length || typeof f.hookCwd !== 'string') return null
+    const { caseSource, caseWatermark } = await import('../lib/memory-case-index.mjs')
     const source = caseSource('zcode', HOME, f.hookCwd)
     if (!source.project) return null
     const card = selectCase(source, keys, caseWatermark(source), f)
@@ -118,12 +125,13 @@ function caseHint(f, state, text) {
   } catch (e) { diag('案例回查失败：' + e.message); return null }
 }
 
-function onUserPrompt(f, cfg) {
+async function onUserPrompt(f, cfg) {
   const text = String(f.prompt || '')
   if (!text.trim()) return
   const state = loadSession(f.sid)
   // The current prompt is about to make the derived index stale.
-  const hint = caseHint(f, state, text)
+  const hint = await caseHint(f, state, text)
+  const context = await promptBlocks(f, cfg, state, text, hint)
 
   if (cfg.capture !== false) {
     appendAll(userRecords(f, cfg))
@@ -133,44 +141,31 @@ function onUserPrompt(f, cfg) {
     }
   }
 
-  if (hint) {
-    if (saveSession(f.sid, state)) emit('UserPromptSubmit', hint)
-    return
-  }
-  if (cfg.perTurnPriming === false) { saveSession(f.sid, state); return }
-  if (state.lastCue === text) { saveSession(f.sid, state); return } // 同一句重发不重复浮
-
-  const ledger = openLedger(cfg.hookBudgetBytes)
-  if (!ledger) { saveSession(f.sid, state); return }
-
-  const blocks = []
-  try {
-    const excludeIds = new Set(state.shownIds || [])
-    const allowRecent = (state.idleTurns || 0) >= (cfg.primeRecentCooldown ?? 8)
-    let picked = 0
-    const prime = primingBlock(ledger, text, cfg, f.sid, {
-      excludeIds,
-      allowRecent,
-      onPick: (ids) => {
-        picked = ids.length
-        for (const id of ids) if (!excludeIds.has(id)) excludeIds.add(id)
-      },
-    })
-    if (prime) blocks.push(prime)
-    const emo = emotionCueBlock(ledger, text, cfg, f.sid)
-    if (emo) blocks.push(emo)
-    state.shownIds = [...excludeIds].slice(-400)
-    state.idleTurns = picked ? 0 : (state.idleTurns || 0) + 1
-    state.lastCue = text
-  } catch (e) {
-    diag('预激活失败：' + (e && e.message))
-  } finally { try { ledger.close() } catch {} }
-
-  saveSession(f.sid, state)
-  if (blocks.length) emit('UserPromptSubmit', blocks.join('\n\n'))
+  const saved = saveSession(f.sid, state)
+  if (!hint || saved) emit('UserPromptSubmit', context)
 }
 
-function main() {
+function appendPriming(assemble, ledger, text, cfg, sid, state, blocks) {
+  const excludeIds = new Set(state.shownIds || [])
+  const allowRecent = (state.idleTurns || 0) >= (cfg.primeRecentCooldown ?? 8)
+  let picked = 0
+  const prime = assemble.primingBlock(ledger, text, cfg, sid, {
+    excludeIds,
+    allowRecent,
+    onPick: (ids) => {
+      picked = ids.length
+      for (const id of ids) excludeIds.add(id)
+    },
+  })
+  if (prime) blocks.push(prime)
+  const emo = assemble.emotionCueBlock(ledger, text, cfg, sid)
+  if (emo) blocks.push(emo)
+  state.shownIds = [...excludeIds].slice(-400)
+  state.idleTurns = picked ? 0 : (state.idleTurns || 0) + 1
+  state.lastCue = text
+}
+
+async function main() {
   const raw = readStdin()
   if (process.env.ZCODE_MEMORY_DEBUG === '1') diag(`debug stdin=${raw.length}`)
   if (!raw.trim()) return
@@ -185,10 +180,10 @@ function main() {
 
   switch (f.event) {
     case 'SessionStart':
-      onSessionStart(f, cfg, loadSession(f.sid))
+      onSessionStart(f)
       break
     case 'UserPromptSubmit':
-      onUserPrompt(f, cfg)
+      await onUserPrompt(f, cfg)
       break
     case 'PreToolUse': {
       if (process.env.MEMORY_CASE_RECALL === 'auto') {
@@ -209,7 +204,11 @@ function main() {
         const recs = assistantRecords(f)
         if (!recs.length) diag(`stop 空正文：sid=${f.sid || '?'} turn=${f.turn || '?'}（可用 tools/backfill.mjs 回填）`)
         appendAll(recs)
-        if (process.env.ZCODE_DISABLE_MAINTENANCE !== '1') startCaseSync('zcode', HOME)
+        if (process.env.ZCODE_DISABLE_MAINTENANCE !== '1') {
+          startMaintenance()
+          const { startCaseSync } = await import('../lib/memory-case-index.mjs')
+          startCaseSync('zcode', HOME)
+        }
       }
       break
     }
@@ -219,7 +218,7 @@ function main() {
 }
 
 try {
-  main()
+  await main()
 } catch (e) {
   try { diag('hook 崩溃（已忽略）：' + (e && e.message)) } catch {}
 }

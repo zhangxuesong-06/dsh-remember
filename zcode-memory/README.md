@@ -66,7 +66,7 @@ node zcode-memory/bin/cli.mjs backfill --subagents
 
 ## 维护
 
-SessionStart 会 detached 触发 `tools/maintenance.mjs --due`，默认 12 小时一次；
+Stop 会后台调度 `tools/maintenance.mjs --due`，默认 12 小时一次；
 `ZCODE_DISABLE_MAINTENANCE=1` 关闭，`ZCODE_MEM_MAINTENANCE_INTERVAL_HOURS` 调间隔。
 
 ```bash
@@ -100,6 +100,6 @@ node agent-memory/recall.mjs sources
 | `workspaces` | `[]` | 空 = 全部工作区；写路径则只记这些 |
 | `exclude` | 临时目录 / node_modules / .git | 按子串排除 |
 | `perTurnPriming` | `true` | 每轮给 0–3 条「这事以前碰过」 |
-| `anchor` / `arrival` / `facts` | `true` | 会话开场注入哪几块 |
+| `anchor` / `arrival` / `facts` | `true` | 新会话首条有效提示注入哪几块 |
 | `redact` | `false` | 写入前抹掉明显的密钥（默认关，原话优先） |
 | `maxBlobBytes` | 2 MiB | 单文件快照上限 |

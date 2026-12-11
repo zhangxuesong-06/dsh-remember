@@ -46,6 +46,15 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   // 工具事件很频繁；每次 before/after 都重读整个 tools.jsonl 会随库增长变慢。
   const toolByEvent = new Map()
   const toolByCall = new Map()
+  let toolsLoaded = false
+  function loadToolHistory() {
+    if (toolsLoaded) return
+    for (const r of readTools()) {
+      if (r.eventKey) toolByEvent.set(r.eventKey, r)
+      if (r.phase === 'call' && r.callID) toolByCall.set(`${r.sid || ''}|${r.callID}`, r)
+    }
+    toolsLoaded = true
+  }
   const shells = new Map(), shellDirs = new WeakMap()
   function shellEvent(type, data) {
     if (type === 'shell.created') {
@@ -63,10 +72,6 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
         shellDirs.set(call, shellDirs.has(call) ? null : shell.cwd)
       }
     }
-  }
-  for (const r of readTools()) {
-    if (r.eventKey) toolByEvent.set(r.eventKey, r)
-    if (r.phase === 'call' && r.callID) toolByCall.set(`${r.sid || ''}|${r.callID}`, r)
   }
   function rememberEvent(row) {
     loadHistory()
@@ -135,6 +140,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   function before(e) {
     const sid = e.sessionID, callID = e.id
     if (!sid || !callID) throw new Error('Tool event lacks session/call ID')
+    loadToolHistory()
     const eventKey = keyOf('call', sid, callID)
     const prior = toolByEvent.get(eventKey)
     if (prior) return prior
@@ -165,6 +171,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   function after(e) {
     const sid = e.sessionID, callID = e.id
     if (!sid || !callID) throw new Error('Tool event lacks session/call ID')
+    loadToolHistory()
     const eventKey = keyOf('result', sid, callID)
     const prior = toolByEvent.get(eventKey)
     if (prior) { project(prior); return prior }

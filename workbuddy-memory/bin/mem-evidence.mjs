@@ -6,6 +6,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import { atomicWrite, putBlob, scan, sha256 } from './evidence-files.mjs'
 export { atomicWrite, putBlob, readBlob, scan, sha256, verifyBlobs } from './evidence-files.mjs'
 
@@ -71,15 +72,35 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl']) {
     return verify()
   }
   // 每次追加后调用：把当前字节接纳为新基线。失败时不吞掉——调用方记日志。
-  const record = (name) => {
+  const record = (name, appendedLine) => {
     if (!names.includes(name)) throw new Error('Unknown integrity file')
     const state = read()
     const file = path.join(root, name)
-    const data = scan(file)
-    // 另一个进程可能正在写最后一行；不要把半行接纳成基线。
-    if (data.errors.length || data.partial) throw new Error('Journal has an incomplete or invalid tail; run verify')
-    state.files[name] = { bytes: data.bytes.length, sha256: sha256(data.bytes), records: data.rows.length,
-      baselineAt: state.files[name]?.baselineAt || new Date().toISOString() }
+    const saved = state.files[name]
+    const checkPrefix = (bytes, hash) => {
+      if (bytes.length < saved.bytes || hash !== saved.sha256) throw new Error('Journal checkpointed bytes changed; run verify')
+    }
+    let next
+    if (saved && typeof appendedLine === 'string' && /^[^\n]+\n$/.test(appendedLine)) {
+      const bytes = fs.readFileSync(file)
+      const digest = createHash('sha256').update(bytes.subarray(0, saved.bytes))
+      checkPrefix(bytes, digest.copy().digest('hex'))
+      const tail = bytes.subarray(saved.bytes)
+      if ((!saved.bytes || bytes[saved.bytes - 1] === 10) && tail.equals(Buffer.from(appendedLine))) {
+        const row = JSON.parse(appendedLine)
+        if (row && typeof row === 'object' && !Array.isArray(row)) {
+          next = { bytes: bytes.length, sha256: digest.update(tail).digest('hex'), records: saved.records + 1 }
+        }
+      }
+    }
+    if (!next) {
+      const data = scan(file)
+      // 另一个进程可能正在写最后一行；不要把半行接纳成基线。
+      if (data.errors.length || data.partial) throw new Error('Journal has an incomplete or invalid tail; run verify')
+      if (saved) checkPrefix(data.bytes, sha256(data.bytes.subarray(0, saved.bytes)))
+      next = { bytes: data.bytes.length, sha256: sha256(data.bytes), records: data.rows.length }
+    }
+    state.files[name] = { ...next, baselineAt: saved?.baselineAt || new Date().toISOString() }
     atomicWrite(checkpoint, state)
   }
   return { root, names, verify, sync, record }

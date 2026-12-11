@@ -76,12 +76,15 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
     } })
     const { default: plugin } = await import(${JSON.stringify(entry)})
     const root = process.env.OPENCODE_MEM_HOME
-    const hook = async () => () => {}
+    const hooks = new Map()
+    const hook = async (name, handler) => { hooks.set(name, handler); return () => {} }
     const cleanup = await plugin.setup({
-      location: { directory: root }, session: { hook }, tool: {}, event: {}, command: {},
+      location: { directory: root }, session: { hook, context: () => [] }, tool: {}, event: {}, command: {},
     })
     const file = path.join(root, 'maintenance.json')
     const lock = path.join(root, '.maintenance-lock')
+    if (fs.existsSync(file) || fs.existsSync(lock)) throw new Error('Maintenance ran during setup')
+    await hooks.get('experimental.idle')({ sessionID: 'synthetic' })
     const finished = () => fs.existsSync(file) && !fs.existsSync(lock)
     for (let i = 0; !finished() && i < 100; i++) await setTimeout(50)
     if (!finished()) throw new Error('Maintenance did not finish')

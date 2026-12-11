@@ -90,9 +90,16 @@ export function openJournal(root) {
     const file = path.join(root, name)
     const data = scanFile(file)
     const problems = [...data.errors]
+    // The append checkpoint extends this very byte sequence. Reuse its hash
+    // state after comparing the old digest, without hashing the prefix twice.
+    const digest = forAppend ? createHash('sha256').update(data.bytes) : null
     if (saved) {
       if (data.bytes.length < saved.bytes) problems.push({ reason: 'truncated or missing file' })
-      else if (sha256(data.bytes.subarray(0, saved.bytes)) !== saved.sha256) problems.push({ reason: 'checkpointed bytes changed, deleted or reordered' })
+      else {
+        const actual = digest && saved.bytes === data.bytes.length
+          ? digest.copy().digest('hex') : sha256(data.bytes.subarray(0, saved.bytes))
+        if (actual !== saved.sha256) problems.push({ reason: 'checkpointed bytes changed, deleted or reordered' })
+      }
     }
     // A byte-identical checkpoint made by this writer has already checked the same text hashes.
     const checked = forAppend && saved?.textChecked === true && saved.bytes === data.bytes.length && !problems.length
@@ -101,7 +108,7 @@ export function openJournal(root) {
       const actual = sha256(row.text)
       if (!(actual === row.hash || actual.slice(0, 16) === row.hash)) problems.push({ id: row.id || row.seq, reason: 'text hash mismatch' })
     }
-    return { ...data, problems, pending: saved ? data.bytes.length > saved.bytes : data.bytes.length > 0 }
+    return { ...data, problems, digest, pending: saved ? data.bytes.length > saved.bytes : data.bytes.length > 0 }
   }
   function writeChecked(name, prepare) {
     if (!FILES.includes(name)) throw new Error('Unknown journal')
@@ -130,14 +137,14 @@ export function openJournal(root) {
       const tail = Buffer.from(separator + rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8')
       // Enroll legacy data before the first append. Baseline is not a historical guarantee.
       if (!old) {
-        state.files[name] = { bytes: d.bytes.length, sha256: sha256(d.bytes), records: d.rows.length, baselineAt: new Date().toISOString() }
+        state.files[name] = { bytes: d.bytes.length, sha256: d.digest.copy().digest('hex'), records: d.rows.length, baselineAt: new Date().toISOString() }
         atomicWrite(checkpoint, state)
       }
       const file = path.join(root, name)
       const fd = fs.openSync(file, 'a', 0o600)
       let stat
       try { fs.writeFileSync(fd, tail); fs.fsyncSync(fd); stat = fs.fstatSync(fd) } finally { fs.closeSync(fd) }
-      const hash = createHash('sha256').update(d.bytes).update(tail).digest('hex')
+      const hash = d.digest.update(tail).digest('hex')
       state.files[name] = { bytes: d.bytes.length + tail.length, sha256: hash, records: d.rows.length + rows.length,
         ...(name === 'tools.jsonl' ? { previousSha256: state.files[name].sha256 } : {}),
         ...stamp(stat), textChecked: true,

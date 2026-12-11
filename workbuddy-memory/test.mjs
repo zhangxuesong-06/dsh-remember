@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { putBlob } from './bin/mem-evidence.mjs'
+import { createIntegrity, putBlob } from './bin/mem-evidence.mjs'
 import assert from 'node:assert/strict'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -69,6 +69,27 @@ try {
   check('篡改被检出', v2.status === 1 && /BAD/.test(v2.stdout), v2.stdout)
   fs.writeFileSync(stream, original)
 
+  const checkpointRoot = fs.mkdtempSync(path.join(root, 'checkpoint-'))
+  const checkpointFile = path.join(checkpointRoot, 'stream.jsonl')
+  const checkpoint = createIntegrity(checkpointRoot)
+  const verifiedPrefix = '{"text":"verified prefix"}\n'
+  const appendedLine = '{"text":"new line"}\n'
+  fs.writeFileSync(checkpointFile, verifiedPrefix)
+  checkpoint.record('stream.jsonl')
+  fs.appendFileSync(checkpointFile, appendedLine)
+  const parse = JSON.parse
+  try {
+    JSON.parse = (value, ...args) => {
+      assert.notEqual(value, verifiedPrefix.trimEnd(), 'the checkpointed row should not be parsed again')
+      return parse(value, ...args)
+    }
+    checkpoint.record('stream.jsonl', appendedLine)
+  } finally { JSON.parse = parse }
+  check('追加后字节检查点仍可逐条复核', checkpoint.verify().ok)
+  fs.writeFileSync(checkpointFile, verifiedPrefix.replace('verified', 'modified') + appendedLine + appendedLine)
+  assert.throws(() => checkpoint.record('stream.jsonl', appendedLine), /checkpointed bytes changed/)
+  check('正常追加不接纳改写过的旧前缀', checkpoint.verify().status === 'BAD')
+
   // 6. 重放补齐产物
   const replayFile = path.join(root, 'replay.js')
   const replayBefore = putBlob(root, 'replay before').sha256
@@ -96,6 +117,16 @@ try {
   check('索引构建能跑', idx.status === 0 && /"ok":true/.test(idx.stdout), idx.stdout.slice(0, 120))
   const idx2 = run(['index', 'build'])
   check('索引可重复构建', idx2.status === 0 && /"ok":true/.test(idx2.stdout), idx2.stdout.slice(0, 120))
+
+  // 新会话的概况和检索共用首提示，空开场和后续提示不重复注入。
+  const start = { source: 'startup', session_id: 'opening-test' }
+  check('空开场不注入', !hook('SessionStart', start).stdout.trim())
+  const first = hook('UserPromptSubmit', { ...start, prompt: '首次会话测试' })
+  check('索引有近期概况', first.stdout.includes('记忆·醒来') && !first.stdout.includes('首次会话测试'), first.stdout)
+  const next = hook('UserPromptSubmit', { ...start, prompt: '同场继续测试' })
+  check('后续提示不重复概况', !next.stdout.includes('记忆·醒来'), next.stdout)
+  const compact = hook('SessionStart', { ...start, source: 'compact' })
+  check('压缩后仍提示查原话', compact.stdout.includes('更早的上下文已压缩'), compact.stdout)
 
   // 当前轮的工具调用先入库，显式回查仍须找到上一场的原话。
   const caseCli = (...args) => {

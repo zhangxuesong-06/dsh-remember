@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // WorkBuddy 维护：校验、快照、保留、无引用 blob 清理。
-// 由 SessionStart hook 以 --due 触发；不注册系统计划任务。
+// 由 Stop hook 以 --due 触发；不注册系统计划任务。
 import fs from 'node:fs'
 import path from 'node:path'
 import { createIntegrity, scan, verifyBlobs, resolveRoot } from './mem-evidence.mjs'

@@ -165,19 +165,38 @@ test('重放在同一次验账中补齐缺项并去重，保留另一个写入�
   assert.equal(core.verify().status, 'OK')
 })
 
-test('OpenCode 启动重放直接复用已验账的对话行', async (context) => {
+test('OpenCode 挂载不读账本，首次显式查询补齐投影', async (context) => {
+  const mode = process.env.MEMORY_CASE_RECALL
+  process.env.MEMORY_CASE_RECALL = 'off'
+  context.after(() => {
+    if (mode === undefined) delete process.env.MEMORY_CASE_RECALL
+    else process.env.MEMORY_CASE_RECALL = mode
+  })
   core.append({ who: 'user', sid: 'old', messageID: 'prior', text: '启动前的原话' })
   core.journal.append('marks.jsonl', { text: '需要投影的标记' })
   const read = fs.readFileSync
   let scans = 0
+  let readTool
   const observer = context.mock.method(fs, 'readFileSync', (...args) => {
-    if (args[0] === core.STREAM) scans++
+    if (args[0] === core.STREAM || String(args[0]) === path.join(root, 'tools.jsonl')) scans++
     return read(...args)
   })
-  const ctx = { location: { directory: root }, session: { hook() {} }, tool: { hook() {}, transform() {} } }
-  await (await setupMemory(ctx, core))()
+  const registration = Promise.withResolvers()
+  const pendingHooks = []
+  const hook = name => { pendingHooks.push(name); return registration.promise }
+  const ctx = { location: { directory: root }, session: { hook }, tool: { hook, transform(register) {
+    register({ namespace() {}, add(tool) { if (tool.name === 'read') readTool = tool.execute } })
+  } } }
+  const mounting = setupMemory(ctx, core)
+  await new Promise(resolve => setImmediate(resolve))
+  const startedBeforeAcknowledgement = pendingHooks.slice()
+  registration.resolve()
+  const dispose = await mounting
+  assert.deepEqual(startedBeforeAcknowledgement, ['prompt', 'context', 'compaction', 'execute.before', 'execute.after', 'experimental.idle'])
+  assert.equal(scans, 0)
   observer.mock.restore()
-  assert.equal(scans, 1)
+  assert.match((await readTool({ ref: '2' })).content, /需要投影的标记/)
+  await dispose()
   assert.deepEqual(core.readAll().map(row => row.text), ['启动前的原话', '需要投影的标记'])
 })
 

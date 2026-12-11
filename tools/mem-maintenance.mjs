@@ -188,11 +188,17 @@ function prune() {
   return { checked: refs.size, keepDays, apply, candidates, deleted: candidates.filter((c) => c.deleted).length }
 }
 
-function due() {
+async function due() {
   const interval = Number(arg('interval-hours', process.env.MEM_MAINTENANCE_INTERVAL_HOURS || 12))
   const last = readJson(maintenanceFile, {})
   if (!has('force') && last.lastRun && Date.now() - last.lastRun < interval * 3600e3) {
     return { skipped: true, reason: 'not due', lastRun: last.lastRun, intervalHours: interval }
+  }
+  let replay
+  if (has('replay-projections')) {
+    process.env.OPENCODE_MEM_HOME = root
+    const [core, { createCapture }] = await Promise.all([import('./mem-runtime.mjs'), import('./mem-capture.mjs')])
+    replay = createCapture(core, '').replay
   }
   return lock(() => {
     const again = readJson(maintenanceFile, {})
@@ -200,6 +206,7 @@ function due() {
       return { skipped: true, reason: 'another instance did it', lastRun: again.lastRun }
     }
     const v = verifyRoot()
+    if (v.status !== 'BAD' && v.status !== 'BUSY') replay?.()
     const snap = snapshot()
     const dropped = retention()
     const report = {
@@ -212,7 +219,7 @@ function due() {
   })
 }
 
-function main() {
+async function main() {
   if ((adapter !== null || format !== null) && (!arg('root') || !portableCaseFormat(adapter, format))) {
     throw new Error('账本格式需要显式 --root、唯一的适配器 ID 和 --format journal-v1')
   }
@@ -227,7 +234,7 @@ function main() {
     return
   }
   if (has('due')) {
-    const r = due()
+    const r = await due()
     console.log(JSON.stringify(r, null, 2))
     return
   }
@@ -251,4 +258,4 @@ function main() {
   console.log('用法: node mem-maintenance.mjs --root <记忆目录> [--due|--verify|--backup|--prune] [--apply] [--keep N] [--keep-days N] [--force]')
 }
 
-main()
+await main()

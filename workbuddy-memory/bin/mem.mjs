@@ -8,7 +8,7 @@
 //   锚    醒来时给最近几段 + 出口
 //
 // 落盘不靠「记得去记」：由 WorkBuddy 的 hook 直接调这个脚本
-//   SessionStart      → 醒来：最近几段 + 怎么翻
+//   首条有效提示       → 醒来：最近几段 + 怎么翻
 //   UserPromptSubmit  → 记下用户这句话；顺手算 0–3 行线索
 //   PreToolUse        → 记下「我动了什么手」（只认 Bash/Write/Edit，读文件不当记忆）
 //   Stop              → 记下我最后说的那段话
@@ -27,10 +27,8 @@ import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { atomicWrite, createIntegrity, putBlob, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } from './mem-evidence.mjs'
-import { buildIndex, appendIndex, searchIndex, indexStore, episodesByIds } from './mem-index.mjs'
+import { buildIndex, appendIndex, promptIndex, indexFresh } from './mem-index.mjs'
 import { compactLimit, compactQuotes, compactRecall, recallFlags, serializeRange } from './mem-recall.mjs'
-import { caseSource, startCaseSync } from './memory-case-index.mjs'
-import { caseCommand, refreshCaseResult } from './memory-case-tools.mjs'
 import { tokenize } from './tokenize.mjs'
 
 // 库根走 mem-evidence.resolveRoot：hook、CLI、维护进程共用同一个判断。
@@ -50,8 +48,8 @@ const MEMAINT = join(dirname(fileURLToPath(import.meta.url)), 'mem-maintenance.m
 const SELF = fileURLToPath(import.meta.url)
 const INDEX_LOCK = join(ROOT, '.index-building')
 
-function maybeIndex(builtAt) {
-  if (builtAt && Date.now() - builtAt < 24 * 3600e3) return
+function maybeIndex() {
+  if (indexFresh(ROOT, 24 * 3600e3)) return
   try {
     if (existsSync(INDEX_LOCK)) {
       const age = Date.now() - statSync(INDEX_LOCK).mtimeMs
@@ -242,8 +240,9 @@ function append(cwd, rec) {
     if (rec[key] !== undefined && rec[key] !== null) out[key] = rec[key]
   }
   try {
-    appendFileSync(STREAM, JSON.stringify(out) + '\n', 'utf8')
-    try { integrity.record('stream.jsonl') } catch (e) { diag('检查点更新失败：' + e.message) }
+    const line = JSON.stringify(out) + '\n'
+    appendFileSync(STREAM, line, 'utf8')
+    try { integrity.record('stream.jsonl', line) } catch (e) { diag('检查点更新失败：' + e.message) }
     try { appendIndex(ROOT, out, tokenize) } catch (e) { diag('索引追加失败：' + e.message) }
     return 0
   } catch (e) {
@@ -275,9 +274,10 @@ function remember(cwd, text, key) {
 
 // ————————————————————— 读流、切段 —————————————————————
 
-function openStore({ quotesOnly = false, arrivalOnly = false } = {}) {
-  let txt = ''
-  try { txt = readFileSync(STREAM, 'utf8') } catch { return null }
+function openStore({ quotesOnly = false } = {}) {
+  let bytes
+  try { bytes = readFileSync(STREAM) } catch { return null }
+  const txt = bytes.toString('utf8')
   const ends = txt.endsWith('\n')
   const lines = txt.split('\n')
   if (lines[lines.length - 1] === '') lines.pop()
@@ -293,7 +293,7 @@ function openStore({ quotesOnly = false, arrivalOnly = false } = {}) {
     const line = lines[i]
     let rec = null
     if (line.trim()) { try { rec = JSON.parse(line) } catch {} }
-    if (!quotesOnly && !arrivalOnly) records.push(rec || null)
+    if (!quotesOnly) records.push(rec || null)
     if (!rec) { docs.push(null); docLen.push(1); totalLen += 1; continue }
     const d = {
       i,
@@ -307,7 +307,7 @@ function openStore({ quotesOnly = false, arrivalOnly = false } = {}) {
       text: String(rec.text || ''),
     }
     docs.push(d)
-    if (quotesOnly || arrivalOnly) continue
+    if (quotesOnly) continue
     let len = 0
     for (const [term, tf] of termFreq(d.text.slice(0, INDEX_CHARS))) {
       let arr = postings.get(term)
@@ -320,9 +320,9 @@ function openStore({ quotesOnly = false, arrivalOnly = false } = {}) {
   }
 
   if (quotesOnly) return { docs }
-  const store = { docs, records, postings, docLen, totalLen, marks: readMarks(), bytes: txt.length }
+  const store = { docs, records, postings, docLen, totalLen, marks: readMarks(),
+    bytes: ends ? bytes.length : bytes.lastIndexOf(10) + 1 }
   store.episodes = episodesOf(store)
-  if (arrivalOnly) return store
   const byDoc = new Map()
   for (const e of store.episodes) for (let i = e.from; i <= e.to; i++) byDoc.set(i, e)
   store.episodeAt = (id) => byDoc.get(id) || null
@@ -548,20 +548,16 @@ function probes(raw) {
 
 // 派生索引版预激活：FTS 只负责找候选，episode 元数据从 SQLite 读；
 // 索引缺失/出错返回 null，调用方回退到原来的全量 prime。
-function primeFromIndex(cue, opts = {}) {
-  const rows = searchIndex(ROOT, cue, 80, tokenize)
-  if (!rows) return null
-  const ids = [...new Set(rows.map((r) => r.episode_id).filter(Boolean))]
-  const eps = episodesByIds(ROOT, ids)
-  const byId = new Map(eps.map((e) => [e.id, e]))
-  const recent = new Set((indexStore(ROOT, 2)?.episodes || []).map((e) => e.id))
+function primeFromIndex({ rows, episodes, recent }, opts = {}) {
+  const byId = new Map(episodes.map(e => [e.id, e]))
+  const recentIds = new Set(recent.map(e => e.id))
   const freshCut = Date.now() - (opts.freshMin || 20) * 60 * 1000
   const groups = new Map()
   for (const r of rows) {
     if (!r.episode_id) continue
     const ep = byId.get(r.episode_id)
     if (!ep) continue
-    if (ep.endTs >= freshCut || recent.has(ep.id)) continue
+    if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
     if (opts.excludeSid && ep.sid === opts.excludeSid) continue
     const ageDays = Math.max(0, (Date.now() - ep.endTs) / 86400000)
     const score = (-Number(r.rank || 0)) * recencyOf(ageDays, ep.salience, ep.emotion, cfg.recency) * (1 + (ep.salience || 0))
@@ -961,7 +957,7 @@ function writeOut(obj) {
   try { process.stdout.write(JSON.stringify(obj)) } catch {}
 }
 
-function runHook() {
+async function runHook() {
   const raw = readStdin()
   let p = {}
   try { p = JSON.parse(raw) } catch { diag('hook 输入不是 JSON'); return }
@@ -970,14 +966,11 @@ function runHook() {
   const sid = p.session_id || null
 
   if (ev === 'SessionStart') {
-    let store = null
-    try {
-      store = indexStore(ROOT, cfg.arrivalEpisodes)
-      if (store) store.marks = readMarks()
-    } catch {}
-    writeOut({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: arriveBlock(store || openStore({ arrivalOnly: true })) } })
-    maybeIndex(store?.builtAt)
-    maybeMaintenance()
+    if (p.source === 'compact') {
+      writeOut({ hookSpecificOutput: { hookEventName: ev,
+        additionalContext: '【记忆】更早的上下文已压缩。需要旧决定或原话时，用 recall 或 trace 回查。' } })
+      return
+    }
     return
   }
 
@@ -986,20 +979,26 @@ function runHook() {
     if (!prompt) return
     if (prompt.startsWith('/') && prompt.length < 40) return
     if (!tokenize(prompt).length) return
+    let block = ''
+    try {
+      const indexed = promptIndex(ROOT, prompt, tokenize, sid, cfg.arrivalEpisodes)
+      const store = indexed ? null : openStore()
+      let opening = indexed?.arrival
+      if (opening) opening.marks = readMarks()
+      if (!indexed && sid && !store?.docs.some(row => row?.sid === sid && row.who === 'he')) {
+        opening = store || { episodes: [], marks: readMarks() }
+      }
+      const opts = { max: cfg.primeMax, excludeSid: sid, freshMin: cfg.primeFreshMin }
+      const hits = indexed ? primeFromIndex(indexed, opts)
+        : store ? prime(store, prompt, { ...opts, maxDf: cfg.primeMaxDf }) : []
+      block = [opening && arriveBlock(opening), primeBlock(hits)].filter(Boolean).join('\n\n')
+    } catch (error) { diag('醒来或预激活失败：' + error.message) }
     const messageID = p.message_id || p.prompt_id || null
     append(cwd, {
       who: 'he', sid, text: prompt, type: 'user/message', messageID, turnID: p.turn_id,
       eventKey: messageID ? `user:${sid || ''}:${messageID}` : null,
       source: { type: 'hook.user_prompt', messageID },
     })
-    let hits = null
-    try { hits = primeFromIndex(prompt, { max: cfg.primeMax, excludeSid: sid, freshMin: cfg.primeFreshMin }) } catch {}
-    if (hits === null) {
-      const store = openStore()
-      if (!store) return
-      hits = prime(store, prompt, { max: cfg.primeMax, excludeSid: sid, maxDf: cfg.primeMaxDf, freshMin: cfg.primeFreshMin })
-    }
-    const block = primeBlock(hits)
     if (block) writeOut({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } })
     return
   }
@@ -1045,7 +1044,12 @@ function runHook() {
       eventKey: messageID ? `assistant:${sid || ''}:${messageID}` : null,
       source: { type: 'hook.stop', messageID },
     })
-    if (process.env.WORKBUDDY_DISABLE_MAINTENANCE !== '1') startCaseSync('workbuddy', ROOT)
+    if (process.env.WORKBUDDY_DISABLE_MAINTENANCE !== '1') {
+      maybeIndex()
+      maybeMaintenance()
+      const { startCaseSync } = await import('./memory-case-index.mjs')
+      startCaseSync('workbuddy', ROOT)
+    }
     return
   }
 }
@@ -1070,7 +1074,13 @@ for (let i = 0; i < argv.length; i++) {
 }
 
 const [cmd, ...args] = rest
+if (cmd === 'hook') {
+  try { await runHook() } catch (e) { diag('hook 异常：' + (e && e.stack ? e.stack : e)) }
+  process.exit(0)
+}
 const here = process.cwd()
+const { caseSource } = await import('./memory-case-index.mjs')
+const { caseCommand, refreshCaseResult } = await import('./memory-case-tools.mjs')
 const caseOutput = await caseCommand(caseSource('workbuddy', ROOT, here), cmd, args, refreshCaseResult)
 if (caseOutput !== null) {
   console.log(caseOutput)
@@ -1079,10 +1089,6 @@ if (caseOutput !== null) {
 const quoteFlags = cmd === 'recall' ? recallFlags(args) : null
 const quotesOnly = !flags.full && (quoteFlags?.compact || quoteFlags?.passages)
 
-if (cmd === 'hook') {
-  try { runHook() } catch (e) { diag('hook 异常：' + (e && e.stack ? e.stack : e)) }
-  process.exit(0)
-}
 
 if (!cmd || cmd === '-h' || cmd === '--help') {
   console.log(`self-memory —— 我自己的长期记忆
