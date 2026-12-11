@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 // Inspect a workspace ledger without attaching the plugin to a session.
 
-import { Ledger } from './lib/store.mjs'
+import { Ledger, recordByRef } from './lib/store.mjs'
 import { workspaceDir, workspaceLine, loadCfg, saveCfg } from './lib/config.mjs'
 import { backfill } from './lib/backfill.mjs'
 import { setCaptureHuman } from './lib/capture.mjs'
 import { anchorBlock, primingBlock, recallBlock, ledgerQuotes, traceBlock, arrivalBlock, dayOf } from './lib/assemble.mjs'
-import { recallFlags, serializeRange } from './lib/mem-recall.mjs'
-import { search, priming } from './lib/retrieve.mjs'
+import { episodeOnDay, isDateQuery, printLedgerRecord, printRecentDocuments, printReplay, printSync, printVerification } from './lib/cli-read.mjs'
+import { recallFlags } from './lib/mem-recall.mjs'
+import { search } from './lib/retrieve.mjs'
+import { isSpeech, speechFingerprint, speechWindow } from './lib/ledger-records.mjs'
 import { readBlob } from './lib/evidence.mjs'
 import { caseSource } from './lib/memory-case-index.mjs'
-import { caseCommand } from './lib/memory-case-tools.mjs'
+import { caseCommand, printCaseCommand } from './lib/memory-case-tools.mjs'
 
 const [cmd, cwd, ...rest] = process.argv.slice(2)
 const help = cmd === '--help' || cmd === '-h'
@@ -30,11 +32,7 @@ const cfg = { ...loadCfg(), workspaces: [cwd] }
 // 多线文件夹：用 HIPPO_LINE=<线名> 指定看哪条
 const lineName = process.env.HIPPO_LINE || null
 const dir = workspaceDir(cwd, lineName)
-const caseOutput = caseCommand(caseSource('dsh', dir, dir, { singleProject: true }), cmd, rest)
-if (caseOutput !== null) {
-  console.log(caseOutput)
-  process.exit(process.exitCode || 0)
-}
+printCaseCommand(caseCommand(() => caseSource('dsh', dir, dir, { singleProject: true }), cmd, rest))
 // lines 子命令自己会开库；别为它凭空造一个空库出来
 const ledger = cmd === 'lines' ? null : new Ledger(dir, { meetingGapMs: cfg.meetingGapMs }).open()
 
@@ -74,15 +72,14 @@ if (cmd === 'lines') {
       console.log(`用法：node cli.mjs lines ${sub} <线名> ${sub === 'add' ? '<工作区> ' : ''}<会话id>`)
       process.exit(1)
     }
-    const list = Array.isArray(real.lines) ? real.lines : []
-    let line = list.find((x) => x.name === name)
+    let line = lines.find((x) => x.name === name)
     if (!line) {
       line = { name, cwd: where, root: sub === 'add' ? sid : undefined, members: [] }
-      list.push(line)
+      lines.push(line)
     }
     line.members = Array.isArray(line.members) ? line.members : []
     if (!line.members.includes(sid) && line.root !== sid) line.members.push(sid)
-    real.lines = list
+    real.lines = lines
     // 一旦某文件夹进了 lines，就不要再把它留在 workspaces 里（否则两套语义打起来）
     real.workspaces = (real.workspaces || []).filter((w) => String(w).toLowerCase() !== String(line.cwd).toLowerCase())
     console.log(saveCfg(real) ? `写好了：线「${name}」现在有 ${line.members.length + (line.root ? 1 : 0)} 个会话。配置热读，几秒后生效。` : '写配置失败')
@@ -134,10 +131,9 @@ switch (cmd) {
       console.log(block || '（没有这一段）')
       break
     }
-    if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) {
-      const hit = ledger.episodes.filter((e) => dayOf(e.startTs) === arg || dayOf(e.endTs) === arg)
-      if (!hit.length) { console.log('（那天没有记录）'); break }
-      console.log(recallBlock(ledger, { episode: hit[0].id, maxChars: cfg.recallMaxChars }))
+    if (isDateQuery(arg)) {
+      const hit = ledger.episodes.find(episode => episodeOnDay(episode, arg, dayOf))
+      console.log(hit ? recallBlock(ledger, { episode: hit.id, maxChars: cfg.recallMaxChars }) : '（那天没有记录）')
       break
     }
     const block = recallBlock(ledger, { query: arg, maxChars: cfg.recallMaxChars })
@@ -161,37 +157,21 @@ switch (cmd) {
     break
   }
 
-  case 'prime': {
-    const block = primingBlock(ledger, arg, cfg)
-    console.log(block || '（没有浮起来的东西）')
-    console.log('--- ' + Buffer.byteLength(block, 'utf8') + ' B')
-    break
-  }
-
-  case 'anchor': {
-    const block = anchorBlock(ledger, cfg)
-    console.log(block || '（还没有能当锚的话）')
-    console.log('--- ' + Buffer.byteLength(block, 'utf8') + ' B')
-    break
-  }
-
+  case 'prime':
+  case 'anchor':
   case 'arrive': {
-    const block = arrivalBlock(ledger, cfg)
-    console.log(block || '（空的：还没记忆）')
+    const [block, empty] = cmd === 'prime' ? [primingBlock(ledger, arg, cfg), '（没有浮起来的东西）']
+      : cmd === 'anchor' ? [anchorBlock(ledger, cfg), '（还没有能当锚的话）']
+      : [arrivalBlock(ledger, cfg), '（空的：还没记忆）']
+    console.log(block || empty)
     console.log('--- ' + Buffer.byteLength(block, 'utf8') + ' B')
     break
   }
 
-  case 'dump': {
-    const n = Number(rest[0]) || 15
-    const start = Math.max(0, ledger.docs.length - n)
-    for (let i = start; i < ledger.docs.length; i++) {
-      const d = ledger.docs[i]
-      if (!d) continue
-      console.log(`${String(i).padStart(4)} ${dayOf(d.ts)} ${(d.who || '-').padEnd(4)} ${d.text.replace(/\s+/g, ' ').slice(0, 130)}`)
-    }
+  case 'dump':
+    printRecentDocuments(ledger.docs, Number(rest[0]) || 15, (id, d) =>
+      `${id} ${dayOf(d.ts)} ${(d.who || '-').padEnd(4)} ${d.text.replace(/\s+/g, ' ').slice(0, 130)}`)
     break
-  }
 
   // 体检：这条线上每个会话「多带了多少运行时上下文」「压缩接过几次」。
   // 这两个数是那轮评审的核心指控，也是最容易被自己骗过去的地方——
@@ -250,12 +230,7 @@ switch (cmd) {
   // 校验：已接纳字节、正文指纹、证据 blob。异常退出码 1。
   case 'verify': {
     const v = ledger.verify()
-    console.log(`ledger=${v.status} · 记录 ${ledger.docs.length} · 证据 ${v.blobs} · 老记录无指纹 ${v.noHash} · 异常 ${v.problems.length}`)
-    for (const p of v.problems.slice(0, 10)) console.log(JSON.stringify(p))
-    if (!v.ok) {
-      if (v.pending) console.log('有未接纳的尾部；确认来源后用 sync。sync 不会修复损坏字节。')
-      process.exitCode = 1
-    }
+    printVerification(v, ledger.docs.length, !v.ok, v.pending)
     break
   }
 
@@ -267,29 +242,16 @@ switch (cmd) {
     break
   }
 
-  case 'sync': {
-    const v = ledger.sync()
-    console.log(`已接纳：ledger=${v.status} · 记录 ${ledger.docs.length}`)
+  case 'sync':
+    printSync(ledger.sync(), ledger.docs.length)
     break
-  }
 
-  case 'replay': {
-    console.log(`重建 ${ledger.replay()} 条产物索引（重复执行不会重复写）`)
+  case 'replay':
+    printReplay(ledger.replay())
     break
-  }
 
   case 'show': {
-    const ref = String(rest[0] || '').replace(/^#/, '')
-    if (!ref) { console.log('要给行号、记录 ID 或 64 位证据哈希'); break }
-    if (/^[a-f0-9]{64}$/.test(ref)) {
-      try { console.log(readBlob(ledger.dir, ref).toString('utf8')) } catch (e) { console.log('（证据读不出来：' + e.message + '）') }
-      break
-    }
-    const rec = /^\d+$/.test(ref) ? ledger.fullRecord(Number(ref)) : ledger.rows().find((r) => r.id === ref)
-    if (!rec) { console.log('（没有这条记录）'); break }
-    if (rest[1] === '--range') { console.log(serializeRange(rec, ref, rest[2])); break }
-    console.log(JSON.stringify({ ...rec, text: undefined }, null, 2))
-    console.log(String(rec.text || ''))
+    printLedgerRecord(rest, ref => recordByRef(ledger, ref), ref => readBlob(ledger.dir, ref))
     break
   }
 
@@ -300,10 +262,10 @@ switch (cmd) {
     const seen = new Map()
     let removed = 0
     for (const d of rows) {
-      if (d.who !== 'he' && d.who !== 'me') continue
+      if (!isSpeech(d.who)) continue
       const t = String(d.text || '')
-      const fp = `${d.who}|${d.sid || ''}|${t.length}|${t.slice(0, 48)}|${t.slice(-24)}`
-      const win = t.length >= 12 ? 10 * 60 * 1000 : 60 * 1000
+      const fp = speechFingerprint(d.who, d.sid, t)
+      const win = speechWindow(t)
       const prev = seen.get(fp)
       if (prev !== undefined && Math.abs((d.ts || 0) - prev) < win) { removed += 1; continue }
       seen.set(fp, d.ts || 0)

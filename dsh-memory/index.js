@@ -30,21 +30,21 @@ import { statSync, readFileSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { spawn } from 'node:child_process'
-import { Ledger } from './lib/store.mjs'
+import { nodeRuntime, runBackground } from './lib/background.mjs'
+import { Ledger, recordByRef } from './lib/store.mjs'
 import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
 import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
-import { methodTools } from './lib/memory-method-tools.mjs'
+import { methodTools, objectToolSchema } from './lib/memory-method-tools.mjs'
 import { caseRegistry } from './lib/memory-method-recall.mjs'
-import { serializeRange } from './lib/mem-recall.mjs'
+import { pageText, quoteFields, rangeField, serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, personalWorkspace, sameWorkspace, diag, SESSIONS_DIR, CFG_PATH,
 } from './lib/config.mjs'
 import { personalMemory, registerPersonalWorkspace } from './lib/personal-scope.mjs'
-import { eventToRecords, setCaptureLog, setCaptureHuman } from './lib/capture.mjs'
+import { blocksText, eventToRecords, setCaptureLog, setCaptureHuman } from './lib/capture.mjs'
 import { backfill } from './lib/backfill.mjs'
 import { isSubagent, filterSubagentRecords } from './lib/subagent.mjs'
-import { anchorBlock, anchorCutoff, primingBlock, emotionCueBlock, recallBlock, ledgerQuotes, traceBlock, factsBlock, arrivalBlock, dayOf, selfLines, strengthOf, sid8, lineOfDoc } from './lib/assemble.mjs'
+import { anchorBlock, anchorCutoff, primingBlock, emotionCueBlock, recallBlock, ledgerQuotes, traceBlock, factsBlock, arrivalBlock, dayOf, selfLines, strengthOf, sid8, lineOfDoc, byteLen } from './lib/assemble.mjs'
 import { search } from './lib/retrieve.mjs'
 import { readBlob } from './lib/evidence.mjs'
 import { topicKey } from './lib/memory-text.mjs'
@@ -76,6 +76,14 @@ const ORDER_SELF = 50      // 系统提示区里「我是谁」，整场冻结
 const ORDER_RULE = 60      // 归属规则：稳定文本，不冻结也无所谓，它本来就不变
 const ORDER_ANCHOR = 870
 const ORDER_PRIME = 895
+const nativeParameters = (properties, required) => objectToolSchema(properties, required, false)
+const textOutput = {
+  schema: objectToolSchema({ text: { type: 'string' } }, ['text']),
+  render: (_args, value) => [{ type: 'text', text: String(value?.text || '') }],
+}
+const ext = (run, fallback, log) => {
+  try { return run() } catch (error) { if (log) diag(log + error?.message); return fallback }
+}
 
 // 归属规则。放在系统提示区，不是每轮 context——
 // 它是**恒定的**文本，前缀缓存不受影响；而它要治的那个时刻（「这是不是我说过」）
@@ -92,15 +100,8 @@ let maintenanceStarted = false
 function startMaintenance() {
   if (maintenanceStarted || process.env.DSH_DISABLE_MAINTENANCE === '1') return
   maintenanceStarted = true
-  try {
-    const script = fileURLToPath(new URL('./tools/maintenance.mjs', import.meta.url))
-    const base = (process.execPath || '').split(/[\\/]/).pop() || ''
-    const node = /^node(\.exe)?$/i.test(base) ? process.execPath : (process.env.DSH_NODE || 'node')
-    const child = spawn(node, [script, '--due'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env })
-    child.on('error', (error) => diag('维护进程失败：' + error.message))
-    child.on('exit', (code) => { if (code) diag('维护进程退出：' + code) })
-    child.unref()
-  } catch (error) { diag('维护启动失败：' + error.message) }
+  const script = fileURLToPath(new URL('./tools/maintenance.mjs', import.meta.url))
+  runBackground(nodeRuntime('DSH_NODE'), [script, '--due'], diag, '维护')
 }
 
 function localMethodSources(cfg) {
@@ -134,8 +135,7 @@ export function apply(ctx) {
   // 群里「人」的显示名从配置来，别再写死——别人那边的人不叫这个名字。
   // 必须放在 loadCfg() 之后：这一行写在它前面，会直接报 `Cannot access 'cfg' before initialization`。
   setCaptureHuman(cfg.humanName)
-  let cfgMtime = 0
-  try { cfgMtime = statSync(CFG_PATH).mtimeMs } catch {}
+  let cfgMtime = ext(() => statSync(CFG_PATH).mtimeMs, 0)
   const ledgers = new Map()   // `${cwd}|${线名}` -> Ledger
   const personal = personalMemory(ledgers)
   const pendingTools = new Map() // ledger.dir -> Map<callId, {paths,before}>（同一进程内的调用/结果配对）
@@ -146,9 +146,6 @@ export function apply(ctx) {
   const compactNotes = new Map() // sid -> { tokens, from, to, at, delivered }
   const turnStamp = new Map()    // sid -> 走到第几个回合（预激活只按回合算，不按 step 算）
   const subagentTasks = new Set() // 子代理会话 -> 已经写过任务提示（每场只写一次）
-// 0.2.13 沉默闸：这个会话里已经浮过的段（不重复端上来），以及连续多少轮没浮过（决定要不要补一条兜底）
-const shownBySid = new Map()   // sid -> Set<epId>
-const idleTurns = new Map()    // sid -> 连续没浮的轮数
 
   // ——— 这条会话属于哪条线 ———
   //
@@ -156,15 +153,10 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
   // 「新开一个会话」这个动作不带任何身份信息，光凭路径分不出来。
   // 所以：文件夹在 config.lines 里出现过 → 这个文件夹**只认名单**，
   // 名单外的会话一律不写、不注入。宁可它没记忆，也不要它记得别人的事。
-  function lineOf(cwd, sid) {
-    return workspaceLine(cfg, cwd, sid)
-  }
-
   function ledgerFor(line) {
     const key = workspaceDir(line.cwd, line.name)
-    let l = ledgers.get(key)
-    if (l) return l
-    l = new Ledger(key, { meetingGapMs: cfg.meetingGapMs }).open()
+    if (ledgers.has(key)) return ledgers.get(key)
+    const l = new Ledger(key, { meetingGapMs: cfg.meetingGapMs }).open()
     if (!line.name && personalWorkspace(cfg, line.cwd)) registerPersonalWorkspace(l, line.cwd)
     ledgers.set(key, l)
     return l
@@ -187,8 +179,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     if (settleTimers.has(key)) return
     const t = setTimeout(() => {
       settleTimers.delete(key)
-      try { historyBySid.get(sid)?.() } catch (e) { diag('settle 回填失败：' + e.message) }
-      try { l.seal(); l.saveState() } catch (e) { diag('settle 出错：' + (e && e.message)) }
+      ext(() => historyBySid.get(sid)?.(), undefined, 'settle 回填失败：')
+      ext(() => { l.seal(); l.saveState() }, undefined, 'settle 出错：')
       startMaintenance()
       startCaseSync('dsh', key)
     }, 2500)
@@ -206,7 +198,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         const sid = session && session.id
         if (!sid) return
         const child = isSubagent(header)
-        const line = lineOf(cwd, child ? header.parentSession || sid : sid)
+        const line = workspaceLine(cfg, cwd, child ? header.parentSession || sid : sid)
         if (line === undefined) return
         if (line === false) { holdNotice(sid, cwd); return }
         const type = event?.type
@@ -258,7 +250,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     const header = session.header
     if (isSubagent(header)) { mounted.add(sid); return }
     const cwd = header.cwd
-    const line = lineOf(cwd, sid)
+    const line = workspaceLine(cfg, cwd, sid)
     if (line === undefined) return
     if (line === false) { holdNotice(sid, cwd); return }
 
@@ -307,13 +299,17 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     }
 
     const offs = []
-    const push = (fn) => { try { const o = fn(); if (typeof o === 'function') offs.push(o) } catch (e) { diag('注册失败：' + (e && e.message)) } }
-    const context = ({ text, ...provider }) => push(() => agent.ctx.systemPrompt.context({
+    const push = (fn) => {
+      const off = ext(fn, undefined, '注册失败：')
+      if (typeof off === 'function') offs.push(off)
+    }
+    const authorizedPrompt = ({ text, ...provider }) => ({
       ...provider, text: () => {
         const current = authorizedConfig()
         return current ? text(current) : ''
       },
-    }))
+    })
+    const context = provider => push(() => agent.ctx.systemPrompt.context(authorizedPrompt(provider)))
 
     // 身份锚 —— 放**系统提示区**，不放进对话历史。
     //
@@ -347,14 +343,11 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
         } catch (e) { diag('锚算不出来：' + (e && e.message)) }
         return anchorText || ''
       }
-      push(() => agent.ctx.systemPrompt.section({
+      push(() => agent.ctx.systemPrompt.section(authorizedPrompt({
         name: 'hippocampus-self',
         order: ORDER_SELF,
-        text: () => {
-          const current = authorizedConfig()
-          return current ? identityAnchor(current) : ''
-        },
-      }))
+        text: identityAnchor,
+      })))
     }
 
     // 归属规则：常驻。它不入库，也不随会话变——它管的是「我该怎么答」。
@@ -375,17 +368,13 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     let primeStamp = -1
     let cueFromInbox = null
     let userTurns = 0
-    try {
-      push(() => agent.ctx.on('agent/inbox/inserted', (payload) => {
-        try {
-          const msg = payload && payload.message
-          if (msg && msg.source && msg.source.kind !== 'user' && msg.source.kind !== 'user-approval') return
-          userTurns += 1
-          const text = textOfMessage(msg)
-          if (text) cueFromInbox = text
-        } catch {}
-      }))
-    } catch {}
+    push(() => agent.ctx.on('agent/inbox/inserted', (payload) => ext(() => {
+      const msg = payload?.message
+      if (msg?.source && msg.source.kind !== 'user' && msg.source.kind !== 'user-approval') return
+      userTurns += 1
+      const text = textOfMessage(msg)
+      if (text) cueFromInbox = text
+    })))
 
     // 线索不是只有「他刚说的那句」。人在想事情的时候，cue 是**眼前这一小段**：
     // 他说的话 + 我上一句。只拿他那一句，遇到他半天不吭声就会一直空转。
@@ -418,6 +407,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     }
 
     if (cfg.perTurnPriming) {
+      let shown = new Set()
+      let idle = 0
       context({
         name: 'hippocampus-prime',
         order: ORDER_PRIME,
@@ -433,8 +424,6 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             primeKey = key
 
             // 0.2.13 沉默闸的状态：这一条会话里提过哪些段、已经多少轮没浮过
-            const shown = shownBySid.get(sid) || new Set()
-            const idle = idleTurns.get(sid) || 0
             const allowRecent = idle >= Number(cfg.primeRecentCooldown ?? 8)
             let pickedIds = []
             const l = ledger()
@@ -445,13 +434,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
             })
             // 浮过的段记进本会话的去重表（只留最近的一批，别越攒越大）
             for (const id of pickedIds) shown.add(id)
-            if (shown.size > 40) {
-              const keep = [...shown].slice(-20)
-              shownBySid.set(sid, new Set(keep))
-            } else {
-              shownBySid.set(sid, shown)
-            }
-            idleTurns.set(sid, primePart ? 0 : idle + 1)
+            if (shown.size > 40) shown = new Set([...shown].slice(-20))
+            idle = primePart ? 0 : idle + 1
 
             // 0.2.13 情绪线索：他说「累/困/烦…」时，找上次的原因
             const emoPart = cfg.emotionCue ? emotionCueBlock(l, cue, cfg, sid) : ''
@@ -499,9 +483,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       context({
         name: 'hippocampus-facts',
         order: ORDER_ANCHOR + 5,
-        text: () => {
-          try { return factsBlock(ledger(), cfg) } catch { return '' }
-        },
+        text: () => ext(() => factsBlock(ledger(), cfg), ''),
       })
     }
 
@@ -518,12 +500,8 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     //   等我真的开过口了，这段就该收了。
     if (cfg.arrival) {
       let arrivalText = null
-      const replied = () => {
-        try {
-          const msgs = session.deriveMessages() || []
-          return msgs.some((m) => m && m.role === 'assistant' && Array.isArray(m.content) && m.content.length > 0)
-        } catch { return true }
-      }
+      const replied = () => ext(() => (session.deriveMessages() || [])
+        .some(m => m?.role === 'assistant' && Array.isArray(m.content) && m.content.length > 0), true)
       context({
         name: 'hippocampus-arrival',
         order: 940,
@@ -545,6 +523,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
     // ——— ③ 工具：想起来 / 特意记下 ———
     const register = tool => push(() => agent.ctx.tools.register({
       ...tool,
+      output: textOutput,
       async execute(input) {
         const current = authorizedConfig()
         if (!current) return { text: '（此会话目前没有该账本的访问权限。）' }
@@ -553,21 +532,18 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       },
     }))
     register(recallTool(ledger, cfg, sid, personalWorkspace(cfg, cwd)))
-    register(traceTool(ledger, cfg, sid))
-    register(rememberTool(ledger, cfg))
-    register(statsTool(ledger, cfg))
-    register(readTool(ledger, cfg))
+    register(traceTool(ledger, sid))
+    register(rememberTool(ledger))
+    register(statsTool(ledger))
+    register(readTool(ledger))
     const hasMethodSources = Object.hasOwn(cfg, 'methodSources')
       ? Object.keys(localMethodSources(cfg)).length > 0 : process.env.MEMORY_CASE_SOURCES !== undefined
     if (hasMethodSources) {
       for (const { name, description, properties, required, execute } of methodTools) {
         push(() => agent.ctx.tools.register({
           name: 'memory_method_' + name, description,
-          parameters: { type: 'object', properties, required, additionalProperties: false },
-          output: {
-            schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-            render: (_args, result) => [{ type: 'text', text: result.text }],
-          },
+          parameters: nativeParameters(properties, required),
+          output: textOutput,
           async execute(input) {
             const context = sameWorkspace(session.header?.cwd, cwd) && methodContext(cwd, sid, line.name)
             const result = context ? execute(input, context) : { state: 'denied' }
@@ -577,12 +553,10 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       }
     }
 
-    try {
-      ctx.effect(() => () => {
-        historyBySid.delete(sid)
-        for (const off of offs) { try { off() } catch {} }
-      })
-    } catch (e) { diag('挂 disposer 失败：' + (e && e.message)) }
+    ext(() => ctx.effect(() => () => {
+      historyBySid.delete(sid)
+      for (const off of offs) ext(off)
+    }), undefined, '挂 disposer 失败：')
 
     diag(`挂上 ${sid}（${cwd}）`)
   }
@@ -600,11 +574,7 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
       }
     } catch {}
 
-    let list = []
-    try { list = ctx.agents.list() || [] } catch { return }
-    for (const a of list) {
-      try { mount(a) } catch (e) { diag('mount 出错：' + (e && e.message)) }
-    }
+    for (const a of ext(() => ctx.agents.list(), []) || []) ext(() => mount(a), undefined, 'mount 出错：')
   }
 
   sweep()
@@ -614,25 +584,18 @@ const idleTurns = new Map()    // sid -> 连续没浮的轮数
   // 会话一建出来就挂上，别等轮询。
   // 等 2 秒再挂的话，他要是手快先说了第一句，「新对话」就已经有历史了，
   // 「到达」会被自己的判断挡掉——那样看起来就是「它没记得我」。
-  try {
-    ctx.on('agent/created', (payload) => {
-      try {
-        const a = payload && payload.agent
-        if (a) mount(a)
-      } catch (e) { diag('agent/created 挂载出错：' + (e && e.message)) }
-    })
-  } catch (e) { diag('挂不上 agent/created：' + (e && e.message)) }
+  ext(() => ctx.on('agent/created', (payload) => {
+    if (payload?.agent) ext(() => mount(payload.agent), undefined, 'agent/created 挂载出错：')
+  }), undefined, '挂不上 agent/created：')
 
-  try {
-    ctx.effect(() => () => {
-      clearInterval(timer)
-      personal.close()
-      for (const t of settleTimers.values()) clearTimeout(t)
-      settleTimers.clear()
-      for (const l of ledgers.values()) { try { l.seal(); l.saveState(); l.close() } catch {} }
-      ledgers.clear()
-    })
-  } catch {}
+  ext(() => ctx.effect(() => () => {
+    clearInterval(timer)
+    personal.close()
+    for (const t of settleTimers.values()) clearTimeout(t)
+    settleTimers.clear()
+    for (const l of ledgers.values()) ext(() => { l.seal(); l.saveState(); l.close() })
+    ledgers.clear()
+  }))
 
   diag('apply 跑完 · v' + VERSION + ' · code=' + CODE_FP + ' · 工作区 ' + JSON.stringify(cfg.workspaces)
     + (cfg.lines && cfg.lines.length ? ' · 多线 ' + JSON.stringify(cfg.lines.map((l) => l.name)) : ''))
@@ -650,23 +613,14 @@ function recallTool(getLedger, cfg, sid, personal) {
       + '什么时候用：预激活那几行里有你正在说的事、他说「你忘了？」、或者你需要知道以前怎么定的。\n'
       + '想不起来的东西就是没记住，不要拿相似的东西凑。'
       + (personal ? '\n开发中遇到似曾解决的问题，可以用当前线索查个人工作区的历史。命中后用 memory_read 核对引用。' : ''),
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: '线索：一句他说过的话、一个名字、你现在的处境。' },
-        when: { type: 'string', description: '按日期找，例如 2026-10-24。' },
-        episode: { type: 'number', description: '预激活里那个编号，直接翻那一段。' },
-        full: { type: 'boolean', description: '要全文：默认单条超过 300 字会截成「头 210 + …… + 尾 70」，这一步不截。' },
-        passage: { type: 'boolean', description: '按原文窗口排名，返回紧凑摘录。' },
-        compact: { type: 'boolean', description: '只返回限量摘录、角色和原文位置。' },
-        cases: { type: 'boolean', description: '查询当前账本的短条目。' },
-      },
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
-    },
+    parameters: nativeParameters({
+      query: { type: 'string', description: '线索：一句他说过的话、一个名字、你现在的处境。' },
+      when: { type: 'string', description: '按日期找，例如 2026-10-24。' },
+      episode: { type: 'number', description: '预激活里那个编号，直接翻那一段。' },
+      full: { type: 'boolean', description: '要全文：默认单条超过 300 字会截成「头 210 + …… + 尾 70」，这一步不截。' },
+      ...quoteFields,
+      cases: { type: 'boolean', description: '查询当前账本的短条目。' },
+    }),
     async execute(args, scope, current) {
       const ledger = getLedger()
       const a = args || {}
@@ -759,7 +713,7 @@ function recallTool(getLedger, cfg, sid, personal) {
 // 2026-10-26 我犯的错正好踩在这个缝上：我拿印象认了归属，说「那是另一个窗口的鱼说的」，
 // 而那句话就在我这条线的第 886 行。我当时甚至查了，输出里两个文件都列着，
 // 我还是只报了其中一个——因为「归属」在结果里不是一个可核对的东西，只是一个形容词。
-function traceTool(getLedger, cfg, sid) {
+function traceTool(getLedger, sid) {
   return {
     name: 'trace',
     description:
@@ -768,18 +722,9 @@ function traceTool(getLedger, cfg, sid) {
       + '结果会分成四类：他说的 / 他转发的（字是我的）/ 我说的 / 只是手上的操作（我打出去的命令、查到的内容，不算话）。\n'
       + '只有「他说的」那一类能用来认承诺。它会给出会话编号和行号；说没有就是真的没有。\n'
       + '它和 recall 不是一回事：recall 只能给你「很像的一段」，不能证明他说过。',
-    parameters: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: '要查的那句话（可以整段贴进来，会自动拆成句子找）。' },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
-    },
+    parameters: nativeParameters({
+      query: { type: 'string', description: '要查的那句话（可以整段贴进来，会自动拆成句子找）。' },
+    }, ['query']),
     async execute(args, scope, current) {
       const ledger = getLedger()
       const raw = String((args && args.query) || '').trim()
@@ -794,27 +739,18 @@ function traceTool(getLedger, cfg, sid) {
   }
 }
 
-function rememberTool(getLedger, cfg) {
+function rememberTool(getLedger) {
   return {
     name: 'remember',
     description:
       '特意记下一件事。平常的话会自动记，不用管；这里只放**不想让它变淡**的：答应过的事、'
       + '他的稳定信息、某个你不想忘的瞬间。\n'
       + '同一件会变的事（某个习惯、你们在做的项目）用同一个 key，新的会盖住旧的，旧的不会消失。',
-    parameters: {
-      type: 'object',
-      properties: {
-        text: { type: 'string', description: '要记住的那句话，用你自己的话。' },
-        key: { type: 'string', description: '同一件持续的事用同一个 key，例如「某个习惯」。' },
-        weight: { type: 'number', description: '多重：1 平常，2 重要，3 核心。默认 1。' },
-      },
-      required: ['text'],
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
-    },
+    parameters: nativeParameters({
+      text: { type: 'string', description: '要记住的那句话，用你自己的话。' },
+      key: { type: 'string', description: '同一件持续的事用同一个 key，例如「某个习惯」。' },
+      weight: { type: 'number', description: '多重：1 平常，2 重要，3 核心。默认 1。' },
+    }, ['text']),
     async execute(args) {
       const ledger = getLedger()
       const a = args || {}
@@ -828,23 +764,15 @@ function rememberTool(getLedger, cfg) {
 
 // ——— 记忆库概览 ———
 // 你问「攒了多少、都记了些什么」时用它。也可以当健康检查：数字不动就是没在记。
-function statsTool(getLedger, cfg) {
+function statsTool(getLedger) {
   return {
     name: 'memory_stats',
     description:
       '看一眼记忆库现在的样子：记了多少句、多少段、占多大、从哪天到哪天、最近几段是什么。\n'
       + '数字不涨就说明没在记（先查 config 里的 workspaces 和 enabled）。',
-    parameters: {
-      type: 'object',
-      properties: {
-        recent: { type: 'number', description: '列出最近几段，默认 5，最多 20。' },
-      },
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
-    },
+    parameters: nativeParameters({
+      recent: { type: 'number', description: '列出最近几段，默认 5，最多 20。' },
+    }),
     async execute(args) {
       const ledger = getLedger()
       const a = args || {}
@@ -884,27 +812,19 @@ function statsTool(getLedger, cfg) {
 }
 
 // ——— 小工具 ———
-function readTool(getLedger, cfg) {
+function readTool(getLedger) {
   return {
     name: 'memory_read',
     description:
       '按行号或记录 ID 读取完整原文；也可以按 64 位证据哈希读取当时的工具输出/文件版本。\n'
       + '长文本分段读，不要用 recall 的摘录冒充原文。',
-    parameters: {
-      type: 'object',
-      properties: {
-        id: { type: 'number', description: '记录行号（从 0 开始）。' },
-        ref: { type: 'string', description: '记录 ID、含工作区的 dsh: 引用或 64 位证据哈希。' },
-        offset: { type: 'number', description: '从第几个字符开始，默认 0。' },
-        limit: { type: 'number', description: '最多返回多少字符，默认 12000，最多 24000。' },
-        range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
-      },
-      additionalProperties: false,
-    },
-    output: {
-      schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] },
-      render: (_args, v) => [{ type: 'text', text: String((v && v.text) || '') }],
-    },
+    parameters: nativeParameters({
+      id: { type: 'number', description: '记录行号（从 0 开始）。' },
+      ref: { type: 'string', description: '记录 ID、含工作区的 dsh: 引用或 64 位证据哈希。' },
+      offset: { type: 'number', description: '从第几个字符开始，默认 0。' },
+      limit: { type: 'number', description: '最多返回多少字符，默认 12000，最多 24000。' },
+      range: rangeField,
+    }),
     async execute(args, scope, current) {
       const ledger = getLedger()
       const a = args || {}
@@ -916,25 +836,17 @@ function readTool(getLedger, cfg) {
       if (ref.startsWith('dsh:')) {
         if (scope) rec = scope.read(current, ref)
       } else if (Number.isInteger(a.id)) rec = ledger.fullRecord(a.id)
-      else if (/^\d+$/.test(ref)) rec = ledger.fullRecord(Number(ref))
-      else if (/^[a-f0-9]{64}$/.test(ref)) {
+      else if (/^[a-f0-9]{64}$/.test(ref) && !/^\d+$/.test(ref)) {
         try { return { text: readBlob(ledger.dir, ref).toString('utf8') } } catch (e) { return { text: '（证据读不出来：' + e.message + '）' } }
       } else if (ref) {
-        rec = ledger.rows().find((r) => r.id === ref) || null
+        rec = recordByRef(ledger, ref)
       }
       if (!rec) return { text: '（没有这条记录。）' }
       if (a.range !== undefined) {
         try { return { text: serializeRange(rec, Number.isInteger(a.id) ? String(a.id) : ref, a.range) } }
         catch (error) { return { text: error.message } }
       }
-      const start = Math.max(0, Number(a.offset) || 0)
-      const size = Math.max(1, Math.min(24000, Number(a.limit) || 12000))
-      const text = String(rec.text || '')
-      const meta = { ...rec, text: undefined }
-      return {
-        text: JSON.stringify(meta, null, 2) + '\n' + text.slice(start, start + size)
-          + (start + size < text.length ? `\n（原文共 ${text.length} 字符；继续 offset=${start + size}）` : ''),
-      }
+      return { text: pageText(rec, a, 'offset=') }
     },
   }
 }
@@ -947,21 +859,9 @@ function spanHint(ledger) {
 }
 
 function textOfMessage(msg) {
-  if (!msg) return ''
-  const content = msg.content
+  const content = msg?.content
   if (typeof content === 'string') return content.trim()
-  if (!Array.isArray(content)) return ''
-  const parts = []
-  let images = 0
-  for (const b of content) {
-    if (b && b.type === 'text' && b.text) parts.push(b.text)
-    else if (b && b.type === 'image') images += 1
-  }
-  const t = parts.join('\n').trim()
-  if (!t && !images) return ''
-  return images ? `${t} [图×${images}]`.trim() : t
+  const { text, images } = blocksText(content)
+  return images ? `${text} [图×${images}]`.trim() : text
 }
 
-function byteLen(s) {
-  return Buffer.byteLength(String(s || ''), 'utf8')
-}

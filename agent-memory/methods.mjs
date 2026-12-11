@@ -2,10 +2,10 @@
 // 显式方法词表。此入口不导入检索层，不读 stream/aliases/assoc，也不识别原文里的方法。
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { repoRoot } from './repo.mjs'
 import { createJournal } from '../tools/mem-journal.mjs'
+import { writeCheckpoint } from '../tools/mem-journal-files.mjs'
 
 const usage = `用法:
   node agent-memory/methods.mjs set <方法名> [别名 ...] [--root <目录>]
@@ -100,14 +100,7 @@ export function exportMethods(root, out) {
     throw new Error('输出必须在源根目录外，不能覆盖方法表或记忆库文件')
   }
   fs.mkdirSync(path.dirname(target), { recursive: true })
-  const tmp = target + '.tmp-' + randomUUID()
-  try {
-    const fd = fs.openSync(tmp, 'wx', 0o600)
-    try { fs.writeFileSync(fd, JSON.stringify(methods, null, 2) + '\n'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    fs.renameSync(tmp, target)
-  } finally {
-    fs.rmSync(tmp, { force: true })
-  }
+  writeCheckpoint(target, JSON.stringify(methods, null, 2) + '\n')
   return methods
 }
 

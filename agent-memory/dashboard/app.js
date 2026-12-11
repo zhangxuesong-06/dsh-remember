@@ -1,4 +1,4 @@
-import { sources } from './graph-data.mjs'
+import { otherEnd, sources } from './graph-data.mjs'
 import { createGraph } from './graph-view.mjs'
 
 const $ = id => document.getElementById(id)
@@ -41,8 +41,14 @@ function element(tag, text, className) {
 }
 
 function message(id, text) {
-  $(id).textContent = text || ''
-  $(id).hidden = !text
+  const node = $(id)
+  node.textContent = text || ''
+  node.hidden = !text
+}
+
+function showItems(id, items) {
+  $(id).hidden = items.length === 0
+  $(id + '-items').replaceChildren(...items)
 }
 
 async function api(route, options) {
@@ -64,20 +70,25 @@ function recordClass(record) {
     .filter(Boolean).join(' · ')
 }
 
+function selectionItem(ref, className, label, preview, ...extra) {
+  const item = element('li')
+  const button = element('button', undefined, className)
+  button.type = 'button'
+  button.append(label, element('span', preview, 'preview'), ...extra)
+  button.addEventListener('click', () => select(ref))
+  item.append(button)
+  return item
+}
+
 function recordItem(record) {
-  const li = element('li')
-  const option = element('button', undefined, 'record')
-  option.type = 'button'
-  option.dataset.ref = record.ref
-  option.setAttribute('aria-pressed', String(record.ref === selected))
   const top = element('span', undefined, 'record-top')
   const source = element('span', recordClass(record), 'record-source')
   source.dataset.source = record.source
   top.append(source, element('span', dateLabel(record.ts)))
-  option.append(top, element('span', record.preview, 'preview'), element('span', record.ref, 'reference'))
-  option.addEventListener('click', () => select(record.ref))
-  li.append(option)
-  return li
+  const item = selectionItem(record.ref, 'record', top, record.preview, element('span', record.ref, 'reference'))
+  item.firstChild.dataset.ref = record.ref
+  item.firstChild.setAttribute('aria-pressed', String(record.ref === selected))
+  return item
 }
 
 function unavailableItem(ref) {
@@ -234,18 +245,17 @@ function focus(ref, wide) {
 
 function renderRelated(ref, relations, records) {
   const index = new Map(records.map(record => [record.ref, record]))
-  $('related').hidden = !relations.length
-  $('related-items').replaceChildren(...relations.map(edge => {
-    const other = edge.source === ref ? edge.target : edge.source
+  showItems('related', relations.map(edge => {
+    const other = otherEnd(edge, ref)
     const label = edge.kind === 'reference' ? edge.source === ref ? '引用原话' : '被引用' : '同一轮次'
-    const button = element('button', undefined, 'relation')
-    button.type = 'button'
-    button.append(element('span', label + ' · ' + other), element('span', index.get(other)?.preview || other, 'preview'))
-    button.addEventListener('click', () => select(other))
-    const item = element('li')
-    item.append(button)
-    return item
+    return selectionItem(other, 'relation', element('span', label + ' · ' + other), index.get(other)?.preview || other)
   }))
+}
+
+function highlightSelected() {
+  for (const button of $('items').querySelectorAll('[data-ref]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.ref === selected))
+  }
 }
 
 function closeDetail() {
@@ -253,7 +263,7 @@ function closeDetail() {
   detail = undefined
   selected = undefined
   $('details').hidden = true
-  for (const button of $('items').querySelectorAll('[aria-pressed]')) button.setAttribute('aria-pressed', 'false')
+  highlightSelected()
   graph?.reset()
 }
 
@@ -277,9 +287,7 @@ async function select(ref, wide = false) {
   const request = ++detailId
   selected = ref
   detail = undefined
-  for (const button of $('items').querySelectorAll('[data-ref]')) {
-    button.setAttribute('aria-pressed', String(button.dataset.ref === ref))
-  }
+  highlightSelected()
   $('details').hidden = false
   $('detail-source').textContent = ref
   $('original').textContent = ''
@@ -288,36 +296,34 @@ async function select(ref, wide = false) {
   $('copy').disabled = true
   message('detail-message', '正在读取原话…')
   $('details').parentElement.scrollTop = 0
-  renderRelated(ref, [], [])
-  $('semantic').hidden = true
+  showItems('related', [])
+  showItems('semantic', [])
   message('semantic-status', '')
-  $('semantic-items').replaceChildren()
   graph?.neighbors([])
   if (points.has(ref)) focus(ref, wide)
   const params = new URLSearchParams({ ref })
-  const original = api('/api/record?' + params).then(data => {
-    if (request !== detailId) return
+  const receive = (pending, render, status, prefix = '') => pending.then(data => {
+    if (request === detailId) return render(data)
+  }).catch(error => {
+    if (request === detailId) message(status, prefix + error.message)
+  })
+  const original = receive(api('/api/record?' + params), data => {
     showRecord(data)
     message('detail-message', '')
-  }).catch(error => {
-    if (request === detailId) message('detail-message', error.message)
-  })
-  const neighborhood = readNeighborhood(params).then(snapshot => {
-    if (request !== detailId || !snapshot || graph && snapshot.revision !== overviewRevision) return
+  }, 'detail-message')
+  const neighborhood = receive(readNeighborhood(params), snapshot => {
+    if (!snapshot || graph && snapshot.revision !== overviewRevision) return
     includeRecords(snapshot.records)
     if (!snapshot.records.some(record => record.ref === ref)) return
     graph?.neighbors(snapshot.relations)
     renderRelated(ref, snapshot.relations, snapshot.records)
     if (graph && points.has(ref)) focus(ref, wide)
-  }).catch(error => {
-    if (request === detailId) message('message', '证据关系加载失败 · ' + error.message)
-  })
+  }, 'message', '证据关系加载失败 · ')
   if (semanticEnabled) {
     message('semantic-status', '正在计算语义近邻…')
     $('semantic').hidden = false
   }
-  const semantic = semanticEnabled && api('/api/atlas/semantic?' + params).then(async snapshot => {
-    if (request !== detailId) return
+  const semantic = semanticEnabled && receive(api('/api/atlas/semantic?' + params), async snapshot => {
     if (snapshot.status === 'updating') {
       message('semantic-status', '账本有新记录。可重新打开此条记忆以检查语义近邻。')
       $('semantic').hidden = false
@@ -327,19 +333,10 @@ async function select(ref, wide = false) {
     if (request !== detailId) return
     const results = snapshot.status === 'ready' && (!graph || snapshot.revision === overviewRevision) ? snapshot.neighbors : []
     message('semantic-status', '')
-    $('semantic').hidden = !results.length
-    $('semantic-items').replaceChildren(...results.map(record => {
-      const button = element('button', undefined, 'relation')
-      button.type = 'button'
-      button.append(element('span', `${record.ref} · 余弦 ${record.score.toFixed(2)}`), element('span', record.preview, 'preview'))
-      button.addEventListener('click', () => select(record.ref))
-      const item = element('li')
-      item.append(button)
-      return item
-    }))
-  }).catch(error => {
-    if (request === detailId) message('semantic-status', error.message)
-  })
+    showItems('semantic', results.map(record => selectionItem(
+      record.ref, 'relation', element('span', `${record.ref} · 余弦 ${record.score.toFixed(2)}`), record.preview,
+    )))
+  }, 'semantic-status')
   await Promise.all([original, neighborhood, semantic])
 }
 

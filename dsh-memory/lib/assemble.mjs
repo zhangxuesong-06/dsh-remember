@@ -1,23 +1,13 @@
 // 组装限量的记忆上下文，原话保留角色和出处。读取失败时继续当前会话。
 
-import { headline } from './memory-text.mjs'
+import { headline, localClock as clockOf, localDay as dayOf } from './memory-text.mjs'
 import { tokenize } from './tokenize.mjs'
-import { priming, episodeText, traceHits, recencyOf, search } from './retrieve.mjs'
-import { compactLimit, compactQuotes, compactRecall } from './mem-recall.mjs'
+import { priming, traceHits, recencyOf, search, retrieveQuotes, episodeText } from './retrieve.mjs'
+import { inverseFrequency } from './mem-recall.mjs'
 
 const DAY = 86400000
 
-export function dayOf(ts) {
-  const d = new Date(ts)
-  const p = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
-}
-
-function clockOf(ts) {
-  const d = new Date(ts)
-  const p = (n) => String(n).padStart(2, '0')
-  return `${p(d.getHours())}:${p(d.getMinutes())}`
-}
+export { dayOf }
 
 function ago(ts, now = Date.now()) {
   const d = Math.max(0, now - ts)
@@ -57,9 +47,11 @@ function provOf(ep) {
 }
 
 function clip(s, n) {
-  const t = String(s || '').replace(/\s+/g, ' ').trim()
+  const t = singleLine(s)
   return t.length > n ? t.slice(0, n) + '…' : t
 }
+
+const singleLine = text => String(text || '').replace(/\s+/g, ' ').trim()
 
 function byteLen(s) {
   return Buffer.byteLength(String(s || ''), 'utf8')
@@ -114,15 +106,14 @@ export function anchorCutoff(cfg = {}, now = Date.now()) {
 }
 
 export function selfLines(ledger, { max = 5, until = Infinity, now = Date.now() } = {}) {
-  if (!ledger.episodes.length) return []
-
   const cands = []
   for (const ep of ledger.episodes) {
     for (const t of ledger.tracesOf(ep)) {
       if (t.who !== 'me') continue
-      const text = ledger.fullText(t.id).replace(/\s+/g, ' ').trim()
-      if (!text) continue
-      cands.push({ id: t.id, ts: t.ts, text, ep: ep.id, score: selfScore(text) + ep.emotion * 1.2 + ep.salience * 0.8 })
+      const text = singleLine(ledger.fullText(t.id))
+      if (!text || NARRATION.test(text) || LOCATOR.test(text)) continue
+      const score = selfScore(text) + ep.emotion * 1.2 + ep.salience * 0.8
+      if (score > 0.5) cands.push({ id: t.id, ts: t.ts, text, ep: ep.id, score })
     }
   }
   if (!cands.length) return []
@@ -132,11 +123,9 @@ export function selfLines(ledger, { max = 5, until = Infinity, now = Date.now() 
   //
   // 过程旁白是**硬排除**：不是扣分，是根本不用。
   // （扣分不够——任何一句话只要沾点显著度就能把分数拉回来，最后还是会挑到它。）
-  const pass = (c) => c.score > 0.5 && !NARRATION.test(c.text) && !LOCATOR.test(c.text)
   // 先用「旧话」筛；一条都没有（新线/刚开张）才放宽，不然新会话就没有锚了。
-  let pool = cands.filter((c) => c.ts <= until && pass(c))
-  if (!pool.length) pool = cands.filter(pass)
-  if (!pool.length) return []
+  const old = cands.filter((c) => c.ts <= until)
+  const pool = old.length ? old : cands
   const byScore = [...pool].sort((a, b) => b.score - a.score)
 
   const picked = []
@@ -176,50 +165,47 @@ export function anchorBlock(ledger, cfg = {}, now = Date.now(), lines = selfLine
 // 按「近」取段：最近几次见面，给预激活用。
 // 排除：刚说的这场（20 分钟内 / 最近两段）、空段、只有「嗯/好」的段（没实质内容）。
 // 判据：段里他说的话加起来至少 20 字，不然那是寒暄，不是「最近经历过什么」。
-function recentEpisodes(ledger, { limit = 2, now = Date.now(), excludeSid = null, minTurns = 2 } = {}) {
-  const out = []
-  const eps = [...ledger.episodes].sort((a, b) => b.endTs - a.endTs)
-  for (const ep of eps) {
-    if (out.length >= limit) break
-    if (ep.endTs >= now - 20 * 60 * 1000) continue
-    if (excludeSid && ep.sid === excludeSid) continue
-    if ((ep.turns || 0) < minTurns) continue
+function recentEpisode(ledger, excludeSid) {
+  const cutoff = Date.now() - 20 * 60 * 1000
+  for (const ep of [...ledger.episodes].sort((a, b) => b.endTs - a.endTs)) {
+    if (ep.endTs >= cutoff) continue
+    if ((excludeSid && ep.sid === excludeSid) || (ep.turns || 0) < 2) continue
     let heLen = 0
-    for (let id = ep.from; id <= ep.to; id++) {
+    for (let id = ep.from; id <= ep.to && heLen < 20; id++) {
       const d = ledger.docs[id]
       if (d && d.who === 'he') heLen += String(d.text || '').length
     }
-    if (heLen < 20) continue
-    out.push(ep)
+    if (heLen >= 20) return ep
   }
-  return out
 }
 
 // 2026-10-29 维护者加：从一段里挑一句「他说的具体事」。
 // 目的不是总结，是让「你眼皮跳了三周」这类细节自己浮到眼前，别逼她每次手动 recall。
 // 判据故意笨：带数字/量词的优先（三周、第三遍、凌晨两点、三道题），其次按长度；
 // 寒暄（嗯/好/在吗）和流程旁白直接跳过——那些不叫「具体的事」。
-const NUMERIC = /[0-9０-９一二三四五六七八九十百千万两半]\s*[天周月年次遍点步道题个块元分秒号岁层张页]/
-// 2026-10-29（0.2.12）：原来只返回分数最高的那句，撞上标题就整条丢掉。
-// 实跑三段里只有一段挂上 ↳，剩下两段是这条筛子太狠。改成**返回候选列表**，
-// 由调用方按序试，撞了就退次优——别让「去重」变成「宁缺毋滥」。
-function concreteCandidates(ledger, ep, maxChars = 60) {
-  const out = []
+const NUMERIC = /[0-9０-９一二三四五六七八九十百千万两半]\s*[天周月年次遍点步道题个块元分秒号岁层张页]/g
+// 先排除与标题相同的摘录，再挑分最高的一句。分数相同沿用原来的时间顺序。
+function concreteDetail(ledger, ep, title, maxChars) {
+  let best = ''
+  let bestScore = 0
   const from = Math.max(0, ep.from)
   const to = Math.min((ledger.docs || []).length - 1, ep.to)
   for (let i = from; i <= to; i++) {
     const d = ledger.docs[i]
     if (!d || d.who !== 'he') continue
-    const text = String(ledger.fullText(i) || '').replace(/\s+/g, ' ').trim()
+    const text = singleLine(ledger.fullText(i))
     if (text.length < 6) continue
     if (NARRATION.test(text) || LOCATOR.test(text)) continue
     if (/^(嗯|好|行|在|对|哦|啊|唉|哈+)[。！？…\s]*$/.test(text)) continue
-    const digits = (text.match(new RegExp(NUMERIC.source, 'g')) || []).length
+    const digits = text.match(NUMERIC)?.length || 0
     const score = digits * 3 + Math.min(text.length, 80) / 20
-    out.push({ score, text: clip(text, maxChars) })
+    if (score <= bestScore) continue
+    const snippet = clip(text, maxChars)
+    if (snippet && (title.includes(snippet.slice(0, 12)) || snippet.includes(title.slice(0, 12)))) continue
+    best = snippet
+    bestScore = score
   }
-  out.sort((a, b) => b.score - a.score)
-  return out
+  return best
 }
 
 // 0.2.13 · 沉默闸
@@ -248,25 +234,11 @@ export function primingBlock(ledger, cue, cfg = {}, excludeSid = null, opts = {}
     maxDf,
     excludeIds: opts.excludeIds || null,
   })
-  // 命中相关时，兜底那条不进
-  const allowRecent = opts.allowRecent !== false && hits.length === 0
-  const wantRecent = allowRecent ? 1 : 0
-
-  const picked = []
-  const seen = new Set()
-  if (wantRecent) {
-    for (const ep of recentEpisodes(ledger, { limit: wantRecent, excludeSid })) {
-      if (seen.has(ep.id)) continue
-      if (opts.excludeIds && opts.excludeIds.has(ep.id)) continue
-      seen.add(ep.id)
-      picked.push(ep)
-    }
-  }
-  for (const { ep } of hits) {
-    if (picked.length >= max) break
-    if (seen.has(ep.id)) continue
-    seen.add(ep.id)
-    picked.push(ep)
+  // 已评分的命中按段聚合。只有零命中时才挑一个近期段作兜底。
+  const picked = max < 0 ? [] : hits.map(({ ep }) => ep)
+  if (!hits.length && opts.allowRecent !== false) {
+    const recent = recentEpisode(ledger, excludeSid)
+    if (recent && !opts.excludeIds?.has(recent.id)) picked.push(recent)
   }
   picked.sort((a, b) => b.endTs - a.endTs)
   if (!picked.length) return ''
@@ -278,11 +250,8 @@ export function primingBlock(ledger, cue, cfg = {}, excludeSid = null, opts = {}
     // 用户在那条线上说「剥开里面是空的」——肉在库里，可每轮进不了眼前这一格。
     // 所以每段后面挂一句**他自己说过的具体事**（不挂我说的话：那是语气锚的活）。
     // 2026-10-29（0.2.12）：撞标题不再整条丢——按分数往下试，挑第一句不撞的。
-    const cands = concreteCandidates(ledger, ep, cfg.primeSnippetChars ?? 60)
-    const dupOf = (c) => Boolean(c && t
-      && (t.includes(c.slice(0, Math.min(12, c.length))) || c.includes(t.slice(0, Math.min(12, t.length)))))
-    const pick = cands.find((x) => !dupOf(x.text))
-    return pick ? `${head}\n  ↳ 他当时说：「${pick.text}」` : head
+    const detail = concreteDetail(ledger, ep, t, cfg.primeSnippetChars ?? 60)
+    return detail ? `${head}\n  ↳ 他当时说：「${detail}」` : head
   })
   return `【忽然浮起来 · 还不算想起来】\n${lines.join('\n')}\n（要真想看，就 recall 一下；不想看就别管它。）`
 }
@@ -340,40 +309,38 @@ export function emotionCueBlock(ledger, cue, cfg = {}, excludeSid = null) {
     for (let i = ep.from; i <= Math.min(ep.to, (ledger.docs || []).length - 1); i++) {
       const d = ledger.docs[i]
       if (!d || d.who !== 'he') continue
-      const t = String(ledger.fullText(i) || '').replace(/\s+/g, ' ').trim()
+      const t = singleLine(ledger.fullText(i))
       if (!t) continue
       // 转贴不算他说的：5,589 字那种贴文里的「分析用户的情绪：…」，
       // 既不是他的状态，也不是他的原因（维护者 13:4x 实测：它被当成了「我太累了」的原因）
       if (t.length > 500) continue
       if (/分析用户|用户情绪|情绪：|这是我刚刚和.{0,6}聊的/.test(t)) continue
-      lines.push({ i, t })
+      lines.push(t)
     }
-    const k = lines.findIndex((x) => stateHit(x.t) === w)
+    const k = lines.findIndex(text => stateHit(text) === w)
     if (k < 0) continue
     const around = lines.slice(Math.max(0, k - 2), Math.min(lines.length, k + 3))
     const lim = Number(cfg.emotionCueMaxChars ?? 80)
     const render = (c) => `【他上次说「${w}」的时候】${c.length > lim ? c.slice(0, lim) : c}\n（这是线索，不是凭据；问不问、怎么问，你自己定。）`
     // 同一话题才认——**字面做不到**（试过二元组交集：A2「10点半上第一节课」和「好困啊」一词不共享，
     // 真原因被误杀）。这一层留给语义/kind，0.2.13 只做「不含状态词」这一条。
-    const stateClause = lines[k].t
+    const stateClause = lines[k]
     const hasState = (cl) => STATE_WORDS.some((x) => cl.includes(x))
-    // ① 因果标记
-    for (const x of around) {
-      const c = splitClauses(x.t).find((cl) => REASON_MARK.test(cl) && cl.length >= 8 && !hasState(cl) && cl !== stateClause)
-      if (c) return render(c)
+    let timeCue
+    for (const text of around) {
+      for (const clause of splitClauses(text)) {
+        if (clause.length < 8 || hasState(clause)) continue
+        if (REASON_MARK.test(clause) && clause !== stateClause) return render(clause)
+        if (!timeCue && REASON_TIME.test(clause)) timeCue = clause
+      }
     }
-    // ② 时间/数量线索（「七点就坐教室」「10点半上第一节课」这种）
-    for (const x of around) {
-      const c = splitClauses(x.t).find((cl) => REASON_TIME.test(cl) && cl.length >= 8 && !hasState(cl))
-      if (c) return render(c)
-    }
+    if (timeCue) return render(timeCue)
     // ③ 已删除（2026-10-30 维护者判定）：原来这里是「同段前一句、≥8 字、不含状态词」就顶上。
     // 问题不是它偶尔错，是它**没有判据**——只要「在旁边」就算。①② 至少还要一个标记。
     // 实测它把我太累了配成了「它为什么会觉得很费劲 [图×1]」（另一张图的配文）。
     // 按硬规则：宁可沉默。
     // ④ 跨段取「上一段最后一句」也试过：能拼出 A1，但拿到的是「我下午要发奋学c语言了」，错的。
     // 找到了那段，但抽不出原因 → 这一句按硬规则不出；继续往更早的段找「有原因的那次」
-    continue
   }
   return ''
 }
@@ -429,20 +396,7 @@ export function recentMention(ledger, query, target, sid, now = Date.now()) {
 //   【想起来了】     —— 有稀有的词对上、或者原话里真的出现了这句话
 //   【有点像是这一段】 —— 只是「最像」。内容可以看，但不能当事实认。
 export function ledgerQuotes(ledger, query, { passages, when, recency } = {}) {
-  const output = { tokenize, refOf: (row) => String(row.line) }
-  const filter = when ? (doc) => dayOf(doc.ts) === when : undefined
-  if (!passages) {
-    const hits = search(ledger, query, { limit: compactLimit(), includeActs: false, filter, recency })
-    const records = hits.map(({ id }) => ({ text: ledger.fullText(id), who: ledger.docs[id].who, line: id }))
-    return compactQuotes(records, query, output)
-  }
-  const records = []
-  ledger.docs.forEach((doc, line) => {
-    if (!doc || doc.who === 'act' || (filter && !filter(doc))) return
-    const text = ledger.fullText(line)
-    if (text.trim()) records.push({ text, who: doc.who, ts: doc.ts, line })
-  })
-  return compactRecall(records, query, { ...output, passages })
+  return retrieveQuotes(ledger, query, { passages, recency, filter: when ? doc => dayOf(doc.ts) === when : undefined })
 }
 
 export function recallBlock(ledger, { query = '', episode = null, maxChars = 2200, full = false, sid = null } = {}) {
@@ -463,14 +417,12 @@ export function recallBlock(ledger, { query = '', episode = null, maxChars = 220
     full,
   })
   if (!got) return null
-
   target.rehearsals = (target.rehearsals || 0) + 1
   target.lastHit = Date.now()
   ledger.saveState()
 
-  const head = strength.strong
-    ? `【想起来了 · ${dayOf(target.startTs)} ${clockOf(target.startTs)}　${target.title}】`
-    : `【有点像是这一段 · 但我不确定 · ${dayOf(target.startTs)} ${clockOf(target.startTs)}　${target.title}】`
+  const certainty = strength.strong ? '想起来了' : '有点像是这一段 · 但我不确定'
+  const head = `【${certainty} · ${dayOf(target.startTs)} ${clockOf(target.startTs)}　${target.title}】`
   const shape = `这段 ${got.total} 句对话、${got.acts} 次动手`
   // 出处单独一行，不和标题混在一起：标题是「想起什么」，出处是「凭什么」。
   // 没有出处的时候，我上次就把「这是谁说的」编了出来。
@@ -705,8 +657,7 @@ export function searchEpisodes(ledger, query, limit = 6, opts = {}) {
   for (const t of terms) {
     const arr = ledger.postings.get(t)
     if (!arr) continue
-    const df = arr.length / 2
-    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
+    const idf = inverseFrequency(N, arr.length / 2)
     for (let i = 0; i < arr.length; i += 2) {
       const ep = ledger.episodeAt(arr[i])
       if (!ep) continue
@@ -750,29 +701,27 @@ export function searchEpisodes(ledger, query, limit = 6, opts = {}) {
 // 字面上全中，语义上一个也不是。不分类，就会得出相反的结论。
 export function traceBlock(ledger, raw, { sid = null, maxExamples = 3 } = {}) {
   const { hits, mode } = traceHits(ledger, raw)
-  const q = String(raw || '').replace(/\s+/g, ' ').trim()
-
-  const n = ledger.docs.length
-  const withTs = ledger.docs.filter((d) => d && d.ts)
-  const span = withTs.length
-    ? `${n} 条记录，${dayOf(withTs[0].ts)} 到 ${dayOf(withTs[withTs.length - 1].ts)}`
-    : `${n} 条记录`
-
   if (!hits.length) {
+    const q = singleLine(raw)
+    const dated = doc => doc?.ts
+    const first = ledger.docs.find(dated)
+    const span = `${ledger.docs.length} 条记录` + (first ? `，${dayOf(first.ts)} 到 ${dayOf(ledger.docs.findLast(dated).ts)}` : '')
     return `【这条线上没有这段话】\n（${span}）\n`
       + `一字不差地翻遍了，没有「${q.slice(0, 80)}」。\n`
       + '所以：要么他没说过、我也没说过；要么当时用的是别的字。\n'
       + '（`recall` 能按意思找，但它只会告诉你「有一段很像」——那是像，不是说过。）'
   }
 
+  const he = [], fwd = [], mine = [], ops = []
+  for (const hit of hits) {
+    const group = !hit.speech ? ops : hit.forwarded ? fwd : hit.d.who === 'he' ? he : mine
+    group.push(hit)
+  }
   const recent = (a, b) => b.d.ts - a.d.ts
-  const he = hits.filter((h) => h.speech && h.d.who === 'he' && !h.forwarded).sort(recent)
-  const fwd = hits.filter((h) => h.forwarded).sort(recent)
-  const mine = hits.filter((h) => h.speech && h.d.who === 'me').sort(recent)
-  const ops = hits.filter((h) => !h.speech).sort(recent)
+  for (const group of [he, fwd, mine, ops]) group.sort(recent)
 
   const line = (h, i) => {
-    const body = String(h.text).replace(/\s+/g, ' ').trim()
+    const body = singleLine(h.text)
     const cut = body.length > 300 ? body.slice(0, 240) + '……' + body.slice(-40) : body
     const same = sid && h.d.sid === sid
     const where = same ? '就是这里' : '同一条线的另一场对话'
@@ -793,23 +742,15 @@ export function traceBlock(ledger, raw, { sid = null, maxExamples = 3 } = {}) {
     out.push(`※ 他说的这句，一共 ${he.length} 处。但「说过」不等于「承诺过」——要看上下文：他是在答应你，还是在聊这件事本身。`)
   }
 
-  if (he.length) {
-    out.push('')
-    out.push(`他说的（${he.length} 处）`)
-    out.push(...he.slice(0, maxExamples).map(line))
-    if (he.length > maxExamples) out.push(`（还有 ${he.length - maxExamples} 处没列。）`)
-  }
-  if (fwd.length) {
-    out.push('')
-    out.push(`他转发的（${fwd.length} 处，字是我的）`)
-    out.push(...fwd.slice(0, maxExamples).map(line))
-    if (fwd.length > maxExamples) out.push(`（还有 ${fwd.length - maxExamples} 处没列。）`)
-  }
-  if (mine.length) {
-    out.push('')
-    out.push(`我说的（${mine.length} 处）`)
-    out.push(...mine.slice(0, maxExamples).map(line))
-    if (mine.length > maxExamples) out.push(`（还有 ${mine.length - maxExamples} 处没列。）`)
+  const speakers = [
+    [he, `他说的（${he.length} 处）`],
+    [fwd, `他转发的（${fwd.length} 处，字是我的）`],
+    [mine, `我说的（${mine.length} 处）`],
+  ]
+  for (const [group, label] of speakers) {
+    if (!group.length) continue
+    out.push('', label, ...group.slice(0, maxExamples).map(line))
+    if (group.length > maxExamples) out.push(`（还有 ${group.length - maxExamples} 处没列。）`)
   }
   if (ops.length) {
     out.push('')
@@ -848,10 +789,7 @@ export function arrivalBlock(ledger, cfg = {}) {
   const last = eps[eps.length - 1]
   const same = first.id === last.id
 
-  const fmt = (ep, from = 'head') => {
-    const got = episodeText(ledger, ep.id, { maxChars: cfg.arrivalChars ?? 2400, from })
-    return got ? got.text : ''
-  }
+  const fmt = (ep, from) => episodeText(ledger, ep.id, { maxChars: cfg.arrivalChars ?? 2400, from })?.text || ''
 
   parts.push(`你们第一次见面是 ${dayOf(first.startTs)}，那次开了这么个头：`)
   parts.push(fmt(first, 'head'))

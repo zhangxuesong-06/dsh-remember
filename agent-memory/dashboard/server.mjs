@@ -11,11 +11,10 @@ import { loadAll, parseRef, readAt, recall, refOf, trace } from '../recall.mjs'
 import { repoRoot, streams } from '../repo.mjs'
 import { buildAtlas, galaxyRadius, indexRelations, keepPublishedPositions } from './atlas.mjs'
 import { buildSemanticIndex, EmbeddingCache } from './semantic.mjs'
-import { randomFrom } from './graph-data.mjs'
-import { sha256 } from '../../tools/mem-journal.mjs'
+import { otherEnd, randomFrom, sources } from './graph-data.mjs'
+import { sha256 } from '../../tools/mem-journal-files.mjs'
 
 const host = '127.0.0.1'
-const sources = new Set(['opencode', 'dsh', 'workbuddy', 'zcode', 'codex'])
 const staticFiles = new Map([
   ['/', ['index.html', 'text/html']],
   ['/styles.css', ['styles.css', 'text/css']],
@@ -63,7 +62,7 @@ function acceptsGzip(header) {
 
 function recordRef(ref) {
   const info = typeof ref === 'string' && parseRef(ref)
-  if (!info || !sources.has(info.source) || !Number.isSafeInteger(info.line) || info.line < 1
+  if (!info || !Object.hasOwn(sources, info.source) || !Number.isSafeInteger(info.line) || info.line < 1
     || (info.source === 'dsh') !== Boolean(info.workspace) || refOf(info) !== ref) {
     throw new RequestError(400, '引用格式无效')
   }
@@ -106,11 +105,12 @@ function readFavorites(file) {
   return new Map(value.entries)
 }
 
-function writeFavorites(file, favorites) {
+function writeJson(file, data, options, space) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temp = `${file}.${randomUUID()}.tmp`
   try {
-    fs.writeFileSync(temp, JSON.stringify({ version: 1, entries: [...favorites] }, null, 2) + '\n', { flag: 'wx' })
+    const json = JSON.stringify(data, null, space)
+    fs.writeFileSync(temp, space ? json + '\n' : json, { ...options, flag: 'wx' })
     fs.renameSync(temp, file)
   } finally {
     fs.rmSync(temp, { force: true })
@@ -148,14 +148,14 @@ function listRecords(params, file, now) {
   const withTools = params.get('tools') === '1'
   const limit = numberParam(params, 'limit', 12, 1, 50)
   const offset = numberParam(params, 'offset', 0, 0, Number.MAX_SAFE_INTEGER)
-  if (query.length > 300 || (source && !sources.has(source)) || !['recall', 'trace'].includes(mode)) {
+  if (query.length > 300 || (source && !Object.hasOwn(sources, source)) || !['recall', 'trace'].includes(mode)) {
     throw new RequestError(400, '查询参数无效')
   }
 
   const candidate = query.trim()
-  let reference = false
+  let reference
   if (candidate.includes(':')) {
-    try { recordRef(candidate); reference = true } catch {}
+    try { reference = recordRef(candidate) } catch {}
   }
   let records
   let unavailable = []
@@ -169,15 +169,10 @@ function listRecords(params, file, now) {
       else unavailable.push(ref)
     }
   } else if (reference) {
-    try { records = [getRecord(query.trim())] } catch (error) {
-      if (error.status === 400 || error.status === 404) records = []
-      else throw error
-    }
-    if (source) records = records.filter(record => record.source === source)
-  } else if (query && mode === 'recall') {
-    records = recall(query, { n: recallLimit, source, withTools, now })
+    const record = readAt(reference.source, reference.line, reference.workspace)
+    records = record && refOf(record) === candidate && (!source || source === record.source) ? [record] : []
   } else if (query) {
-    records = trace(query, { source, withTools })
+    records = mode === 'recall' ? recall(query, { n: recallLimit, source, withTools, now }) : trace(query, { source, withTools })
   } else {
     records = recent({ source, withTools })
   }
@@ -218,16 +213,8 @@ function readPublishedPositions(file) {
 }
 
 function savePublishedPositions(file, positions) {
-  const temporary = `${file}.${randomUUID()}.tmp`
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(temporary, JSON.stringify({ schema: 1, positions: [...positions] }), { mode: 0o600, flag: 'wx' })
-    fs.renameSync(temporary, file)
-  } catch {
-    // The star map still works on a read-only installation. Its in-memory anchor map remains available.
-  } finally {
-    try { fs.rmSync(temporary, { force: true }) } catch {}
-  }
+  // The star map still works on a read-only installation.
+  try { writeJson(file, { schema: 1, positions: [...positions] }, { mode: 0o600 }) } catch {}
 }
 
 function createAtlasReader(positionFile) {
@@ -247,25 +234,28 @@ function createAtlasReader(positionFile) {
     }))
     if (stamp === priorStamp) return
     const { records } = loadAll({ withTools: true, withProvenance: true })
-    const entries = records.map(record => ({ ...record, ref: refOf(record) }))
     const identity = (record, id) => JSON.stringify([record.store, record.sid, id])
+    index = new Map()
+    const browsable = []
     const byId = new Map()
     const bySeq = new Map()
-    for (const record of entries) {
+    for (const data of records) {
+      const ref = refOf(data)
+      const record = { ...data, ref }
+      index.set(ref, record)
+      if (record.kind !== 'tool') browsable.push(record)
       if (!record.sid || record.source !== 'opencode') continue
-      if (record.id) byId.set(identity(record, record.id), record.ref)
-      if (record.seq != null) bySeq.set(identity(record, record.seq), record.ref)
+      if (record.id) byId.set(identity(record, record.id), ref)
+      if (record.seq != null) bySeq.set(identity(record, record.seq), ref)
     }
-    for (const record of entries) {
+    for (const record of index.values()) {
       if (!record.evidenceIds) continue
       const references = record.evidenceIds.map(id => byId.get(identity(record, id)))
       if (record.requestSeq != null) references.push(bySeq.get(identity(record, record.requestSeq)))
       record.references = references.filter(Boolean)
     }
-    index = new Map(entries.map(record => [record.ref, record]))
-    relations = indexRelations(entries)
-    const browsable = entries.filter(record => record.kind !== 'tool')
-    const { layoutEdges } = indexRelations(browsable)
+    relations = indexRelations(index.values(), record => record.kind !== 'tool')
+    const { layoutEdges } = relations
     publishedState ??= readPublishedPositions(positionFile)
     const keys = new Map(browsable.map(record => [record.ref, fingerprint(record)]))
     const published = new Map()
@@ -289,7 +279,7 @@ function createAtlasReader(positionFile) {
   function positionFor(ref) {
     if (positions.has(ref)) return positions.get(ref)
     const near = relations.around(ref)
-      .map(edge => positions.get(edge.source === ref ? edge.target : edge.source)).find(Boolean)
+      .map(edge => positions.get(otherEnd(edge, ref))).find(Boolean)
     const random = randomFrom(ref)
     return (near ?? [0, 0, 0]).map(value => value + (random() - .5) * (near ? 20 : galaxyRadius))
   }
@@ -378,6 +368,26 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
     const body = name === 'OrbitControls.js' ? source.replace("from 'three'", "from './three.module.js'") : source
     assets.set('/vendor/' + name, { body, gzip: gzipSync(body), type: 'text/javascript' })
   }
+  const get = new Map([
+    ['/api/overview', () => ({ demo, checkedAt: Date.now(), streams: overview() })],
+    ['/api/records', params => ({ ...listRecords(params, file, now), demo, semanticEnabled: Boolean(semanticCache) })],
+    ['/api/atlas/points', params => atlas.read(params, true)],
+    ['/api/atlas', params => atlas.read(params)],
+    ['/api/atlas/semantic', async params => {
+      try { return await readSemantic(params.get('ref')) }
+      catch (error) {
+        if (error instanceof RequestError) throw error
+        throw new RequestError(503, '语义近邻暂不可用，请检查本地模型和向量缓存')
+      }
+    }],
+    ['/api/record', params => {
+      const record = getRecord(params.get('ref'))
+      const result = projectRecord(record, true)
+      result.revision = fingerprint(record)
+      result.saved = readFavorites(file).get(result.ref) === result.revision
+      return result
+    }],
+  ])
   const server = http.createServer(async (req, res) => {
     const origin = `http://${host}:${server.address().port}`
     const method = req.method
@@ -390,43 +400,16 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
       const url = new URL(req.url, origin)
       const params = url.searchParams
       if (url.origin !== origin) throw new RequestError(403, '请从本机工作台访问')
-      if (method === 'GET' && assets.has(url.pathname)) {
+      if (method === 'GET') {
         const asset = assets.get(url.pathname)
-        if (asset.gzip) {
+        if (asset) {
+          if (!asset.gzip) return response(res, 200, asset.body, asset.type)
           const headers = { Vary: 'Accept-Encoding' }
-          if (acceptsGzip(req.headers['accept-encoding'])) {
-            return response(res, 200, asset.gzip, asset.type, { ...headers, 'Content-Encoding': 'gzip' })
-          }
-          return response(res, 200, asset.body, asset.type, headers)
+          if (!acceptsGzip(req.headers['accept-encoding'])) return response(res, 200, asset.body, asset.type, headers)
+          return response(res, 200, asset.gzip, asset.type, { ...headers, 'Content-Encoding': 'gzip' })
         }
-        return response(res, 200, asset.body, asset.type)
-      }
-      if (method === 'GET' && url.pathname === '/api/overview') {
-        return response(res, 200, { demo, checkedAt: Date.now(), streams: overview() })
-      }
-      if (method === 'GET' && url.pathname === '/api/records') {
-        return response(res, 200, { ...listRecords(params, file, now), demo, semanticEnabled: Boolean(semanticCache) })
-      }
-      if (method === 'GET' && url.pathname === '/api/atlas/points') {
-        return response(res, 200, atlas.read(params, true))
-      }
-      if (method === 'GET' && url.pathname === '/api/atlas') {
-        return response(res, 200, atlas.read(params))
-      }
-      if (method === 'GET' && url.pathname === '/api/atlas/semantic') {
-        try {
-          return response(res, 200, await readSemantic(params.get('ref')))
-        } catch (error) {
-          if (error instanceof RequestError) throw error
-          throw new RequestError(503, '语义近邻暂不可用，请检查本地模型和向量缓存')
-        }
-      }
-      if (method === 'GET' && url.pathname === '/api/record') {
-        const record = getRecord(params.get('ref'))
-        const result = projectRecord(record, true)
-        result.revision = fingerprint(record)
-        result.saved = readFavorites(file).get(result.ref) === result.revision
-        return response(res, 200, result)
+        const read = get.get(url.pathname)
+        if (read) return response(res, 200, await read(params))
       }
       if (method === 'POST' && url.pathname === '/api/favorites') {
         if (req.headers.origin !== origin || req.headers['x-memory-dashboard'] !== '1'
@@ -444,7 +427,7 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
         } else {
           favorites.delete(ref)
         }
-        writeFavorites(file, favorites)
+        writeJson(file, { version: 1, entries: [...favorites] }, {}, 2)
         return response(res, 200, { saved })
       }
       throw new RequestError(404, '页面不存在')

@@ -9,13 +9,55 @@ export const QUOTE_SIZE = 192
 const COMPACT_HITS = 5
 const COMPACT_BYTES = 3072
 
+export const quoteFields = {
+  passage: { type: 'boolean', description: '按原文窗口排名，返回紧凑摘录。' },
+  compact: { type: 'boolean', description: '只返回限量摘录、角色和原文位置。' },
+}
+export const rangeField = { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' }
+
 const SPEAKERS = { he: 'user', me: 'assistant', act: 'action', meta: 'meta' }
 export const speakerOf = (who) => Object.hasOwn(SPEAKERS, who) ? SPEAKERS[who] : who || ''
 
-function recency(ts, now, boost, halfLifeDays) {
-  const days = Math.max(0, (now - (ts || now)) / DAY)
-  return 1 + boost * Math.pow(0.5, days / halfLifeDays)
+export function addPostings(postings, id, terms) {
+  const frequencies = new Map()
+  for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1)
+  for (const [term, frequency] of frequencies) {
+    let posting = postings.get(term)
+    if (!posting) postings.set(term, posting = [])
+    posting.push(id, frequency)
+  }
+  return terms.length
 }
+
+export const inverseFrequency = (count, frequency) => Math.log(1 + (count - frequency + 0.5) / (frequency + 0.5))
+
+export function lexicalScores(terms, { postings, lengths, count, average, k1, b }, hits) {
+  const scores = new Map()
+  for (const term of terms) {
+    const posting = postings.get(term)
+    if (posting) scorePosting(scores, posting, lengths, count, average, k1, b, 1, hits)
+  }
+  return scores
+}
+
+export function scorePosting(scores, posting, lengths, count, average, k1 = K1, b = B, weight = 1, hits) {
+  const idf = inverseFrequency(count, posting.length / 2) * weight
+  for (let index = 0; index < posting.length; index += 2) {
+    const id = posting[index], frequency = posting[index + 1], length = lengths[id] || 1
+    const score = idf * ((frequency * (k1 + 1)) / (frequency + k1 * (1 - b + b * length / average)))
+    scores.set(id, (scores.get(id) || 0) + score)
+    if (hits) hits.set(id, (hits.get(id) || 0) + 1)
+  }
+}
+
+export function powerDecay(days, { t0, alpha, floor } = {}, stretch = 1, maxFloor = 0.95) {
+  const scale = Math.max(0.01, Number(t0 ?? 0.25)) * stretch
+  const exponent = Math.max(0, Number(alpha ?? 0.8))
+  const base = Math.min(maxFloor, Math.max(0, Number(floor ?? 0.03)))
+  return base + (1 - base) * Math.pow(1 + days / scale, -exponent)
+}
+
+export const halfLifeBoost = (days, boost, halfLifeDays) => 1 + boost * Math.pow(0.5, days / halfLifeDays)
 
 // 偏移与 String.slice 一致，窗口边界避开 UTF-16 代理对。
 function boundary(text, offset) {
@@ -45,16 +87,8 @@ export function createTextSearch(pool, { tokenize, passages, weight = () => 1, k
   for (let i = 0; i < N; i++) {
     const window = windowsByIndex?.[i]
     const text = window ? pool[window.parent].text.slice(window.start, window.end) : pool[i].text
-    const t = tokenize(text)
-    dl[i] = t.length
-    total += t.length
-    const tf = new Map()
-    for (const x of t) tf.set(x, (tf.get(x) || 0) + 1)
-    for (const [k, v] of tf) {
-      let a = post.get(k)
-      if (!a) { a = []; post.set(k, a) }
-      a.push(i, v)
-    }
+    dl[i] = addPostings(post, i, tokenize(text))
+    total += dl[i]
   }
   const avg = total / N || 1
 
@@ -64,20 +98,8 @@ export function createTextSearch(pool, { tokenize, passages, weight = () => 1, k
       minCoverage = MIN_COVERAGE, recencyBoost = 0.5, halfLifeDays = 3,
       coveragePower = 0, b = B, k1 = K1,
     } = rank
-    const scores = new Map()
     const hitCount = new Map()
-    for (const term of qterms) {
-      const posting = post.get(term)
-      if (!posting) continue
-      const df = posting.length / 2
-      const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
-      for (let index = 0; index < posting.length; index += 2) {
-        const id = posting[index], frequency = posting[index + 1], length = dl[id] || 1
-        const termScore = idf * ((frequency * (k1 + 1)) / (frequency + k1 * (1 - b + b * length / avg)))
-        scores.set(id, (scores.get(id) || 0) + termScore)
-        hitCount.set(id, (hitCount.get(id) || 0) + 1)
-      }
-    }
+    const scores = lexicalScores(qterms, { postings: post, lengths: dl, count: N, average: avg, k1, b }, hitCount)
 
     const scored = []
     for (const [index, bm25] of scores) {
@@ -86,7 +108,8 @@ export function createTextSearch(pool, { tokenize, passages, weight = () => 1, k
       const rec = pool[parent]
       const coverage = hitCount.get(index) / qterms.length
       if (coverage < minCoverage || exclude?.(rec)) continue
-      const score = bm25 * recency(rec.ts, now, recencyBoost, halfLifeDays) * weight(rec) * coverage ** coveragePower
+      const age = Math.max(0, (now - (rec.ts || now)) / DAY)
+      const score = bm25 * halfLifeBoost(age, recencyBoost, halfLifeDays) * weight(rec) * coverage ** coveragePower
       scored.push({ parent, window, score, coverage })
     }
     scored.sort((left, right) => right.score - left.score)
@@ -175,6 +198,15 @@ export function serializeRange(record, ref, range) {
   return JSON.stringify(quoteRange(row, ref, parsed.start, parsed.end))
 }
 
+export function pageText(record, { offset = 0, limit = 12000 } = {}, continuation) {
+  const start = Math.max(0, Number(offset) || 0)
+  const size = Math.max(1, Math.min(24000, Number(limit) || 12000))
+  const end = start + size
+  const text = String(record.text || '')
+  return JSON.stringify({ ...record, text: undefined }, null, 2) + '\n' + text.slice(start, end)
+    + (end < text.length ? `\n（原文共 ${text.length} 字符；继续 ${continuation}${end}）` : '')
+}
+
 export function compactLimit(n) {
   return Math.max(1, Math.min(COMPACT_HITS, Math.trunc(Number(n)) || 3))
 }
@@ -182,6 +214,14 @@ export function compactLimit(n) {
 export function compactRecall(records, query, { tokenize, passages, n, refOf, weight }) {
   const search = createTextSearch(records, { tokenize, passages, weight })
   return compactQuotes(search(query, { n: compactLimit(n) }), query, { n, refOf, tokenize })
+}
+
+export function parseSince(value) {
+  if (!value) return null
+  const match = /^(\d+)([dhm])$/.exec(value)
+  if (match) return Date.now() - Number(match[1]) * ({ d: DAY, h: 36e5, m: 6e4 }[match[2]])
+  const timestamp = Date.parse(value)
+  return Number.isFinite(timestamp) ? timestamp : null
 }
 
 export function recallFlags(args) {

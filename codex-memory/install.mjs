@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { replacePackage } from '../agent-memory/tools/build-package.mjs'
+import { copyPackageFiles, replacePackage } from '../agent-memory/tools/build-package.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repo = path.dirname(here)
@@ -16,10 +16,12 @@ const files = [
   'codex-memory/hook.mjs',
   'agent-memory/recall.mjs',
   'agent-memory/repo.mjs',
-  ...['memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-prompt.mjs', 'memory-case-tools.mjs', 'memory-method-recall.mjs', 'tokenize.mjs'].map(name => 'dsh-memory/lib/' + name),
+  ...['background.mjs', 'memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-prompt.mjs', 'memory-case-tools.mjs', 'memory-method-recall.mjs', 'tokenize.mjs'].map(name => 'dsh-memory/lib/' + name),
   'tools/mem-tokenize.mjs',
   ['dsh-memory/lib/mem-recall.mjs', 'tools/mem-recall.mjs'],
   'tools/mem-journal-write.mjs',
+  'tools/mem-journal-files.mjs',
+  'dsh-memory/lib/mem-journal-files.mjs',
 ]
 
 export function buildMarketplace(root = defaultMarketplace) {
@@ -31,14 +33,7 @@ export function buildMarketplace(root = defaultMarketplace) {
       throw new Error(`Package output would replace an unrelated directory: ${plugin}`)
     }
   }
-  replacePackage(plugin, (staging) => {
-    for (const file of files) {
-      const [source, target] = Array.isArray(file) ? file : [file, file]
-      const dest = path.join(staging, target)
-      fs.mkdirSync(path.dirname(dest), { recursive: true })
-      fs.copyFileSync(path.join(repo, source), dest)
-    }
-  })
+  replacePackage(plugin, staging => copyPackageFiles(staging, repo, files))
   const manifest = path.join(root, '.agents', 'plugins', 'marketplace.json')
   fs.mkdirSync(path.dirname(manifest), { recursive: true })
   fs.writeFileSync(manifest, JSON.stringify({

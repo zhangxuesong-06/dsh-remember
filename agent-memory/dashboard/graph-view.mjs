@@ -1,12 +1,8 @@
-import { canAutoRotate, randomFrom, sources, starEmphasis } from './graph-data.mjs'
+import { canAutoRotate, otherEnd, randomFrom, sources, starEmphasis } from './graph-data.mjs'
 import { starFragmentShader, starVertexShader } from './gaia-star-shaders.mjs'
 
-export function createGraph(host, marker, rotation, choose) {
+export async function createGraph(host, marker, rotation, choose) {
   if (!document.createElement('canvas').getContext('webgl2')) return null
-  return initGraph(host, marker, rotation, choose)
-}
-
-async function initGraph(host, marker, rotation, choose) {
   const [THREE, { OrbitControls }] = await Promise.all([
     import('/vendor/three.module.js'), import('/vendor/OrbitControls.js'),
   ])
@@ -67,13 +63,11 @@ async function initGraph(host, marker, rotation, choose) {
 
   function updateLines() {
     const coordinates = []
-    const emitted = new Set()
     if (selected && linesEnabled) {
-      for (const edge of related) {
-        const other = edge.source === selected ? edge.target : edge.source
-        if (!stars.has(other) || emitted.has(other)) continue
-        emitted.add(other)
-        coordinates.push(...stars.get(selected).position, ...stars.get(other).position)
+      const origin = stars.get(selected).position
+      for (const ref of new Set(related.map(edge => otherEnd(edge, selected)))) {
+        const neighbor = stars.get(ref)
+        if (neighbor) coordinates.push(...origin, ...neighbor.position)
       }
     }
     line.geometry.dispose()
@@ -85,8 +79,8 @@ async function initGraph(host, marker, rotation, choose) {
     if (!cloud) return
     const emphasis = cloud.geometry.getAttribute('emphasis')
     const center = stars.get(selected)?.position ?? stars.get(ranks.keys().next().value)?.position
-    const neighbors = new Set(related.map(edge => edge.source === selected ? edge.target : edge.source))
-    for (const star of stars.values()) emphasis.setX(star.index, starEmphasis(star.ref, star.position, { selected, center, ranks, neighbors }))
+    const style = { selected, center, ranks, neighbors: new Set(related.map(edge => otherEnd(edge, selected))) }
+    for (const star of stars.values()) emphasis.setX(star.index, starEmphasis(star.ref, star.position, style))
     emphasis.needsUpdate = true
     updateLines()
   }

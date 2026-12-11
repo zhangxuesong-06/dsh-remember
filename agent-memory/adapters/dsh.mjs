@@ -5,6 +5,7 @@ import path from 'node:path'
 export const meta = {
   id: 'dsh',
   label: 'DeepSeek Harness',
+  packageDir: 'dsh-memory',
   capabilities: ['session.event', 'systemPrompt.section', 'tools.register'],
   entry: 'dsh-memory/index.js',
 }
@@ -12,13 +13,14 @@ export const meta = {
 export function plan({ repoRoot, home = os.homedir(), workspace = '', profile = 'desktop' }) {
   if (!['desktop', 'web'].includes(profile)) throw new Error(`未知 DSH profile: ${profile}（可选 desktop / web）`)
   const root = path.resolve(process.env.DSH_HOME || path.join(home, '.dsh'))
+  const adapter = path.join(repoRoot, meta.packageDir)
   return {
     harness: meta.id,
-    adapter: path.join(repoRoot, 'dsh-memory'),
-    command: ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(repoRoot, 'dsh-memory', 'install.ps1'),
+    adapter,
+    command: ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(adapter, 'install.ps1'),
       '-Profile', profile,
       ...(workspace ? ['-Workspace', workspace] : [])],
-    cwd: path.join(repoRoot, 'dsh-memory'),
+    cwd: adapter,
     note: `更新 ${path.join(root, 'profiles', 'node_modules', 'dsh-memory')}，注册到 ${profile} profile，保留已有记忆配置。装完要重启 DSH。`,
     verify: ['node', path.join(root, 'profiles', 'node_modules', 'dsh-memory', 'cli.mjs'), 'health', '<工作区>'],
   }

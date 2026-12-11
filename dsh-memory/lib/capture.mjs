@@ -4,7 +4,11 @@
 // 关键取舍：**工具调用也要记**。那不是噪声——「我上次是这么查的」「这条命令报错了」
 // 是经历的一部分。人回忆一件事的时候，记得住自己当时做了什么。
 
-import { artifactPaths, putBlob, snapshot } from './evidence.mjs'
+import { artifactPaths, snapshot } from './evidence.mjs'
+import { collectContent as blocksText, tryPutEvidence } from './evidence-files.mjs'
+import { artifactRecords, snapshotVersions } from './artifact-files.mjs'
+
+export { blocksText }
 
 // 日志出口。capture 是**纯函数模块**，自己不写文件——写日志的路径、轮转、格式都在
 // index.js 那边有一套了，这里再实现一遍就是两套。index.js 挂载时把 diag() 传进来。
@@ -104,22 +108,12 @@ export function isNoise(text) {
   return NOISE_PREFIX.some((p) => s.startsWith(p))
 }
 
-function blocksText(content) {
-  if (!Array.isArray(content)) return { text: '', images: 0 }
-  let images = 0
-  const parts = []
-  for (const b of content) {
-    if (!b) continue
-    if (b.type === 'text' && b.text) parts.push(b.text)
-    else if (b.type === 'image') images += 1
-  }
-  return { text: parts.join('\n').trim(), images }
-}
-
 function clip(s, n) {
   const t = String(s || '')
   return t.length > n ? t.slice(0, n) + '…' : t
 }
+
+const saveEvidence = (root, text) => root ? tryPutEvidence(root, text, error => _log('证据写入失败：' + error.message)) : null
 
 // 一个会话事件 → 0..n 条记忆记录
 // ctx.sid：这条事件属于哪个会话。**去重键必须带它**，否则同一个 host 进程里
@@ -134,7 +128,6 @@ export function eventToRecords(event, ctx) {
   // 那条线的库是同一个，结果就是预激活里端出两条一模一样的话。
   const lineKey = String((ctx && (ctx.line || ctx.sid)) || '')
   const baseKey = eventId(ctx || {}, event)
-  const out = []
   const data = event.data || {}
   const sourceOf = (type) => ({ type, seq: event.seq ?? null, sid: (ctx && ctx.sid) || null })
 
@@ -209,25 +202,23 @@ export function eventToRecords(event, ctx) {
       if (text && isNoise(text)) return []
       const body = images ? `${text ? text + ' ' : ''}[图×${images}]` : text
       if (!body) return []
-      out.push({
+      return [{
         who: 'he', ts, text: fullText(body), turn: data.turn ?? null, type: event.type,
         messageID: (data.message && data.message.id) || data.messageID || null,
         eventKey: baseKey, source: sourceOf('user/message'),
-      })
-      return out
+      }]
     }
 
     case 'assistant/message': {
       const msg = data.message || {}
       const { text } = blocksText(msg.content)
       if (!text) return []
-      out.push({
+      return [{
         who: 'me', ts, text: fullText(text), turn: data.turn ?? null, type: event.type,
         messageID: msg.id || data.messageID || null,
         turnID: data.turn !== undefined && data.turn !== null ? String(data.turn) : null,
         eventKey: baseKey, source: sourceOf('assistant/message'),
-      })
-      return out
+      }]
     }
 
     case 'tool/call': {
@@ -238,15 +229,13 @@ export function eventToRecords(event, ctx) {
       const paths = ctx && ctx.root ? artifactPaths(name, args, ctx.cwd) : []
       const before = paths.map((p) => ctx.historical ? { path: p, state: 'unknown' } : snapshot(ctx.root, p))
       if (ctx && ctx.pending && data.callId) ctx.pending.set(data.callId, { paths, before, name, ts })
-      let evidence = null
-      try { if (ctx && ctx.root) evidence = putBlob(ctx.root, raw) } catch (e) { _log('证据写入失败：' + e.message) }
+      const evidence = saveEvidence(ctx?.root, raw)
       const summary = clip(raw.replace(/\s+/g, ' '), 300)
-      out.push({
+      return [{
         who: 'act', ts, text: `我调了 ${name}：${summary}`, tool: name, turn: data.turn ?? null,
         type: event.type, callId: data.callId || null, eventKey: baseKey, evidence,
         source: sourceOf('tool/call'),
-      })
-      return out
+      }]
     }
 
     // 工具结果：**只看它「查到了什么」**，不看它「写了什么」。
@@ -261,47 +250,31 @@ export function eventToRecords(event, ctx) {
       const pending = callId && ctx && ctx.pending ? ctx.pending.get(callId) : null
       if (callId && ctx && ctx.pending) ctx.pending.delete(callId)
       const paths = (pending && pending.paths) || (ctx && ctx.root ? artifactPaths(tool, data.input, ctx.cwd) : [])
-      const files = paths.map((p) => ({
-        path: p,
-        before: (pending && pending.before && pending.before.find((x) => x.path === p)) || { path: p, state: 'unknown' },
-        after: ctx && ctx.root ? snapshot(ctx.root, p) : { path: p, state: 'unknown' },
-      }))
-      let evidence = null
-      try { if (ctx && ctx.root) evidence = putBlob(ctx.root, text || '') } catch (e) { _log('证据写入失败：' + e.message) }
+      const files = snapshotVersions(ctx?.root, paths, pending?.before)
+      const evidence = saveEvidence(ctx?.root, text || '')
       const body = text || '(无输出)'
       let summary
       if (msg.isError) summary = clip(body, 240) + '（报错了）'
       else if (FILE_OPS.has(tool)) summary = `我处理了 ${tool}：结果已存为证据`
       else summary = clip(body.replace(/\s+/g, ' ').trim(), 220)
       if (!summary) return []
-      out.push({
+      const result = {
         who: 'act', ts, text: summary, tool, turn: data.turn ?? null, type: event.type,
         callId, status: msg.isError ? 'error' : 'completed', evidence, files,
         eventKey: baseKey, source: sourceOf('tool/result'),
-      })
-      if (!msg.isError) {
-        for (const file of files) {
-          const { before, after } = file
-          if (before && before.state === 'saved' && after.state === 'saved' && before.sha256 === after.sha256) continue
-          if (after.state !== 'saved' && !(after.state === 'missing' && before && before.state === 'saved')) continue
-          out.push({
-            who: 'act', ts, text: `${after.state === 'missing' ? '删除' : '写入'} ${file.path}；工具 ${tool} 已完成；版本 ${after.sha256 || 'missing'}`,
-            tool, turn: data.turn ?? null, type: 'artifact', artifact: true, path: file.path, versions: file,
-            eventKey: `${baseKey}:artifact:${file.path}`,
-            source: { type: 'tool.observation', callId, toolEventID: baseKey },
-          })
-        }
       }
-      return out
+      return [result, ...artifactRecords(result, {
+        fields: { ts, turn: data.turn ?? null },
+        source: { type: 'tool.observation', callId, toolEventID: baseKey },
+      })]
     }
 
     case 'session/title': {
       if (!data.title) return []
-      out.push({
+      return [{
         who: 'meta', ts, text: `这个对话叫「${data.title}」`, type: event.type,
         eventKey: baseKey, source: sourceOf('session/title'),
-      })
-      return out
+      }]
     }
 
     default:

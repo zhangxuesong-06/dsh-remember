@@ -5,7 +5,7 @@
 //   2. 不返回任何权限决定（PreToolUse 里绝不 allow/deny）。
 //   3. 只在 stdout 输出严格 JSON；没有要注入的东西就什么都不输出。
 import { readFileSync, statSync, writeSync } from 'node:fs'
-import { spawn } from 'node:child_process'
+import { runBackground } from '../lib/background.mjs'
 import { fileURLToPath } from 'node:url'
 import { HOME, STREAM, diag, inScope, loadCfg } from '../lib/config.mjs'
 import { append } from '../lib/journal.mjs'
@@ -50,19 +50,6 @@ function appendAll(records) {
 }
 
 // 维护子进程：校验、接纳基线、快照、保留。默认 12 小时一次，失败只写 diag。
-let maintenanceStarted = false
-function startMaintenance() {
-  if (maintenanceStarted || process.env.ZCODE_DISABLE_MAINTENANCE === '1') return
-  maintenanceStarted = true
-  try {
-    const script = fileURLToPath(new URL('../tools/maintenance.mjs', import.meta.url))
-    const child = spawn(process.execPath, [script, '--due'], { detached: true, stdio: 'ignore', windowsHide: true, env: process.env })
-    child.on('error', (e) => diag('维护进程失败：' + e.message))
-    child.on('exit', (code) => { if (code) diag('维护进程退出：' + code) })
-    child.unref()
-  } catch (e) { diag('维护启动失败：' + (e && e.message)) }
-}
-
 function onSessionStart(f) {
   if (f.source !== 'compact') return
   const state = loadSession(f.sid)
@@ -112,16 +99,13 @@ function firstCaseEvent(f, state) {
 async function caseHint(f, state, text) {
   if (!firstCaseEvent(f, state)) return null
   try {
-    const { buildHint, promptCue, selectCase, verifyCase } = await import('../lib/memory-case-prompt.mjs')
-    const keys = promptCue(text)
-    if (!keys.length || typeof f.hookCwd !== 'string') return null
-    const { caseSource, caseWatermark } = await import('../lib/memory-case-index.mjs')
-    const source = caseSource('zcode', HOME, f.hookCwd)
-    if (!source.project) return null
-    const card = selectCase(source, keys, caseWatermark(source), f)
-    if (!verifyCase(source, card)) return null
+    const { promptCaseLookup } = await import('../lib/memory-case-prompt.mjs')
+    if (typeof f.hookCwd !== 'string') return null
     const read = '用 memory_read（id 填完整 case: 引用）回读'
-    return buildHint(card, 512, '同批用 Read 读取当前测试和实现，并' + read) ?? buildHint(card, 512, read)
+    return promptCaseLookup(text, {
+      adapter: 'zcode', root: HOME, cwd: f.hookCwd, sid: f.sid, turn: f.turn,
+      read, preferred: '同批用 Read 读取当前测试和实现，并' + read,
+    })?.() ?? null
   } catch (e) { diag('案例回查失败：' + e.message); return null }
 }
 
@@ -134,7 +118,7 @@ async function onUserPrompt(f, cfg) {
   const context = await promptBlocks(f, cfg, state, text, hint)
 
   if (cfg.capture !== false) {
-    appendAll(userRecords(f, cfg))
+    appendAll(userRecords(f))
     if (!state.titleWritten) {
       const title = titleRecord(f)
       if (title) { append(title); state.titleWritten = true }
@@ -174,9 +158,10 @@ async function main() {
   const cfg = loadCfg()
   if (cfg.enabled === false) return
   const f = fields(payload)
-  if (process.env.ZCODE_MEMORY_DEBUG === '1') diag(`debug event=${f.event} ws=${f.ws} scope=${inScope(cfg, f.cwd)}`)
+  const scoped = inScope(cfg, f.cwd)
+  if (process.env.ZCODE_MEMORY_DEBUG === '1') diag(`debug event=${f.event} ws=${f.ws} scope=${scoped}`)
 
-  if (!inScope(cfg, f.cwd)) return
+  if (!scoped) return
 
   switch (f.event) {
     case 'SessionStart':
@@ -194,10 +179,8 @@ async function main() {
       break
     }
     case 'PostToolUse':
-      if (cfg.capture !== false) appendAll(postToolRecords(f, cfg))
-      break
     case 'PostToolUseFailure':
-      if (cfg.capture !== false) appendAll(failToolRecords(f))
+      if (cfg.capture !== false) appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f))
       break
     case 'Stop': {
       if (cfg.capture !== false) {
@@ -205,7 +188,8 @@ async function main() {
         if (!recs.length) diag(`stop 空正文：sid=${f.sid || '?'} turn=${f.turn || '?'}（可用 tools/backfill.mjs 回填）`)
         appendAll(recs)
         if (process.env.ZCODE_DISABLE_MAINTENANCE !== '1') {
-          startMaintenance()
+          const script = fileURLToPath(new URL('../tools/maintenance.mjs', import.meta.url))
+          runBackground(process.execPath, [script, '--due'], diag, '维护')
           const { startCaseSync } = await import('../lib/memory-case-index.mjs')
           startCaseSync('zcode', HOME)
         }

@@ -24,12 +24,33 @@
 
 import { readFileSync, appendFileSync, existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { atomicWrite, createIntegrity, putBlob, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } from './mem-evidence.mjs'
-import { buildIndex, appendIndex, promptIndex, indexFresh } from './mem-index.mjs'
-import { compactLimit, compactQuotes, compactRecall, recallFlags, serializeRange } from './mem-recall.mjs'
-import { tokenize } from './tokenize.mjs'
+
+const argv = process.argv.slice(2)
+const canonicalHook = argv.length === 1 && argv[0] === 'hook'
+let hookInput
+if (canonicalHook) {
+  try { hookInput = JSON.parse(readStdin()) } catch {}
+  if (hookInput?.hook_event_name === 'SessionStart') {
+    sessionStart(hookInput)
+    process.exit(0)
+  }
+}
+
+const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memoryText, { runBackground }] = await Promise.all([
+  import('./mem-evidence.mjs'), import('./evidence-files.mjs'), import('./artifact-files.mjs'),
+  import('./ledger-records.mjs'), import('./mem-index.mjs'), import('./mem-recall.mjs'),
+  import('./tokenize.mjs'), import('./memory-text.mjs'), import('./background.mjs'),
+])
+const { atomicWrite, createIntegrity, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } = evidence
+const { collectContent, createPendingStore, pendingKey, stringifyToolPayload, toolCallKey, tryPutEvidence } = evidenceFiles
+const { artifactRecords, snapshotVersions } = artifacts
+const { eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks: readLedgerMarks, speechWindow, tailLines } = records
+const { buildIndex, appendIndex, promptIndex, indexFresh } = index
+const { addPostings, recallFlags } = recall
+const { tokenize } = tokens
+const { episodeItems, episodeSpeech, localClock, localDay } = memoryText
 
 // 库根走 mem-evidence.resolveRoot：hook、CLI、维护进程共用同一个判断。
 const ROOT = resolveRoot()
@@ -38,11 +59,6 @@ const MARKS = join(ROOT, 'marks.jsonl')
 const PENDING = join(ROOT, 'pending.json')
 const CFG_PATH = join(ROOT, 'config.json')
 const DIAG = join(ROOT, 'diag.log')
-const INDEX_CHARS = 1600
-const MEETING_GAP = 2 * 60 * 60 * 1000
-const MAX_TURNS = 14
-const MIN_TURNS = 4
-const MAX_CHARS = 3200
 const integrity = createIntegrity(ROOT, ['stream.jsonl', 'marks.jsonl'])
 const MEMAINT = join(dirname(fileURLToPath(import.meta.url)), 'mem-maintenance.mjs')
 const SELF = fileURLToPath(import.meta.url)
@@ -57,25 +73,13 @@ function maybeIndex() {
       unlinkSync(INDEX_LOCK)
     }
     writeFileSync(INDEX_LOCK, String(process.pid), 'utf8')
-    const child = spawn(process.execPath, [SELF, 'index', 'build'], {
-      detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
-    })
-    child.on('error', (e) => diag('索引进程失败：' + e.message))
-    child.on('exit', (code) => { if (code) diag('索引进程退出：' + code) })
-    child.unref()
+    runBackground(process.execPath, [SELF, 'index', 'build'], diag, '索引')
   } catch (e) { diag('索引启动失败：' + e.message) }
 }
 
 function maybeMaintenance() {
   if (process.env.WORKBUDDY_DISABLE_MAINTENANCE === '1') return
-  try {
-    const child = spawn(process.execPath, [MEMAINT, '--due', '--root', ROOT], {
-      detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
-    })
-    child.on('error', (e) => diag('维护进程失败：' + e.message))
-    child.on('exit', (code) => { if (code) diag('维护进程退出：' + code) })
-    child.unref()
-  } catch (e) { diag('维护启动失败：' + e.message) }
+  runBackground(process.execPath, [MEMAINT, '--due', '--root', ROOT], diag, '维护')
 }
 
 const DEFAULT_CFG = {
@@ -109,73 +113,12 @@ function loadCfg() {
 }
 const cfg = loadCfg()
 
+const recency = { ...cfg.recency, floor: cfg.recency.floor ?? 0 }
+
 // 工作区标签：只取最后一段目录名，够认人就行
 function wsOf(cwd) {
   const s = String(cwd || '').replace(/[\\/]+/g, '\\').replace(/\\+$/, '')
   return (s.split('\\').filter(Boolean).pop() || 'root').slice(0, 40)
-}
-
-function termFreq(text) {
-  const tf = new Map()
-  for (const t of tokenize(text)) tf.set(t, (tf.get(t) || 0) + 1)
-  return tf
-}
-
-function headline(text, max = 30) {
-  let s = String(text || '').replace(/\[图×\d+\]/g, '').replace(/\s+/g, ' ').trim()
-  if (!s) return '（没留下的话）'
-  const pieces = s.split(/[。！？!?\n；;]/).map((x) => x.trim()).filter(Boolean)
-  let pick = pieces.find((x) => x.length >= 8) || pieces[0] || s
-  pick = pick.replace(/^(对了|另外|顺便|那|所以|然后)[，,]?/, '')
-  return pick.length > max ? pick.slice(0, max) + '…' : pick
-}
-
-// ————————————————————— 情绪 / 显著度 —————————————————————
-
-const EMOTION_WORDS = ['哭', '难受', '害怕', '怕', '疼', '累', '崩溃', '对不起', '谢谢', '喜欢', '讨厌',
-  '生气', '委屈', '开心', '高兴', '放心', '担心', '焦虑', '舍不得', '想', '抱',
-  '晚安', '再见', '想你', '爱你', '笨蛋', '滚', '别走']
-const COMMIT_WORDS = ['答应', '约定', '说好', '记住', '别忘了', '别忘', '以后', '永远', '一直',
-  '决定', '定了', '就这么', '不许', '必须', '保证']
-const CLOSING = ['晚安', '明天见', '先这样', '睡了', '拜拜', '先不聊', '下次聊', '先到这', '走了']
-const TRANSITION = ['对了', '换个话题', '说回', '另外', '还有件事', '顺便', '先问', '问个', '插一句']
-
-const countIn = (s, words) => words.reduce((n, w) => n + (s.includes(w) ? 1 : 0), 0)
-
-function emotionScore(text) {
-  const s = String(text || '')
-  if (!s) return 0
-  let n = countIn(s, EMOTION_WORDS)
-  n += Math.min(3, (s.match(/[!！]/g) || []).length) * 0.35
-  n += Math.min(2, (s.match(/[?？]/g) || []).length) * 0.1
-  return Math.min(3, n)
-}
-const commitScore = (t) => Math.min(3, countIn(String(t || ''), COMMIT_WORDS))
-const isClosing = (t) => { const s = String(t || ''); return !!s && s.length <= 40 && CLOSING.some((w) => s.includes(w)) }
-const isTransition = (t) => { const s = String(t || ''); return !!s && s.length <= 60 && TRANSITION.some((w) => s.includes(w)) }
-
-const DOMAIN_RULES = [
-  ['build', /(代码|编译|报错|部署|配置|依赖|函数|接口|调试|安装|仓库|分支|提交|脚本|环境变量|端口|docker|git|npm|pip|python|node|异常|堆栈|skill|hook|插件)/i],
-  ['research', /(论文|文献|实验|假设|思路|研究|验证|综述|方法|结论|对比|基线|复现|数据集|arxiv)/i],
-  ['study', /(复习|背|考试|知识点|搞懂|理解|笔记|练习|题目|错题|记忆曲线|回顾)/i],
-]
-function domainOf(text) {
-  const s = String(text || '')
-  for (const [name, re] of DOMAIN_RULES) if (re.test(s)) return name
-  return 'chat'
-}
-
-function episodeSalience(traces) {
-  let emo = 0, com = 0, n = 0
-  for (const t of traces) {
-    if (t.who === 'he' || t.who === 'me') {
-      n += 1
-      emo += emotionScore(t.text) * (t.who === 'he' ? 1.2 : 0.8)
-      com += commitScore(t.text)
-    }
-  }
-  const emoAvg = n ? emo / n : 0
-  return { emotion: Math.min(1, emoAvg / 3), salience: Math.min(1, emoAvg * 0.35 + com * 0.1 + Math.min(n, 30) / 60), turns: n }
 }
 
 // ————————————————————— 写：只追加 —————————————————————
@@ -195,8 +138,7 @@ function append(cwd, rec) {
   // 来源事件 ID 优先：同一事件重放多少次都只落一条。
   if (rec.eventKey) {
     try {
-      const tail = readFileSync(STREAM, 'utf8').split('\n').filter(Boolean).slice(-2000)
-      for (const ln of tail) {
+      for (const ln of tailLines(STREAM, 2000)) {
         let d
         try { d = JSON.parse(ln) } catch { continue }
         if (d.eventKey === rec.eventKey) return -1
@@ -206,7 +148,7 @@ function append(cwd, rec) {
 
   // 同一个人十分钟内说了两遍一模一样的话不再记；动手不参与去重。
   // 有 eventKey 时不走内容指纹——不同事件说同样的话是两次经历。
-  if (!rec.eventKey && (rec.who === 'he' || rec.who === 'me')) {
+  if (!rec.eventKey && isSpeech(rec.who)) {
     try {
       const tail = readFileSync(STREAM, 'utf8').slice(-24000).split('\n').filter(Boolean).slice(-40)
       const now = Date.now()
@@ -215,30 +157,14 @@ function append(cwd, rec) {
         try { d = JSON.parse(ln) } catch { continue }
         if (d.who !== rec.who || (d.sid || '') !== (rec.sid || '')) continue
         if (String(d.text || '') !== text) continue
-        const win = text.length >= 12 ? 10 * 60 * 1000 : 60 * 1000
-        if (now - (Number(d.ts) || 0) < win) return -1
+        if (now - (Number(d.ts) || 0) < speechWindow(text)) return -1
       }
     } catch {}
   }
 
-  const ts = rec.ts || Date.now()
-  const out = {
-    ts,
-    who: rec.who,
-    ws: rec.ws || wsOf(cwd),
-    ...(isAbsolute(cwd) ? { workspace: cwd } : {}),
-    sid: rec.sid || null,
-    turn: rec.turn ?? null,
-    text,
-    tool: rec.tool || null,
-    type: rec.type || null,
-    ...(text !== String(rec.text || '') ? { coverage: 'sample' } : {}),
-    hash: sha256(text),
-    id: rec.id || sha256(ts + '|' + rec.who + '|' + text).slice(0, 16),
-  }
-  for (const key of ['eventKey', 'messageID', 'turnID', 'source', 'evidence', 'versions', 'files', 'status', 'artifact', 'completion', 'callId', 'path', 'agent', 'expert', 'linked', 'durationMs']) {
-    if (rec[key] !== undefined && rec[key] !== null) out[key] = rec[key]
-  }
+  const out = encodeRecord(rec, text, {
+    workBuddy: { ws: rec.ws || wsOf(cwd), ...(isAbsolute(cwd) && { workspace: cwd }) },
+  })
   try {
     const line = JSON.stringify(out) + '\n'
     appendFileSync(STREAM, line, 'utf8')
@@ -251,22 +177,12 @@ function append(cwd, rec) {
   }
 }
 
-function readMarks() {
-  const out = []
-  try {
-    for (const ln of readFileSync(MARKS, 'utf8').split('\n')) {
-      if (!ln.trim()) continue
-      try { out.push(JSON.parse(ln)) } catch {}
-    }
-  } catch {}
-  return out
-}
+const readMarks = () => readLedgerMarks(MARKS)
 
 function remember(cwd, text, key) {
   try { mkdirSync(ROOT, { recursive: true }) } catch {}
   const body = String(text || '')
-  const rec = { ts: Date.now(), ws: wsOf(cwd), key: key || null, text: body,
-    id: sha256(Date.now() + '|' + (key || '') + '|' + body).slice(0, 16), hash: sha256(body) }
+  const rec = encodeMark(key, body, undefined, wsOf(cwd))
   appendFileSync(MARKS, JSON.stringify(rec) + '\n', 'utf8')
   try { integrity.record('marks.jsonl') } catch (e) { diag('检查点更新失败：' + e.message) }
   return rec
@@ -274,14 +190,9 @@ function remember(cwd, text, key) {
 
 // ————————————————————— 读流、切段 —————————————————————
 
-function openStore({ quotesOnly = false } = {}) {
+async function openStore({ quotesOnly = false, withTerms = !quotesOnly } = {}) {
   let bytes
   try { bytes = readFileSync(STREAM) } catch { return null }
-  const txt = bytes.toString('utf8')
-  const ends = txt.endsWith('\n')
-  const lines = txt.split('\n')
-  if (lines[lines.length - 1] === '') lines.pop()
-  else if (!ends) lines.pop()   // 正在写的半行不算
 
   const docs = []
   const records = []
@@ -289,12 +200,13 @@ function openStore({ quotesOnly = false } = {}) {
   const docLen = []
   let totalLen = 0
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    let rec = null
-    if (line.trim()) { try { rec = JSON.parse(line) } catch {} }
+  const completeBytes = eachLedgerLine(bytes, (rec, i) => {
     if (!quotesOnly) records.push(rec || null)
-    if (!rec) { docs.push(null); docLen.push(1); totalLen += 1; continue }
+    if (!rec) {
+      docs.push(null)
+      if (withTerms) { docLen[i] = 1; totalLen++ }
+      return
+    }
     const d = {
       i,
       ts: Number(rec.ts) || 0,
@@ -307,248 +219,30 @@ function openStore({ quotesOnly = false } = {}) {
       text: String(rec.text || ''),
     }
     docs.push(d)
-    if (quotesOnly) continue
-    let len = 0
-    for (const [term, tf] of termFreq(d.text.slice(0, INDEX_CHARS))) {
-      let arr = postings.get(term)
-      if (!arr) { arr = []; postings.set(term, arr) }
-      arr.push(i, tf)
-      len += tf
-    }
-    docLen[i] = len || 1
-    totalLen += len || 1
-  }
+    if (!withTerms) return
+    docLen[i] = addPostings(postings, i, tokenize(d.text.slice(0, INDEX_CHARS))) || 1
+    totalLen += docLen[i]
+  })
 
   if (quotesOnly) return { docs }
-  const store = { docs, records, postings, docLen, totalLen, marks: readMarks(),
-    bytes: ends ? bytes.length : bytes.lastIndexOf(10) + 1 }
-  store.episodes = episodesOf(store)
-  const byDoc = new Map()
-  for (const e of store.episodes) for (let i = e.from; i <= e.to; i++) byDoc.set(i, e)
-  store.episodeAt = (id) => byDoc.get(id) || null
+  const store = { docs, records, postings, docLen, totalLen, marks: readMarks(), bytes: completeBytes }
+  const { episodeAnnotation, episodeTraces, segmentEpisodes } = await import('./episode-segments.mjs')
+  store.episodes = segmentEpisodes(docs, { includeWorkspace: true }).map((episode, id) => ({
+    ...episode,
+    sid: episode.sid || docs[episode.from]?.sid || null,
+    ws: episode.ws || docs[episode.from]?.ws || null,
+    ...episodeAnnotation(episodeTraces(docs, episode), episode, true),
+    id,
+  }))
+  const byDoc = new Array(docs.length)
+  for (const episode of store.episodes) byDoc.fill(episode, episode.from, episode.to + 1)
+  store.episodeAt = (id) => byDoc[id] || null
   return store
-}
-
-function tracesOf(docs, ep) {
-  const out = []
-  for (let i = ep.from; i <= ep.to; i++) {
-    const d = docs[i]
-    if (!d || (d.who !== 'he' && d.who !== 'me')) continue
-    out.push({ id: i, who: d.who, ts: d.ts, text: d.text })
-  }
-  return out
-}
-
-function annotate(docs, ep) {
-  const traces = tracesOf(docs, ep)
-  const { emotion, salience, turns } = episodeSalience(traces)
-  const good = (s) => String(s || '').replace(/\[图×\d+\]/g, '').replace(/\s+/g, '').length >= 6
-  const firstHe = traces.find((t) => t.who === 'he' && good(t.text))
-  const src = firstHe ? firstHe.text : ((traces.find((t) => good(t.text)) || traces[0] || {}).text || '')
-  const title = headline(src, 30)
-  return {
-    ...ep,
-    sid: ep.sid || (docs[ep.from] && docs[ep.from].sid) || null,
-    ws: ep.ws || (docs[ep.from] && docs[ep.from].ws) || null,
-    title,
-    turns: turns || ep.turns || 0,
-    salience: Math.max(salience || 0, ep.salience || 0),
-    emotion: Math.max(emotion || 0, ep.emotion || 0),
-    domain: domainOf(title + ' ' + src),
-  }
-}
-
-function episodesOf(store) {
-  const docs = store.docs
-  const eps = []
-  let cur = null
-  let prevTs = 0
-  let prevUserToks = null
-  const closeCur = () => { if (cur && cur.turns >= 1) eps.push(cur); cur = null }
-
-  for (let i = 0; i < docs.length; i++) {
-    const d = docs[i]
-    if (!d || (d.who !== 'he' && d.who !== 'me')) continue
-
-    const gap = prevTs ? d.ts - prevTs : 0
-    const newMeeting = prevTs > 0 && gap > MEETING_GAP
-    const newSession = !!(cur && cur.sid && d.sid && cur.sid !== d.sid)
-    const closed = d.who === 'he' && isClosing(d.text)
-    const shift = d.who === 'he' && isTransition(d.text)
-
-    let drift = false
-    const toks = d.who === 'he' && d.text.length >= 2 ? new Set(tokenize(d.text)) : null
-    if (toks && d.text.length >= 8 && prevUserToks && cur && cur.turns >= MIN_TURNS) {
-      let inter = 0
-      for (const t of toks) if (prevUserToks.has(t)) inter += 1
-      if (inter / Math.max(1, Math.min(toks.size, prevUserToks.size)) < 0.05) drift = true
-    }
-    if (toks) prevUserToks = toks
-
-    let cut = false
-    if (!cur) cut = true
-    else if (newSession) cut = true
-    else if (newMeeting) cut = true
-    else if (closed && cur.turns >= 3) cut = true
-    else if (shift && cur.turns >= MIN_TURNS) cut = true
-    else if (drift) cut = true
-    else if (cur.turns >= MAX_TURNS) cut = true
-    else if ((cur.chars || 0) + d.text.length > MAX_CHARS) cut = true
-
-    if (cut) {
-      closeCur()
-      cur = { from: i, to: i, startTs: d.ts, endTs: d.ts, turns: 0, chars: 0, sid: d.sid || null, ws: d.ws || null, newMeeting }
-    }
-    if (!cur.sid && d.sid) cur.sid = d.sid
-    if (!cur.ws && d.ws) cur.ws = d.ws
-    cur.to = i
-    cur.endTs = d.ts
-    cur.turns += 1
-    cur.chars = (cur.chars || 0) + d.text.length
-    prevTs = Math.max(prevTs, d.ts)
-  }
-  closeCur()
-  return eps.map((e, i) => ({ ...annotate(docs, e), id: i }))
-}
-
-// ————————————————————— 检索 —————————————————————
-
-const K1 = 1.25
-const B = 0.72
-
-function recencyOf(ageDays, salience = 0, emotion = 0, p = {}) {
-  const t0 = Math.max(0.01, Number(p.t0 ?? 0.25))
-  const alpha = Math.max(0, Number(p.alpha ?? 0.8))
-  const floor = Math.min(0.95, Math.max(0, Number(p.floor ?? 0)))
-  const a = Math.max(0, Number(ageDays) || 0)
-  const stretch = 1 + 2 * (salience || 0) + 1.5 * (emotion || 0)
-  return floor + (1 - floor) * Math.pow(1 + a / (t0 * stretch), -alpha)
-}
-
-function search(store, query, opts = {}) {
-  const { limit = 8, now = Date.now(), recency = {}, ws = null, includeActs = true } = opts
-  const terms = [...new Set(tokenize(String(query || '')))].slice(0, 48)
-  if (!terms.length) return []
-  const docs = store.docs
-  const N = docs.length || 1
-  const avgdl = store.totalLen / N || 1
-  const scores = new Map()
-
-  for (const t of terms) {
-    const arr = store.postings.get(t)
-    if (!arr) continue
-    const df = arr.length / 2
-    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
-    for (let i = 0; i < arr.length; i += 2) {
-      const id = arr[i]
-      const tf = arr[i + 1]
-      const dl = store.docLen[id] || 1
-      scores.set(id, (scores.get(id) || 0) + idf * ((tf * (K1 + 1)) / (tf + K1 * (1 - B + (B * dl) / avgdl))))
-    }
-  }
-
-  const q = String(query || '')
-  const cands = []
-  for (const [id, bm25] of scores) {
-    const d = docs[id]
-    if (!d || (d.who !== 'he' && d.who !== 'me' && d.who !== 'act')) continue
-    if (!includeActs && d.who === 'act') continue
-    if (ws && !String(d.ws || '').toLowerCase().includes(ws)) continue
-    const ep = store.episodeAt(id)
-    const salience = ep ? ep.salience : 0
-    const emotion = ep ? ep.emotion : 0
-    const ageDays = Math.max(0, (now - (d.ts || now)) / 86400000)
-    const whoBoost = d.who === 'act' ? 0.35 : 1
-    let phrase = 1
-    if (q.length >= 4 && d.text.includes(q.slice(0, Math.min(q.length, 24)))) phrase = 1.5
-    const score = bm25 * recencyOf(ageDays, salience, emotion, recency) * whoBoost * (1 + 0.6 * salience) * (1 + 0.4 * emotion) * phrase
-    if (score < 0.01) continue
-    cands.push({ id, score, ep: ep ? ep.id : null, ts: d.ts, who: d.who })
-  }
-  cands.sort((a, b) => b.score - a.score)
-
-  const perEp = new Map()
-  const picked = []
-  for (const c of cands) {
-    const k = c.ep === null ? 'x' + c.id : 'e' + c.ep
-    const n = perEp.get(k) || 0
-    if (n >= 2) continue
-    perEp.set(k, n + 1)
-    picked.push(c)
-    if (picked.length >= limit) break
-  }
-  return picked
-}
-
-// 预激活：只给「这事你以前碰过」，不给内容
-function prime(store, cue, opts = {}) {
-  const { max = 3, now = Date.now(), excludeSid = null, maxDf = 22, freshMin = 20 } = opts
-  const terms = [...new Set(tokenize(cue))]
-  if (!terms.length) return []
-  if (terms.length < 2) {
-    const arr = store.postings.get(terms[0])
-    if (!arr || arr.length / 2 > maxDf) return []
-  }
-  const N = store.docs.length || 1
-  const acc = new Map()
-  for (const t of terms) {
-    const arr = store.postings.get(t)
-    if (!arr) continue
-    const df = arr.length / 2
-    if (maxDf && df > maxDf) continue
-    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5))
-    for (let i = 0; i < arr.length; i += 2) {
-      const d = store.docs[arr[i]]
-      if (!d || d.who === 'act') continue
-      const ep = store.episodeAt(arr[i])
-      if (!ep) continue
-      const e = acc.get(ep.id) || { score: 0, terms: new Set() }
-      e.score += idf * Math.min(arr[i + 1], 3)
-      e.terms.add(t)
-      acc.set(ep.id, e)
-    }
-  }
-  const need = terms.length >= 3 ? 2 : 1
-  const freshCut = now - freshMin * 60 * 1000
-  const recentIds = new Set([...store.episodes].sort((a, b) => b.endTs - a.endTs).slice(0, 2).map((e) => e.id))
-  const out = []
-  for (const [epId, e] of acc) {
-    if (e.terms.size < need) continue
-    const ep = store.episodes[epId]
-    if (!ep) continue
-    if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
-    if (excludeSid && ep.sid === excludeSid) continue
-    const ageDays = Math.max(0, (now - ep.endTs) / 86400000)
-    out.push({ ep, score: e.score * recencyOf(ageDays, ep.salience, ep.emotion, cfg.recency) * (1 + ep.salience) })
-  }
-  out.sort((a, b) => b.score - a.score)
-  return out.slice(0, max)
-}
-
-// 按字查
-const ZERO = /[\s\u200b-\u200d\ufeff]+/g
-const QUOTE_ANY = /[「」『』“”"'‘’]/g
-const QUOTE_EDGE = /^[「『“"'（(【\[]+|[」』”"'）)】\]]+$/g
-const normTrace = (s, dropQuotes = false) => {
-  let t = String(s || '').replace(ZERO, '')
-  if (dropQuotes) t = t.replace(QUOTE_ANY, '')
-  return t
-}
-
-function probes(raw) {
-  const whole = String(raw || '').trim()
-  const parts = whole.split(/[\n\r]+/).map((s) => s.trim()).filter(Boolean)
-  const out = []
-  for (const c of [whole, ...parts].map((s) => s.replace(QUOTE_EDGE, '').trim())
-    .filter((s) => s.length >= 3).sort((a, b) => b.length - a.length)) {
-    if (!out.some((x) => normTrace(x) === normTrace(c))) out.push(c)
-  }
-  return out.slice(0, 5)
 }
 
 // 派生索引版预激活：FTS 只负责找候选，episode 元数据从 SQLite 读；
 // 索引缺失/出错返回 null，调用方回退到原来的全量 prime。
-function primeFromIndex({ rows, episodes, recent }, opts = {}) {
+function primeFromIndex({ rows, episodes, recent }, recencyOf, opts = {}) {
   const byId = new Map(episodes.map(e => [e.id, e]))
   const recentIds = new Set(recent.map(e => e.id))
   const freshCut = Date.now() - (opts.freshMin || 20) * 60 * 1000
@@ -560,59 +254,18 @@ function primeFromIndex({ rows, episodes, recent }, opts = {}) {
     if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
     if (opts.excludeSid && ep.sid === opts.excludeSid) continue
     const ageDays = Math.max(0, (Date.now() - ep.endTs) / 86400000)
-    const score = (-Number(r.rank || 0)) * recencyOf(ageDays, ep.salience, ep.emotion, cfg.recency) * (1 + (ep.salience || 0))
+    const score = (-Number(r.rank || 0)) * recencyOf(ageDays, ep.salience, ep.emotion, recency) * (1 + (ep.salience || 0))
     const g = groups.get(ep.id)
     if (!g || score > g.score) groups.set(ep.id, { ep, score })
   }
   return [...groups.values()].sort((a, b) => b.score - a.score).slice(0, opts.max || cfg.primeMax)
 }
 
-function traceHits(store, raw, ws = null) {
-  const docs = store.docs
-  const scan = (needle, dropQuotes) => {
-    const q = normTrace(needle, dropQuotes)
-    if (q.length < 3) return []
-    const hits = []
-    for (let i = 0; i < docs.length; i++) {
-      const d = docs[i]
-      if (!d || !d.text) continue
-      if (ws && !String(d.ws || '').toLowerCase().includes(ws)) continue
-      if (!normTrace(d.text, dropQuotes).includes(q)) continue
-      hits.push({ id: i, d })
-    }
-    return hits
-  }
-  let corpus = null
-  const meCorpus = () => {
-    if (corpus === null) corpus = docs.filter((d) => d && d.who === 'me').map((d) => normTrace(d.text)).join('\u0000')
-    return corpus
-  }
-  const looksForwarded = (h) => {
-    if (h.d.who !== 'he') return false
-    const t = normTrace(h.d.text)
-    if (t.length < 120) return false
-    const seg = [0.3, 0.5, 0.7].map((p) => t.slice(Math.floor(t.length * p) - 20, Math.floor(t.length * p) + 20))
-    if (seg.some((x) => !x || x.length < 30)) return false
-    const src = meCorpus()
-    return !!src && seg.every((x) => src.includes(x))
-  }
-  for (const p of probes(raw)) {
-    const hits = scan(p, false)
-    if (hits.length) return { mode: 'exact', used: p, hits: hits.map((h) => ({ ...h, forwarded: looksForwarded(h) })) }
-  }
-  for (const p of probes(raw)) {
-    const hits = scan(p, true)
-    if (hits.length) return { mode: 'loose', used: p, hits: hits.map((h) => ({ ...h, forwarded: looksForwarded(h) })) }
-  }
-  return { mode: null, used: null, hits: [] }
-}
-
 // ————————————————————— 排版 —————————————————————
 
-const pad2 = (n) => String(n).padStart(2, '0')
-const dayOf = (ts) => { const d = new Date(Number(ts) || 0); return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` }
-const mdOf = (ts) => { const d = new Date(Number(ts) || 0); return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}` }
-const clockOf = (ts) => { const d = new Date(Number(ts) || 0); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}` }
+const dayOf = ts => localDay(Number(ts) || 0)
+const mdOf = ts => localDay(Number(ts) || 0, false)
+const clockOf = ts => localClock(Number(ts) || 0)
 const kb = (n) => (n / 1024).toFixed(1) + ' KB'
 const whoName = (w) => (w === 'he' ? '用户' : w === 'me' ? '我' : w === 'act' ? '动作' : '元信息')
 
@@ -624,33 +277,14 @@ function squeeze(s, max = 400) {
 function renderEpisode(store, ep, opts = {}) {
   const budget = opts.maxChars || cfg.recallMaxChars
   const out = []
-  let acts = []
   let used = 0
-  const flushActs = () => {
-    if (!acts.length) return
-    const groups = []
-    for (const n of acts) {
-      const last = groups[groups.length - 1]
-      if (last && last.name === n) last.n += 1
-      else groups.push({ name: n, n: 1 })
-    }
-    out.push(`　（动作：${groups.map((g) => (g.n > 1 ? `${g.name}×${g.n}` : g.name)).join(' → ')}）`)
-    acts = []
-  }
-  for (let i = ep.from; i <= ep.to; i++) {
-    const d = store.docs[i]
-    if (!d) continue
-    if (d.who === 'act') { if (d.type !== 'tool/result') acts.push(d.tool || '动手'); continue }
-    if (d.who !== 'he' && d.who !== 'me') continue
-    flushActs()
-    const raw = String(d.text || '').replace(/\s+$/, '')
-    const body = opts.full || raw.length <= 300 ? raw : raw.slice(0, 210) + '……' + raw.slice(-70)
-    const line = `〔${mdOf(d.ts)} ${clockOf(d.ts)}〕${whoName(d.who)}（行${i}）：${body.replace(/\n+/g, ' / ')}`
+  for (const { id, doc, count, actions } of episodeItems(store.docs, ep)) {
+    if (count) { out.push(`　（动作：${actions}）`); continue }
+    const line = `〔${mdOf(doc.ts)} ${clockOf(doc.ts)}〕${whoName(doc.who)}（行${id}）：${episodeSpeech(doc.text, opts.full)}`
     if (used + line.length > budget) { out.push('……（后面还有，先说到这）'); break }
     out.push(line)
     used += line.length
   }
-  flushActs()
   return out.join('\n\n')
 }
 
@@ -700,8 +334,8 @@ function tailTranscript(path) {
       const c = msg.content
       if (typeof c === 'string' && c.trim()) return c
       if (Array.isArray(c)) {
-        const t = c.filter((x) => x && x.type === 'text' && x.text).map((x) => x.text).join('\n').trim()
-        if (t) return t
+        const { text } = collectContent(c)
+        if (text) return text
       }
     }
   } catch {}
@@ -710,29 +344,19 @@ function tailTranscript(path) {
 
 // ——— 工具证据：hook 每次都是新进程，前后配对必须落盘 ———
 
-function readPending() {
-  try {
-    const raw = readFileSync(PENDING, 'utf8').replace(/^\uFEFF/, '')
-    const o = JSON.parse(raw)
-    return o && typeof o === 'object' ? o : {}
-  } catch { return {} }
-}
+const { read: readPending, write: writePending } = createPendingStore(ROOT, PENDING, atomicWrite,
+  error => diag('写 pending 失败：' + error.message), { legacy: true })
 
-function writePending(value) {
-  try {
-    mkdirSync(ROOT, { recursive: true })
-    // 没等到 PostToolUse 的旧条目最多留 6 小时，别让 pending.json 无限长。
-    const now = Date.now()
-    for (const [k, v] of Object.entries(value)) {
-      if (!v || !v.ts || now - v.ts > 6 * 3600e3) delete value[k]
-    }
-    atomicWrite(PENDING, JSON.stringify(value))
-  } catch (e) { diag('写 pending 失败：' + e.message) }
-}
-
-function toolNameOf(p) { return String(p.tool_name || p.tool || 'tool') }
 function callIdOf(p) { return p.tool_use_id || p.tool_call_id || p.call_id || null }
-function argsOf(p) { return p.tool_input || p.tool_args || {} }
+
+function toolFields(p, sid, captureInput = false) {
+  const name = String(p.tool_name || p.tool || 'tool')
+  const args = p.tool_input || p.tool_args || {}
+  const callId = callIdOf(p)
+  const raw = captureInput ? stringifyToolPayload(args) : null
+  const keyId = toolCallKey(name, raw ?? args, callId)
+  return { name, args, raw, callId, keyId, key: pendingKey(sid, keyId), meta: metaFrom(p, args, name) }
+}
 
 // ——— 工具归类 ———
 // 轻工具（读、查、列目录、待办）的结果只留摘要和小样本，不把整份文件写进证据；
@@ -748,12 +372,7 @@ const AGENT_TOOL = /^(task|agent|subagent|dispatch_agent|dispatchagent|task_agen
 const normTool = (name) => String(name || '').split(/[.:]/).pop().toLowerCase()
 const isLightTool = (name) => LIGHT_TOOLS.has(normTool(name))
 const isAgentTool = (name) => AGENT_TOOL.test(normTool(name))
-const safeText = (v, max = 0) => {
-  let s = ''
-  try { s = typeof v === 'string' ? v : JSON.stringify(v) } catch { s = String(v ?? '') }
-  return max > 0 ? s.slice(0, max) : s
-}
-const toolKey = (name, args, callId) => callId || sha256(name + '\0' + safeText(args)).slice(0, 16)
+const saveEvidence = (body, label = '证据') => tryPutEvidence(ROOT, body, error => diag(`${label}写入失败：${error.message}`))
 
 // 子智能体 / 专家信息：hook 负载和工具入参两处都可能有，谁都别漏。
 // 注意 harness 的负载里常带 agent_type=cli（会话本身的运行方式），那不是子智能体，
@@ -805,20 +424,13 @@ function agentLabel(agent) {
 }
 
 function recordToolCall(p, cwd, sid) {
-  const name = toolNameOf(p)
-  const callId = callIdOf(p)
-  const args = argsOf(p)
-  const meta = metaFrom(p, args, name)
-  const raw = safeText(args)
-  const keyId = toolKey(name, raw, callId)
+  const { name, args, raw, callId, keyId, key, meta } = toolFields(p, sid, true)
   const paths = artifactPaths(name, args, cwd)
   const before = paths.map((fp) => snapshot(ROOT, fp))
-  const key = `${sid || ''}|${keyId}`
   const pending = readPending()
   pending[key] = { paths, before, name, agent: meta.agent, expert: meta.expert, ts: Date.now() }
   writePending(pending)
-  let evidence = null
-  try { evidence = putBlob(ROOT, raw) } catch (e) { diag('证据写入失败：' + e.message) }
+  const evidence = saveEvidence(raw)
   append(cwd, {
     who: 'act', sid, text: `我调了 ${name}：${squeeze(raw, isLightTool(name) ? 160 : 300)}`, tool: name, type: 'tool/call',
     callId, eventKey: `tool:${sid || ''}:${keyId}:call`, evidence,
@@ -832,10 +444,7 @@ function recordToolCall(p, cwd, sid) {
     const label = agentLabel(meta.agent)
     const desc = (meta.agent && meta.agent.description) || ''
     const promptText = meta.prompt || ''
-    let promptBlob = null
-    if (promptText) {
-      try { promptBlob = putBlob(ROOT, promptText) } catch (e) { diag('子智能体提示写入失败：' + e.message) }
-    }
+    const promptBlob = promptText && saveEvidence(promptText, '子智能体提示')
     append(cwd, {
       who: 'act', sid, type: 'agent/start', tool: name, callId,
       agent: meta.agent || { type: null, name: null, id: null, description: null },
@@ -862,34 +471,22 @@ function appendExpertRef(cwd, sid, expert, toolName, keyId, note = '') {
 }
 
 function recordToolResult(p, cwd, sid) {
-  const name = toolNameOf(p)
-  const callId = callIdOf(p)
-  const args = argsOf(p)
-  const meta = metaFrom(p, args, name)
-  const keyId = toolKey(name, args, callId)
-  const key = `${sid || ''}|${keyId}`
+  const { name, args, callId, keyId, key, meta } = toolFields(p, sid)
   const pending = readPending()
   const entry = pending[key]
   const agent = meta.agent || entry?.agent
   const expert = meta.expert || entry?.expert
   const response = p.tool_response !== undefined ? p.tool_response
     : p.tool_result !== undefined ? p.tool_result : (p.error !== undefined ? p.error : '')
-  const text = safeText(response)
+  const text = stringifyToolPayload(response)
   const isError = !!(p.is_error || p.error || (response && typeof response === 'object' && response.is_error))
   const paths = (entry && entry.paths) || artifactPaths(name, args, cwd)
-  const files = paths.map((fp) => ({
-    path: fp,
-    before: (entry && entry.before && entry.before.find((x) => x.path === fp)) || { path: fp, state: 'unknown' },
-    after: snapshot(ROOT, fp),
-  }))
+  const files = snapshotVersions(ROOT, paths, entry?.before)
   // 轻工具的大结果不落全文，只留摘要；出错一律留全文，否则查不了原因。
   const size = Buffer.byteLength(text || '', 'utf8')
   const light = isLightTool(name)
   const keepBlob = !!text && (!light || isError || size <= LIGHT_BLOB_MAX || isAgentTool(name))
-  let evidence = null
-  if (keepBlob) {
-    try { evidence = putBlob(ROOT, text) } catch (e) { diag('证据写入失败：' + e.message) }
-  }
+  const evidence = keepBlob ? saveEvidence(text) : null
   const flat = String(text || '').replace(/\s+/g, ' ').trim()
   const summary = isError ? squeeze(text, 240) + '（报错了）'
     : /^(write|edit|patch|multiedit|multi_edit|apply_patch|ops_replace)$/i.test(name) ? `我处理了 ${name}：结果已存为证据`
@@ -922,24 +519,16 @@ function recordToolResult(p, cwd, sid) {
 }
 
 function projectArtifacts(cwd, result, existingKeys = null) {
-  if (!result.eventKey || result.status === 'error' || !Array.isArray(result.files)) return 0
-  const prefix = result.eventKey.replace(/:result$/, '')
+  if (!result.eventKey) return 0
   let added = 0
-  for (const file of result.files) {
-    const key = `${prefix}:artifact:${file.path}`
-    if (existingKeys?.has(key) || existingKeys?.has(`${result.eventKey}:artifact:${file.path}`)) continue
-    const before = file.before || { state: 'unknown' }
-    const after = file.after || { state: 'unknown' }
-    if (before.state === 'saved' && after.state === 'saved' && before.sha256 === after.sha256) continue
-    if (after.state !== 'saved' && !(after.state === 'missing' && before.state === 'saved')) continue
-    const saved = append(cwd, {
-      who: 'act', sid: result.sid, ws: result.ws, text: `${after.state === 'missing' ? '删除' : '写入'} ${file.path}；工具 ${result.tool} 已完成；版本 ${after.sha256 || 'missing'}`,
-      tool: result.tool, type: 'artifact', artifact: true, path: file.path, versions: file,
-      eventKey: key, source: { type: 'hook.observation', callId: result.callId, ...(existingKeys ? { replayed: true } : {}) },
-    })
-    if (saved === 0) {
-      added += 1
-      existingKeys?.add(key)
+  for (const record of artifactRecords(result, {
+    eventPrefix: result.eventKey.replace(/:result$/, ''), fields: { sid: result.sid, ws: result.ws },
+    source: { type: 'hook.observation', callId: result.callId, ...(existingKeys && { replayed: true }) },
+  })) {
+    if (existingKeys?.has(record.eventKey) || existingKeys?.has(`${result.eventKey}:artifact:${record.path}`)) continue
+    if (append(cwd, record) === 0) {
+      added++
+      existingKeys?.add(record.eventKey)
     }
   }
   return added
@@ -957,20 +546,34 @@ function writeOut(obj) {
   try { process.stdout.write(JSON.stringify(obj)) } catch {}
 }
 
-async function runHook() {
-  const raw = readStdin()
-  let p = {}
-  try { p = JSON.parse(raw) } catch { diag('hook 输入不是 JSON'); return }
+function sessionStart(payload) {
+  if (payload.source === 'compact') writeOut({ hookSpecificOutput: { hookEventName: 'SessionStart',
+    additionalContext: '【记忆】更早的上下文已压缩。需要旧决定或原话时，用 recall 或 trace 回查。' } })
+}
+
+function assistantText(payload, fallback) {
+  return String(payload.last_assistant_message || fallback || '').trim()
+    || (payload.transcript_path ? tailTranscript(payload.transcript_path) : '')
+}
+
+function recordSpeech(cwd, sid, text, { turn_id: turnID }, role, messageID) {
+  const user = role === 'user'
+  append(cwd, {
+    who: user ? 'he' : 'me', sid, text, type: `${role}/message`, messageID, turnID,
+    eventKey: messageID ? `${role}:${sid || ''}:${messageID}` : null,
+    source: { type: user ? 'hook.user_prompt' : 'hook.stop', messageID },
+  })
+}
+
+async function runHook(p) {
+  if (!canonicalHook) try { p = JSON.parse(readStdin()) } catch {}
+  if (p === undefined) { diag('hook 输入不是 JSON'); return }
   const ev = p.hook_event_name || ''
   const cwd = p.cwd || process.env.CODEBUDDY_PROJECT_DIR || process.cwd()
   const sid = p.session_id || null
 
   if (ev === 'SessionStart') {
-    if (p.source === 'compact') {
-      writeOut({ hookSpecificOutput: { hookEventName: ev,
-        additionalContext: '【记忆】更早的上下文已压缩。需要旧决定或原话时，用 recall 或 trace 回查。' } })
-      return
-    }
+    sessionStart(p)
     return
   }
 
@@ -981,24 +584,20 @@ async function runHook() {
     if (!tokenize(prompt).length) return
     let block = ''
     try {
+      const { priming, recencyOf } = await import('./retrieve.mjs')
       const indexed = promptIndex(ROOT, prompt, tokenize, sid, cfg.arrivalEpisodes)
-      const store = indexed ? null : openStore()
+      const store = indexed ? null : await openStore()
       let opening = indexed?.arrival
       if (opening) opening.marks = readMarks()
       if (!indexed && sid && !store?.docs.some(row => row?.sid === sid && row.who === 'he')) {
         opening = store || { episodes: [], marks: readMarks() }
       }
       const opts = { max: cfg.primeMax, excludeSid: sid, freshMin: cfg.primeFreshMin }
-      const hits = indexed ? primeFromIndex(indexed, opts)
-        : store ? prime(store, prompt, { ...opts, maxDf: cfg.primeMaxDf }) : []
+      const hits = indexed ? primeFromIndex(indexed, recencyOf, opts)
+        : store ? priming(store, prompt, { ...opts, maxDf: cfg.primeMaxDf, recency }) : []
       block = [opening && arriveBlock(opening), primeBlock(hits)].filter(Boolean).join('\n\n')
     } catch (error) { diag('醒来或预激活失败：' + error.message) }
-    const messageID = p.message_id || p.prompt_id || null
-    append(cwd, {
-      who: 'he', sid, text: prompt, type: 'user/message', messageID, turnID: p.turn_id,
-      eventKey: messageID ? `user:${sid || ''}:${messageID}` : null,
-      source: { type: 'hook.user_prompt', messageID },
-    })
+    recordSpeech(cwd, sid, prompt, p, 'user', p.message_id || p.prompt_id || null)
     if (block) writeOut({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } })
     return
   }
@@ -1016,14 +615,10 @@ async function runHook() {
   // 子会话收尾（harness 若发这个事件就给一份更完整的报告；不发也不影响上面那条 agent/end）
   if (ev === 'SubagentStop') {
     const meta = metaFrom(p, {}, 'Task')
-    let text = String(p.last_assistant_message || p.result || '').trim()
-    if (!text && p.transcript_path) text = tailTranscript(p.transcript_path)
+    const text = assistantText(p, p.result)
     if (!text && !meta.agent) return
     const callId = callIdOf(p)
-    let evidence = null
-    if (text) {
-      try { evidence = putBlob(ROOT, text) } catch (e) { diag('子智能体报告写入失败：' + e.message) }
-    }
+    const evidence = text ? saveEvidence(text, '子智能体报告') : null
     append(cwd, {
       who: 'act', sid, type: 'agent/report', tool: 'Task', callId,
       agent: meta.agent, status: p.is_error ? 'error' : 'completed', evidence,
@@ -1035,15 +630,9 @@ async function runHook() {
   }
 
   if (ev === 'Stop') {
-    let text = String(p.last_assistant_message || '').trim()
-    if (!text && p.transcript_path) text = tailTranscript(p.transcript_path)
+    const text = assistantText(p)
     if (!text) return
-    const messageID = p.message_id || p.assistant_message_id || null
-    append(cwd, {
-      who: 'me', sid, text, type: 'assistant/message', messageID, turnID: p.turn_id,
-      eventKey: messageID ? `assistant:${sid || ''}:${messageID}` : null,
-      source: { type: 'hook.stop', messageID },
-    })
+    recordSpeech(cwd, sid, text, p, 'assistant', p.message_id || p.assistant_message_id || null)
     if (process.env.WORKBUDDY_DISABLE_MAINTENANCE !== '1') {
       maybeIndex()
       maybeMaintenance()
@@ -1056,7 +645,6 @@ async function runHook() {
 
 // ————————————————————— CLI —————————————————————
 
-const argv = process.argv.slice(2)
 if (argv[0] === 'methods') {
   const { publishedMethodCommand } = await import('./memory-method-recall.mjs')
   console.log(JSON.stringify(publishedMethodCommand(argv.slice(1), { cwd: process.cwd() })))
@@ -1075,17 +663,13 @@ for (let i = 0; i < argv.length; i++) {
 
 const [cmd, ...args] = rest
 if (cmd === 'hook') {
-  try { await runHook() } catch (e) { diag('hook 异常：' + (e && e.stack ? e.stack : e)) }
+  try { await runHook(hookInput) } catch (e) { diag('hook 异常：' + (e && e.stack ? e.stack : e)) }
   process.exit(0)
 }
 const here = process.cwd()
 const { caseSource } = await import('./memory-case-index.mjs')
-const { caseCommand, refreshCaseResult } = await import('./memory-case-tools.mjs')
-const caseOutput = await caseCommand(caseSource('workbuddy', ROOT, here), cmd, args, refreshCaseResult)
-if (caseOutput !== null) {
-  console.log(caseOutput)
-  process.exit(process.exitCode || 0)
-}
+const { caseCommand, printCaseCommand, refreshCaseResult } = await import('./memory-case-tools.mjs')
+printCaseCommand(await caseCommand(() => caseSource('workbuddy', ROOT, here), cmd, args, refreshCaseResult))
 const quoteFlags = cmd === 'recall' ? recallFlags(args) : null
 const quotesOnly = !flags.full && (quoteFlags?.compact || quoteFlags?.passages)
 
@@ -1128,7 +712,7 @@ if (cmd === 'maintenance') {
 }
 
 if (cmd === 'index') {
-  const store = openStore()
+  const store = await openStore({ withTerms: false })
   if (!store) { console.log('（没有记忆流，先聊几句再建索引）'); process.exit(0) }
   const r = buildIndex(ROOT, store, tokenize)
   try { if (existsSync(INDEX_LOCK)) unlinkSync(INDEX_LOCK) } catch {}
@@ -1144,7 +728,10 @@ if (cmd === 'remember') {
   process.exit(0)
 }
 
-const store = openStore({ quotesOnly: quotesOnly && quoteFlags.passages })
+const store = await openStore({
+  quotesOnly: quotesOnly && quoteFlags.passages,
+  withTerms: cmd === 'stats' || cmd === 'prime' || (cmd === 'recall' && !(quotesOnly && quoteFlags.passages)),
+})
 if (!store) {
   if (quotesOnly) { console.log('[]'); process.exit(0) }
   console.log(`还没有记忆：${STREAM}\n（hook 生效后，第一句话开始就会自己落盘）`)
@@ -1153,6 +740,7 @@ if (!store) {
 
 // 工作区过滤
 const keep = (d) => !flags.ws || String(d.ws || '').toLowerCase().includes(flags.ws)
+const workspaceFilter = flags.ws ? keep : undefined
 const filteredEps = () => (flags.ws ? store.episodes.filter((e) => String(e.ws || '').toLowerCase().includes(flags.ws)) : store.episodes)
 
 function ledgerHealth() {
@@ -1182,13 +770,9 @@ switch (cmd) {
     break
   }
 
-  case 'verify': {
-    const h = ledgerHealth()
-    console.log(`ledger=${h.status} · 记录 ${store.records.length} · 证据 ${h.blobs} · 老记录无指纹 ${h.noHash} · 异常 ${h.problems.length}`)
-    for (const p of h.problems.slice(0, 10)) console.log(JSON.stringify(p))
-    if (h.status !== 'OK') process.exitCode = 1
+  case 'verify':
+    (await import('./cli-read.mjs')).printVerification(ledgerHealth(), store.records.length)
     break
-  }
 
   case 'health': {
     const h = ledgerHealth()
@@ -1207,29 +791,18 @@ switch (cmd) {
     break
   }
 
-  case 'sync': {
-    const v = integrity.sync()
-    console.log(`已接纳：ledger=${v.status} · 记录 ${store.records.length}`)
+  case 'sync':
+    (await import('./cli-read.mjs')).printSync(integrity.sync(), store.records.length)
     break
-  }
 
-  case 'replay': {
-    console.log(`重建 ${replayArtifacts(store)} 条产物索引（重复执行不会重复写）`)
+  case 'replay':
+    (await import('./cli-read.mjs')).printReplay(replayArtifacts(store))
     break
-  }
 
   case 'show': {
-    const ref = String(args[0] || '').replace(/^#/, '')
-    if (!ref) { console.log('要给行号、记录 ID 或 64 位证据哈希'); break }
-    if (/^[a-f0-9]{64}$/.test(ref)) {
-      try { console.log(readBlob(ROOT, ref).toString('utf8')) } catch (e) { console.log('（证据读不出来：' + e.message + '）') }
-      break
-    }
-    const rec = /^\d+$/.test(ref) ? store.records[Number(ref)] : store.records.find((r) => r && r.id === ref)
-    if (!rec) { console.log('（没有这条记录）'); break }
-    if (args[1] === '--range') { console.log(serializeRange(rec, ref, args[2])); break }
-    console.log(JSON.stringify({ ...rec, text: undefined }, null, 2))
-    console.log(String(rec.text || ''))
+    const { printLedgerRecord } = await import('./cli-read.mjs')
+    const readRecord = ref => /^\d+$/.test(ref) ? store.records[Number(ref)] : store.records.find(row => row?.id === ref)
+    printLedgerRecord(args, readRecord, ref => readBlob(ROOT, ref))
     break
   }
 
@@ -1263,14 +836,8 @@ switch (cmd) {
     if (!arg) { console.log('要给一句话、#段号 或日期'); break }
 
     if (quotesOnly) {
-      const output = { tokenize, n: flags.limit, refOf: (row) => String(row.i) }
-      if (quoteFlags.passages) {
-        const records = store.docs.filter((doc) => doc && doc.who !== 'act' && doc.text.trim() && keep(doc))
-        console.log(compactRecall(records, arg, { ...output, passages: true }))
-      } else {
-        const hits = search(store, arg, { limit: compactLimit(flags.limit), recency: cfg.recency, ws: flags.ws, includeActs: false })
-        console.log(compactQuotes(hits.map(({ id }) => store.docs[id]), arg, output))
-      }
+      const { retrieveQuotes } = await import('./retrieve.mjs')
+      console.log(retrieveQuotes(store, arg, { passages: quoteFlags.passages, n: flags.limit, filter: workspaceFilter, recency }))
       break
     }
 
@@ -1284,8 +851,9 @@ switch (cmd) {
       break
     }
 
-    if (/^\d{4}-\d{2}-\d{2}$/.test(arg)) {
-      const hit = filteredEps().filter((e) => dayOf(e.startTs) === arg || dayOf(e.endTs) === arg)
+    const { episodeOnDay, isDateQuery } = await import('./cli-read.mjs')
+    if (isDateQuery(arg)) {
+      const hit = filteredEps().filter(episode => episodeOnDay(episode, arg, dayOf))
       if (!hit.length) { console.log(`（${arg} 那天没有记录）`); break }
       for (const ep of hit.slice(0, 3)) {
         console.log(`#${ep.id} ${dayOf(ep.startTs)} ${clockOf(ep.startTs)} · 显著 ${ep.salience.toFixed(2)} · ${ep.title}`)
@@ -1295,7 +863,8 @@ switch (cmd) {
       break
     }
 
-    const hits = search(store, arg, { limit: flags.limit || 8, recency: cfg.recency, ws: flags.ws })
+    const { search } = await import('./retrieve.mjs')
+    const hits = search(store, arg, { limit: flags.limit || 8, recency, filter: workspaceFilter })
     if (!hits.length) { console.log('（想不起来：库里没有字面对得上的）'); break }
 
     const groups = new Map()
@@ -1319,7 +888,7 @@ switch (cmd) {
         console.log('  ' + body)
       }
       if (ep) {
-        const total = tracesOf(store.docs, ep).length
+        const total = ep.turns
         const shown = g.filter((h) => store.docs[h.id] && store.docs[h.id].who !== 'act').length
         if (total > shown) console.log(`  （这段共 ${total} 句原话，还有 ${total - shown} 句没展开：recall #${ep.id}）`)
       }
@@ -1330,8 +899,9 @@ switch (cmd) {
   case 'trace': {
     const arg = args.join(' ').trim()
     if (!arg) { console.log('要给一句话'); break }
+    const { normTrace, traceHits } = await import('./retrieve.mjs')
     if (normTrace(arg).length < 3) { console.log('按字查至少要 3 个字（两字的词没有区分度）'); break }
-    const r = traceHits(store, arg, flags.ws)
+    const r = traceHits(store, arg, workspaceFilter, null)
     if (!r.mode) {
       console.log(`按字没查到「${arg}」——库里一字不差地没有这句。\n（要意思相近用 recall。）`)
       break
@@ -1358,18 +928,15 @@ switch (cmd) {
 
   case 'prime': {
     const arg = args.join(' ').trim()
-    console.log(primeBlock(prime(store, arg, { max: cfg.primeMax, maxDf: cfg.primeMaxDf })) || '（没有浮上来的）')
+    const { priming } = await import('./retrieve.mjs')
+    console.log(primeBlock(priming(store, arg, { max: cfg.primeMax, maxDf: cfg.primeMaxDf, recency })) || '（没有浮上来的）')
     break
   }
 
   case 'dump': {
-    const n = Number(args[0]) || flags.limit || 15
-    const docs = store.docs
-    for (let i = Math.max(0, docs.length - n); i < docs.length; i++) {
-      const d = docs[i]
-      if (!d) continue
-      console.log(`${String(i).padStart(4)} ${dayOf(d.ts)} ${clockOf(d.ts)} ${String(d.who || '-').padEnd(4)} ${d.ws ? '〔' + d.ws + '〕' : ''}${squeeze(d.text, 130)}`)
-    }
+    const { printRecentDocuments } = await import('./cli-read.mjs')
+    printRecentDocuments(store.docs, Number(args[0]) || flags.limit || 15, (id, d) =>
+      `${id} ${dayOf(d.ts)} ${clockOf(d.ts)} ${String(d.who || '-').padEnd(4)} ${d.ws ? '〔' + d.ws + '〕' : ''}${squeeze(d.text, 130)}`)
     break
   }
 

@@ -3,7 +3,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
-const shared = ['assemble', 'evidence-files', 'mem-recall', 'memory-cards', 'memory-case-index', 'memory-case-prompt', 'memory-case-tools', 'memory-method-recall', 'memory-method-tools', 'memory-text', 'retrieve', 'signal', 'tokenize']
+const shared = ['assemble', 'background', 'config-files', 'episode-segments', 'evidence-files', 'ledger-base', 'ledger-records', 'maintenance-files', 'mem-recall', 'memory-cards', 'memory-case-index', 'memory-case-prompt', 'memory-case-tools', 'memory-method-recall', 'memory-method-tools', 'memory-text', 'retrieve', 'signal', 'tokenize']
   .map((name) => `lib/${name}.mjs`)
 
 // Build beside the installed package so a failed copy leaves the previous version usable.
@@ -41,6 +41,21 @@ export function replacePackage(destination, populate) {
   }
 }
 
+export function copyPackageFiles(staging, repo, files, onCopy) {
+  const directories = new Set()
+  for (const file of files) {
+    const [source, target] = Array.isArray(file) ? file : [file, file]
+    const destination = path.join(staging, target)
+    const dir = path.dirname(destination)
+    if (!directories.has(dir)) {
+      fs.mkdirSync(dir, { recursive: true })
+      directories.add(dir)
+    }
+    fs.copyFileSync(path.join(repo, source), destination)
+    onCopy?.(destination)
+  }
+}
+
 export function buildPackage(adapter, destination) {
   if (adapter !== 'dsh' && adapter !== 'zcode') throw new Error(`Unknown package: ${adapter}`)
   const src = path.join(repo, `${adapter}-memory`)
@@ -54,17 +69,16 @@ export function buildPackage(adapter, destination) {
       throw new Error(`Package output would replace an unrelated directory: ${target}`)
     }
   }
-  replacePackage(destination, (staging) => {
-    for (const file of ['package.json', ...manifest.files]) {
-      if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(file) || file.split('/').some((part) => part === '..')) {
-        throw new Error(`Expected an explicit package file: ${file}`)
-      }
-      const canonical = adapter === 'zcode' && shared.includes(file) ? path.join(repo, 'dsh-memory') : src
-      const target = path.join(staging, file)
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      fs.copyFileSync(path.join(canonical, file), target)
+  const files = ['package.json', ...manifest.files].map(file => {
+    if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(file) || file.split('/').some(part => part === '..')) {
+      throw new Error(`Expected an explicit package file: ${file}`)
     }
+    if (file === 'lib/artifact-files.mjs') return ['tools/mem-artifacts.mjs', file]
+    if (file === 'lib/mem-journal-files.mjs') return ['tools/mem-journal-files.mjs', file]
+    const canonical = adapter === 'zcode' && shared.includes(file) ? 'dsh' : adapter
+    return [`${canonical}-memory/${file}`, file]
   })
+  replacePackage(destination, staging => copyPackageFiles(staging, repo, files))
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

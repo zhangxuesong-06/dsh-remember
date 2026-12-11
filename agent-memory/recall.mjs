@@ -6,9 +6,8 @@ import { codexRoot, readStream, streams } from './repo.mjs'
 import { caseSource } from '../dsh-memory/lib/memory-case-index.mjs'
 import { caseCommand } from '../dsh-memory/lib/memory-case-tools.mjs'
 import { caseRegistry, publishedMethodCommand, resolveCaseAlias } from '../dsh-memory/lib/memory-method-recall.mjs'
-import { QUOTE_SIZE, compactLimit, compactQuotes, createTextSearch, quoteFor as quote, serializeRange, speakerOf } from '../tools/mem-recall.mjs'
+import { QUOTE_SIZE, compactLimit, compactQuotes, createTextSearch, parseSince, quoteFor as quote, serializeRange, speakerOf } from '../tools/mem-recall.mjs'
 
-const DAY = 864e5
 export const LONG_TEXT_RANK = Object.freeze({ b: 0.45 })
 
 const KIND = {
@@ -22,18 +21,13 @@ const KIND = {
 const KIND_WEIGHT = { message: 1, note: 1, decision: 1, finding: 1, todo: 1, data: 1, artifact: 0.85, episode: 0.55, tool: 0.35 }
 const WHO_WEIGHT = { meta: 0.4 }
 
-function listStores() {
-  const { layout, list } = streams()
-  return { list, dshRoot: layout.dsh }
-}
-
-function normalize(source, workspace, line, raw) {
+function normalize({ source, workspace, path }, line, raw) {
   const type = String(raw.type || '')
   const who = speakerOf(raw.who)
   const kind = source === 'opencode' ? String(raw.kind || 'message') : (KIND[type] || type || 'message')
   return {
     source,
-    store: '',
+    store: path,
     workspace: workspace || raw.ws || '',
     line,
     id: raw.id || null,
@@ -54,13 +48,14 @@ function normalize(source, workspace, line, raw) {
 export function loadAll({ withTools = false, withProvenance = false } = {}) {
   const records = []
   const bySource = new Map()
-  const { list, dshRoot } = listStores()
+  const { layout, list } = streams()
+  const order = ['opencode', 'dsh', 'workbuddy', 'zcode', 'codex']
   for (const entry of list) {
     let s = bySource.get(entry.source)
     if (!s) {
       s = {
         source: entry.source,
-        path: entry.source === 'dsh' ? dshRoot : entry.path,
+        path: entry.source === 'dsh' ? layout.dsh : entry.path,
         exists: false, read: 0, records: 0, tools: 0, included: 0, skipped: 0, workspaces: 0, lastTs: 0,
       }
       bySource.set(entry.source, s)
@@ -72,8 +67,7 @@ export function loadAll({ withTools = false, withProvenance = false } = {}) {
     s.skipped += skipped
     s.workspaces += 1
     entries.forEach(({ row, line }) => {
-      const rec = normalize(entry.source, entry.workspace, line, row)
-      rec.store = entry.path
+      const rec = normalize(entry, line, row)
       if (withProvenance && entry.source === 'opencode') {
         rec.seq = Number.isSafeInteger(row.seq) ? row.seq : null
         if (rec.kind === 'episode' && row.source?.type === 'derived.observation') {
@@ -90,9 +84,7 @@ export function loadAll({ withTools = false, withProvenance = false } = {}) {
       if (rec.ts > s.lastTs) s.lastTs = rec.ts
     })
   }
-  const order = { opencode: 0, dsh: 1, workbuddy: 2, zcode: 3, codex: 4 }
-  const stores = [...bySource.values()].sort((a, b) => order[a.source] - order[b.source])
-  return { records, stores }
+  return { records, stores: order.map(source => bySource.get(source)) }
 }
 
 export function sources() {
@@ -148,9 +140,15 @@ export function trace(text, opts = {}) {
 
 export function readAt(source, line, workspace = null) {
   const num = Number(line)
-  if (!Number.isFinite(num)) return null
-  const { records } = loadAll({ withTools: true })
-  return records.find((r) => r.source === source && r.line === num && (!workspace || r.workspace === workspace)) || null
+  if (!Number.isSafeInteger(num) || num < 1) return null
+  for (const entry of streams().list) {
+    if (entry.source !== source || (workspace && entry.workspace && entry.workspace !== workspace)) continue
+    const item = readStream(entry.path).entries.find(candidate => candidate.line === num)
+    if (!item) continue
+    const record = normalize(entry, num, item.row)
+    if (record.text.trim() && (!workspace || record.workspace === workspace)) return record
+  }
+  return null
 }
 
 export function refOf(rec) {
@@ -181,17 +179,6 @@ function excerpt(text, max = 90) {
 }
 
 // —— CLI ——
-function parseSince(v) {
-  if (!v) return null
-  const m = /^(\d+)([dhm])$/.exec(v)
-  if (m) {
-    const unit = m[2] === 'd' ? DAY : m[2] === 'h' ? 3600e3 : 60e3
-    return Date.now() - Number(m[1]) * unit
-  }
-  const t = Date.parse(v)
-  return Number.isFinite(t) ? t : null
-}
-
 function flags(args, command) {
   const o = { n: 8, source: null, since: null, ws: null, withTools: false, json: false, rest: [] }
   for (let i = 0; i < args.length; i++) {
@@ -301,16 +288,16 @@ export { resolveCaseAlias }
 function casesCLI([command, ...args]) {
   const querying = command === 'recall' && args.includes('--cases')
   const reading = command === 'show' && args[0]?.startsWith('case:')
-  if (!querying && !reading) return caseCommand(caseSource('codex', codexRoot()), command, [])
+  if (!querying && !reading) return caseCommand(() => caseSource('codex', codexRoot()), command, [])
   const pos = args.indexOf('--source')
-  if (pos < 0) return caseCommand(caseSource('codex', codexRoot(), process.cwd()), command, args)
+  if (pos < 0) return caseCommand(() => caseSource('codex', codexRoot(), process.cwd()), command, args)
   const alias = args[pos + 1]
   const config = caseRegistry()
   const entry = Object.hasOwn(config, alias) && config[alias]
   const source = entry?.methods !== true && resolveCaseAlias(entry, process.cwd())
   if (!source) return JSON.stringify({ state: 'denied' })
   args.splice(pos, 2)
-  return caseCommand(source, command, args)
+  return caseCommand(() => source, command, args)
 }
 
 const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href

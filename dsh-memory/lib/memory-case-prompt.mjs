@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { caseRef, digest, key } from './memory-cards.mjs'
-import { readEvidence, searchCases } from './memory-case-index.mjs'
+import { caseSource, caseWatermark, readEvidence, searchCases } from './memory-case-index.mjs'
 
 const TEST_PATH = /^[\w./-]+\.(?:c|m)?js$/
 export const SAFE_PATH = file => TEST_PATH.test(file || '') && !file.startsWith('/') && !file.split('/').includes('..')
@@ -31,6 +31,19 @@ export function verifyCase(source, card) {
     return stat.isFile() && stat.size <= 256 * 1024 && digest(readFileSync(file)) === card.test.sha
       && card.evidence.every(ref => readEvidence(source, ref).state === 'exact')
   } catch { return false }
+}
+
+// Prepare before writing the prompt, then read the index at the caller's safe boundary.
+export function promptCaseLookup(text, { adapter, root, cwd, sid, turn, read, preferred }) {
+  const keys = promptCue(text)
+  if (!keys.length) return null
+  return () => {
+    const source = caseSource(adapter, root, cwd)
+    if (!source.project) return null
+    const card = selectCase(source, keys, caseWatermark(source), { sid, turn })
+    if (!verifyCase(source, card)) return null
+    return (preferred && buildHint(card, 512, preferred)) || buildHint(card, 512, read)
+  }
 }
 
 export function buildHint(card, maxBytes, read = '按引用回读', alias) {

@@ -1,10 +1,10 @@
 import { createCapture } from './mem-capture.mjs'
 import { injectBackground, injectBlock, excerpt, memoryPage } from './mem-context.mjs'
+import { quoteFields, rangeField } from './mem-recall.mjs'
 import { caseSource, caseWatermark, searchCases, readCaseRef, startCaseSync } from './memory-case-index.mjs'
 import { caseRef, digest, mode, renderCards } from './memory-cards.mjs'
-import { spawn } from 'node:child_process'
+import { nodeRuntime, runBackground } from './background.mjs'
 import { realpathSync } from 'node:fs'
-import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const directoryList = /^(?:dir(?: \/[bs]){0,2}|ls(?: -[al]+)?|find \. -maxdepth \d+ -type f(?: *\| *head -\d+)?)$/
@@ -40,15 +40,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   const startMaintenance = () => {
     if (maintenanceStarted || process.env.MEMORY_DISABLE_MAINTENANCE === '1') return
     maintenanceStarted = true
-    try {
-      const node = /^node(\.exe)?$/i.test(path.basename(process.execPath)) ? process.execPath : process.env.OPENCODE_NODE || 'node'
-      const child = spawn(node, [maintenance, '--root', core.ROOT, '--due', '--replay-projections'], {
-        detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
-      })
-      child.on('error', (error) => core.diag('维护进程失败：' + error.message))
-      child.on('exit', (code) => { if (code) core.diag('维护进程退出：' + code) })
-      child.unref()
-    } catch (error) { core.diag('维护启动失败：' + error.message) }
+    runBackground(nodeRuntime('OPENCODE_NODE'), [maintenance, '--root', core.ROOT, '--due', '--replay-projections'], core.diag, '维护')
   }
   const states = new Map()
   const state = (sid) => {
@@ -260,17 +252,10 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
 }
 
 async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensureProjections) {
-  const methods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
-    ? (await import('./memory-method-tools.mjs')).methodTools : []
+  const addMethods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
+    ? (await import('./memory-method-tools.mjs')).addOpenCodeMethods : null
   await ctx.tool.transform((editor) => {
-    if (methods.length) {
-      editor.namespace({ name: 'method', description: '已授权的验证方法。' })
-      for (const { name, description, properties, required, execute } of methods) editor.add({
-        name, description, options: { namespace: 'method', codemode: true },
-        input: { type: 'object', properties, required, additionalProperties: false },
-        execute: async input => ({ content: JSON.stringify(execute(input, { cwd: ws })) }),
-      })
-    }
+    addMethods?.(editor, (_name, input, execute) => JSON.stringify(execute(input, { cwd: ws })))
     editor.namespace({ name: 'mem', description: '本地长期记忆：查原话、任务、产物和执行证据' })
     const add = (name, description, properties, required, execute) => editor.add({
       name, description, options: { namespace: 'mem', codemode: true },
@@ -279,7 +264,7 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensurePr
     add('read', '按编号/ID读取记忆原文，或按 blob 哈希读取本地工具结果/文件版本。长文本分段读取。', {
       ref: { type: 'string', description: '记录编号、记录 ID 或 64 位 blob 哈希' },
       offset: { type: 'number' }, limit: { type: 'number' },
-      range: { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' },
+      range: rangeField,
     }, ['ref'], async (input, invocation) => {
       const ref = resolveAlias(input.ref, invocation?.sessionID)
       if (ref.startsWith('case:')) {
@@ -294,8 +279,7 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensurePr
     })
     add('recall', '按线索查旧事。返回带来源的原文摘录；详情用 read，不能把相似命中当事实。', {
       query: { type: 'string' }, n: { type: 'number' }, scope: { type: 'string' },
-      passage: { type: 'boolean', description: '按原文窗口排名，返回紧凑摘录。' },
-      compact: { type: 'boolean', description: '只返回限量摘录、角色和原文位置。' },
+      ...quoteFields,
       ...(source ? { cases: { type: 'boolean', description: '查当前项目的短条目和证据引用。' } } : {}),
     }, ['query'], async (input) => {
       if (source && input.cases) {

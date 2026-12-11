@@ -15,8 +15,11 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { HOME, STREAM, diag, wsNameOf, wsOf } from '../lib/config.mjs'
 import { append } from '../lib/journal.mjs'
-import { assistantRecords, clip, stringify } from '../lib/events.mjs'
-import { artifactPaths, putBlob, scan, sha256, snapshot } from '../lib/evidence.mjs'
+import { assistantRecords, toolRecord } from '../lib/events.mjs'
+import { artifactPaths, putBlob, scan, snapshot } from '../lib/evidence.mjs'
+import { describeArtifact } from '../lib/artifact-files.mjs'
+import { clipToolText as clip, stringifyToolPayload as stringify, toolCallKey } from '../lib/evidence-files.mjs'
+import { parseSince } from '../lib/mem-recall.mjs'
 
 const has = (name) => process.argv.includes('--' + name)
 const arg = (name, fallback = null) => {
@@ -32,6 +35,12 @@ async function openDb(file) {
   return new DatabaseSync(file, { readOnly: true })
 }
 
+function databaseFile(dbPath) {
+  const file = dbPath || process.env.ZCODE_DB || path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite')
+  if (!fs.existsSync(file)) throw new Error('找不到 ZCode 数据库：' + file)
+  return file
+}
+
 function windowsOf(prompts) {
   const ordered = prompts.filter((r) => r.ts && r.turn).sort((a, b) => a.ts - b.ts)
   const end = Date.now() + 365 * 864e5
@@ -42,8 +51,7 @@ function windowsOf(prompts) {
 }
 
 export async function backfill({ dbPath, session = null, since = null, dryRun = false } = {}) {
-  const file = dbPath || process.env.ZCODE_DB || path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite')
-  if (!fs.existsSync(file)) throw new Error('找不到 ZCode 数据库：' + file)
+  const file = databaseFile(dbPath)
   const prompts = new Map()
   const answered = new Map()
   for (const row of scan(STREAM).rows) {
@@ -74,7 +82,7 @@ export async function backfill({ dbPath, session = null, since = null, dryRun = 
       for (const w of windows) {
         report.windows += 1
         if (haveAssistantTurn.has(w.turn)) { report.already += 1; continue }
-        let hit = null
+        let hit
         try { hit = q.get(sid, w.from, w.to) } catch (error) { throw new Error('查询失败（schema 可能变了）：' + error.message) }
         const [rec] = assistantRecords({ ...w, sid, last: hit?.text, ts: hit?.ts || w.from })
         if (!rec) { report.noText += 1; continue }
@@ -95,8 +103,7 @@ export async function backfill({ dbPath, session = null, since = null, dryRun = 
 // 「任务提示（标 meta）→ 工具调用 → 工具结果 → 产物」这条证据链，
 // 不把模型之间的对话写成「我说过的话」。
 export async function backfillSubagents({ dbPath, session = null, dryRun = false } = {}) {
-  const file = dbPath || process.env.ZCODE_DB || path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite')
-  if (!fs.existsSync(file)) throw new Error('找不到 ZCode 数据库：' + file)
+  const file = databaseFile(dbPath)
   const existing = new Set(scan(STREAM).rows.map((r) => r.eventKey).filter(Boolean))
   const db = await openDb(file)
   const report = { mode: 'subagents', db: file, dryRun, sessions: 0, tools: 0, filled: 0, skipped: 0 }
@@ -126,8 +133,7 @@ export async function backfillSubagents({ dbPath, session = null, dryRun = false
     for (const s of subs) {
       report.sessions += 1
       const dir = s.directory || process.cwd()
-      const ws = wsOf(dir)
-      const wsName = wsNameOf(dir)
+      const context = { ws: wsOf(dir), wsName: wsNameOf(dir), sid: s.id }
       const link = { type: 'db.subagent', parentSessionId: s.parent_id || null, taskType: s.task_type }
 
       const task = taskBySession.get(s.id)
@@ -135,7 +141,7 @@ export async function backfillSubagents({ dbPath, session = null, dryRun = false
         const text = String(JSON.parse(task.data).text || '').trim()
         if (text) {
           apply(`sub:${s.id}:task`, () => ({
-            who: 'meta', type: 'subagent/task', ts: task.time_created, ws, wsName, sid: s.id,
+            who: 'meta', type: 'subagent/task', ts: task.time_created, ...context,
             text: `子代理任务：${clip(text, 200)}`,
             evidence: evidenceOf(text), source: link,
           }))
@@ -148,39 +154,33 @@ export async function backfillSubagents({ dbPath, session = null, dryRun = false
         let d
         try { d = JSON.parse(p.data) } catch { continue }
         const tool = String(d.tool || 'tool')
-        const callId = d.callID || sha256(tool + '\0' + stringify(d.state && d.state.input)).slice(0, 16)
         const input = d.state && d.state.input
+        const callId = toolCallKey(tool, input, d.callID)
         const output = d.state && (d.state.output !== undefined ? d.state.output : d.state.error)
         const status = d.state?.status
-        const at = p.time_created || Date.now()
+        const fields = { ...context, tool, ts: p.time_created || Date.now() }
         const inputText = stringify(input ?? '')
-        apply(`sub:${s.id}:${callId}:call`, () => ({
-          who: 'act', type: 'tool/call', ts: at, ws, wsName, sid: s.id, tool, callId,
-          text: `子代理调了 ${tool}：${clip(inputText, 1000)}`,
-          evidence: evidenceOf(inputText),
-          source: link,
-        }))
+        const prefix = `sub:${s.id}:${callId}`
+        apply(`${prefix}:call`, () => toolRecord(fields, 'tool/call',
+          `子代理调了 ${tool}：${clip(inputText, 1000)}`, callId, `${prefix}:call`, link, evidenceOf(inputText)))
         if (status !== 'completed' && status !== 'error') continue
         const outText = stringify(output ?? '')
-        apply(`sub:${s.id}:${callId}:result`, () => ({
-          who: 'act', type: 'tool/result', ts: at, ws, wsName, sid: s.id, tool, callId, status,
-          text: status === 'error'
+        apply(`${prefix}:result`, () => {
+          const text = status === 'error'
             ? `子代理执行 ${tool} 失败：${clip(outText || '无错误详情', 400)}`
-            : (outText.length > 400 ? `子代理执行 ${tool}：结果已存为证据` : `子代理执行 ${tool}：${clip(outText, 400)}`),
-          evidence: evidenceOf(outText),
-          source: link,
-        }))
+            : (outText.length > 400 ? `子代理执行 ${tool}：结果已存为证据` : `子代理执行 ${tool}：${clip(outText, 400)}`)
+          return toolRecord(fields, 'tool/result', text, callId, `${prefix}:result`, link, evidenceOf(outText), { status })
+        })
         if (status !== 'completed') continue
         for (const target of artifactPaths(tool, input, dir)) {
-          apply(`sub:${s.id}:${callId}:result:artifact:${target}`, () => {
-            const after = snapshot(HOME, target, 2 * 1024 * 1024, { dryRun })
-            if (after.state !== 'saved') return null
+          apply(`${prefix}:result:artifact:${target}`, () => {
+            const versions = { path: target, before: { state: 'unknown' }, after: snapshot(HOME, target, 2 * 1024 * 1024, { dryRun }) }
+            const text = describeArtifact(versions, tool)
+            if (!text) return null
             return {
-              who: 'act', type: 'artifact', ts: at, ws, wsName, sid: s.id, tool, callId,
-              text: `子代理写入 ${target}；工具 ${tool} 已完成；版本 ${after.sha256}`,
-              artifact: true, path: target,
-              versions: { path: target, before: { state: 'unknown' }, after },
-              source: { type: 'db.subagent.observation', parentSessionId: s.parent_id || null, callId },
+              who: 'act', type: 'artifact', ...fields, callId, text: '子代理' + text,
+              artifact: true, path: target, versions,
+              source: { type: 'db.subagent.observation', parentSessionId: link.parentSessionId, callId },
             }
           })
         }
@@ -193,11 +193,10 @@ export async function backfillSubagents({ dbPath, session = null, dryRun = false
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const sinceRaw = arg('since')
-  let since = null
-  if (sinceRaw) {
-    const m = /^(\d+)([dhm])$/.exec(sinceRaw)
-    since = m ? Date.now() - Number(m[1]) * (m[2] === 'd' ? 864e5 : m[2] === 'h' ? 36e5 : 6e4) : Date.parse(sinceRaw)
-    if (!Number.isFinite(since)) { console.error('--since 只认 7d / 12h / 30m 或日期'); process.exitCode = 1; process.exit() }
+  const since = parseSince(sinceRaw)
+  if (sinceRaw && !Number.isFinite(since)) {
+    console.error('--since 只认 7d / 12h / 30m 或日期')
+    process.exit(1)
   }
   const opts = { dbPath: arg('db'), session: arg('session'), dryRun: has('dry-run') }
   const run = has('subagents') ? backfillSubagents(opts) : backfill({ ...opts, since })

@@ -18,11 +18,12 @@ export default Plugin.define({
       // OpenCode imports transformed modules from the cache. The separate Node
       // maintenance process can run the existing script directly from the checkout.
       const RUNTIME = [
-        'mem-runtime.mjs', 'mem-journal-write.mjs', 'mem-journal-state.mjs', 'mem-artifacts.mjs', 'mem-facets.mjs', 'mem-assoc.mjs',
+        'mem-runtime.mjs', 'mem-journal-write.mjs', 'mem-journal-files.mjs', 'mem-journal-state.mjs',
+        'mem-artifacts.mjs', 'mem-facets.mjs', 'mem-assoc.mjs',
         'mem-tokenize.mjs', 'mem-recall.mjs', 'mem-capture.mjs', 'mem-context.mjs', 'mem-plugin.mjs',
       ]
       const maintenance = 'mem-maintenance.mjs'
-      const shared = ['memory-cards.mjs', 'memory-case-index.mjs', 'tokenize.mjs']
+      const shared = ['background.mjs', 'memory-cards.mjs', 'memory-case-index.mjs', 'tokenize.mjs']
       const caseModules = ['memory-case-hint.mjs', 'memory-case-prompt.mjs']
       const methodModules = ['memory-method-recall.mjs', 'memory-method-tools.mjs']
       if (['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL)) shared.push(...caseModules)

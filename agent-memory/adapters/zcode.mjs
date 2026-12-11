@@ -7,6 +7,7 @@ import path from 'node:path'
 export const meta = {
   id: 'zcode',
   label: 'ZCode',
+  packageDir: 'zcode-memory',
   capabilities: ['hook.stdin', 'hook.process', 'mcp.stdio', 'pending.file'],
   entry: 'zcode-memory/bin/hook.mjs',
 }
@@ -14,7 +15,7 @@ export const meta = {
 export function plan({ repoRoot }) {
   return {
     harness: meta.id,
-    adapter: path.join(repoRoot, 'zcode-memory'),
+    adapter: path.join(repoRoot, meta.packageDir),
     command: [process.execPath, path.join(repoRoot, 'agent-memory', 'tools', 'zcode-market.mjs')],
     cwd: repoRoot,
     note: '生成 ~/.zcode/local-marketplace，安装并启用 zcode-memory。完全退出并重启 ZCode。',

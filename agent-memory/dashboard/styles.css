@@ -6,7 +6,6 @@
   --muted: #a3a7c4;
   --border: #30314b;
   --accent: #d4c8ff;
-  --surface: #141526;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -34,19 +33,20 @@ button:enabled:hover, select:hover { background: #282947; }
 .stage {
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(ellipse at 37% 42%, #0c1427 0%, #080e1c 36%, #050710 75%);
+  background: radial-gradient(ellipse at 37% 42%, #0c1427 0%, #080e1c 36%, #050710 75%);
 }
 #graph {
   position: absolute;
-  display: block;
   inset: 0;
-  width: 100%;
-  height: 100%;
+  right: calc(var(--dock-width) + var(--dock-edge) + 12px);
+  overflow: hidden;
 }
-#graph { right: calc(var(--dock-width) + var(--dock-edge) + 12px); width: auto; overflow: hidden; }
-#graph canvas { display: block; touch-action: none; }
-#graph canvas { position: relative; cursor: url("/orbit-cursor.svg") 12 12, grab; }
+#graph canvas {
+  display: block;
+  position: relative;
+  touch-action: none;
+  cursor: url("/orbit-cursor.svg") 12 12, grab;
+}
 #graph.over-node canvas { cursor: url("/node-cursor.svg") 12 12, pointer; }
 #graph.is-dragging canvas { cursor: url("/drag-cursor.svg") 12 12, grabbing; }
 .masthead {
@@ -304,7 +304,6 @@ input::placeholder { color: #9296b4; }
   .masthead { left: 13px; top: 12px; gap: 8px; }
   .brand-mark { width: 38px; height: 38px; border-radius: 11px; font-size: 23px; }
   h1 { font-size: 21px; }
-  .masthead p { margin-top: 2px; font-size: 11px; }
   .graph-key { left: 13px; right: 13px; bottom: 9px; max-width: none; }
   .scene-count { font-size: 13px; }
   #graph-help { margin-top: 2px; font-size: 10px; }

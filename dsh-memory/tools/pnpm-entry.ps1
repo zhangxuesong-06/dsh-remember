@@ -39,22 +39,38 @@ function Resolve-DshPnpm {
 }
 
 function Invoke-DshPnpm {
-  param([object]$Invoker, [string[]]$Arguments)
+  param([object]$Invoker, [string]$LockFile, [string]$Stamp, [string[]]$Arguments)
   if (-not $Invoker) { throw '没有可用的 pnpm。' }
-  if ($Invoker.Kind -eq 'node') { & node $Invoker.Path @Arguments }
-  else { & $Invoker.Path @Arguments }
-  if ($LASTEXITCODE -ne 0) { throw "pnpm 退出码 $LASTEXITCODE" }
-}
-
-# 复用 profile 上次安装时记录的 pnpm store，避免 --offline 找不到包。
-function Get-DshPnpmStoreArgs {
-  param([string]$ProfileDir)
+  if (Test-Path -LiteralPath $LockFile) { Copy-Item -LiteralPath $LockFile -Destination "$LockFile.bak-$Stamp" -Force }
+  $profileDir = Split-Path -Parent $LockFile
+  $pnpmArgs = @('--dir', $profileDir)
+  # 复用 profile 上次安装时记录的 pnpm store，避免 --offline 找不到包。
   $modulesFile = Join-Path $ProfileDir 'node_modules\.modules.yaml'
   if (Test-Path -LiteralPath $modulesFile) {
     try {
       $modules = Get-Content -LiteralPath $modulesFile -Raw | ConvertFrom-Json
-      if ($modules.storeDir) { return @('--store-dir', [string]$modules.storeDir) }
+      if ($modules.storeDir) { $pnpmArgs += @('--store-dir', [string]$modules.storeDir) }
     } catch {}
   }
-  return @()
+  $pnpmArgs += $Arguments
+  if ($Invoker.Kind -eq 'node') { & node $Invoker.Path @pnpmArgs }
+  else { & $Invoker.Path @pnpmArgs }
+  if ($LASTEXITCODE -ne 0) { throw "pnpm 退出码 $LASTEXITCODE" }
+}
+
+function Get-DshProfileLayout([string]$Profile) {
+  $root = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+  $root = [System.IO.Path]::GetFullPath($root)
+  $dir = Join-Path $root "profiles\$Profile"
+  $managed = Test-Path -LiteralPath (Join-Path $dir 'pnpm-workspace.yaml') -PathType Leaf
+  return $root, $dir, (Join-Path $dir 'package.json'), (Join-Path $dir 'pnpm-lock.yaml'), (Join-Path $root 'profiles\node_modules\dsh-memory'), $managed
+}
+
+function Read-DshProfileManifest([string]$Path) {
+  Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+
+function Update-DshProfileBundle([string]$Root, [string]$ProfileDir) {
+  node (Join-Path $Root 'tools\patch-profile.mjs') $ProfileDir 'dsh-memory' @args
+  if ($LASTEXITCODE -ne 0) { throw "更新 profile 失败（node exit $LASTEXITCODE）" }
 }

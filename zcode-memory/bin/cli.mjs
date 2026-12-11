@@ -7,14 +7,10 @@ import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
 import { recallFlags, serializeRange } from '../lib/mem-recall.mjs'
 import { readBlob } from '../lib/evidence.mjs'
 import { caseSource } from '../lib/memory-case-index.mjs'
-import { caseCommand } from '../lib/memory-case-tools.mjs'
+import { caseCommand, printCaseCommand } from '../lib/memory-case-tools.mjs'
 
 const [cmd, ...rest] = process.argv.slice(2)
-const caseOutput = caseCommand(caseSource('zcode', HOME, process.env.ZCODE_PROJECT_DIR || process.cwd()), cmd, rest)
-if (caseOutput !== null) {
-  console.log(caseOutput)
-  process.exit(process.exitCode || 0)
-}
+printCaseCommand(caseCommand(() => caseSource('zcode', HOME, process.env.ZCODE_PROJECT_DIR || process.cwd()), cmd, rest))
 const ledger = () => new Ledger(HOME).open()
 const runHelper = (name, args) => {
   const script = fileURLToPath(new URL('../tools/' + name + '.mjs', import.meta.url))

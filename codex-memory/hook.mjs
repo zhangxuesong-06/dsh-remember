@@ -28,17 +28,13 @@ async function capture() {
     let beforeAppend
     if (who === 'user' && mode() === 'auto') {
       try {
-        const { buildHint, promptCue, selectCase, verifyCase } = await import('../dsh-memory/lib/memory-case-prompt.mjs')
-        const keys = promptCue(text)
-        if (keys.length) {
-          const { caseSource, caseWatermark } = await import('../dsh-memory/lib/memory-case-index.mjs')
+        const { promptCaseLookup } = await import('../dsh-memory/lib/memory-case-prompt.mjs')
+        const lookup = promptCaseLookup(text, { adapter: 'codex', root, cwd: ws, sid, turn: turnID })
+        if (lookup) {
           beforeAppend = rows => {
             if (rows.some(row => row.sid === sid && row.turnID === turnID && row.who === 'user')) return
-            try {
-              const source = caseSource('codex', root, ws)
-              const card = selectCase(source, keys, caseWatermark(source), { sid, turn: turnID })
-              if (verifyCase(source, card)) additionalContext = buildHint(card, 512)
-            } catch (error) { console.error('codex-memory: case lookup skipped: ' + error.message) }
+            try { additionalContext = lookup() }
+            catch (error) { console.error('codex-memory: case lookup skipped: ' + error.message) }
           }
         }
       } catch (error) { console.error('codex-memory: case tools unavailable: ' + error.message) }

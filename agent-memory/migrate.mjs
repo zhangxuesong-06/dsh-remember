@@ -13,10 +13,8 @@ import { paths } from './repo.mjs'
 
 const SKIP_DIRS = new Set(['runtime', 'snapshots'])
 const SKIP_FILES = new Set(['assoc.json', 'index.db'])
-
-function skipped(name) {
-  return SKIP_DIRS.has(name) || SKIP_FILES.has(name)
-}
+const skipped = new Set([...SKIP_DIRS, ...SKIP_FILES])
+const sources = ['opencode', 'dsh', 'workbuddy']
 
 function listFiles(root) {
   if (!fs.existsSync(root)) return []
@@ -46,17 +44,13 @@ function fingerprint(files) {
   return h.digest('hex')
 }
 
-function copyTree(src, dst) {
-  fs.cpSync(src, dst, {
-    recursive: true,
-    force: false,
-    errorOnExist: false,
-    filter: (p) => !skipped(path.basename(p)),
-  })
-}
-
 function countLines(file) {
   try { return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length } catch { return 0 }
+}
+
+function workspaces(root) {
+  try { return fs.readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name) }
+  catch { return [] }
 }
 
 function streamStats(root, source) {
@@ -64,22 +58,21 @@ function streamStats(root, source) {
     const file = path.join(root, 'stream.jsonl')
     return { records: countLines(file), bytes: fs.existsSync(file) ? fs.statSync(file).size : 0 }
   }
-  let records = 0, bytes = 0, workspaces = 0
-  let dirs = []
-  try { dirs = fs.readdirSync(root, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) } catch {}
-  for (const name of dirs) {
+  const stats = { records: 0, bytes: 0, workspaces: 0 }
+  for (const name of workspaces(root)) {
     const file = path.join(root, name, 'stream.jsonl')
-    if (!fs.existsSync(file)) continue
-    workspaces += 1
-    records += countLines(file)
-    bytes += fs.statSync(file).size
+    if (fs.existsSync(file)) {
+      stats.workspaces += 1
+      stats.records += countLines(file)
+      stats.bytes += fs.statSync(file).size
+    }
   }
-  return { records, bytes, workspaces }
+  return stats
 }
 
 export function plan() {
   const p = paths()
-  const items = ['opencode', 'dsh', 'workbuddy'].map((source) => {
+  const items = sources.map((source) => {
     const from = p.legacy[source]
     const to = p.shared[source]
     const files = listFiles(from)
@@ -93,7 +86,7 @@ export function plan() {
       fingerprint: fingerprint(files),
     }
   })
-  return { shared: p.shared.root, exists: fs.existsSync(p.shared.root), items, skipped: [...SKIP_DIRS, ...SKIP_FILES] }
+  return { shared: p.shared.root, exists: fs.existsSync(p.shared.root), items, skipped: [...skipped] }
 }
 
 export function migrate({ apply = false } = {}) {
@@ -115,16 +108,17 @@ export function migrate({ apply = false } = {}) {
         continue
       }
       const before = fingerprint(listFiles(item.from))
-      copyTree(item.from, path.join(staging, item.source))
+      const destination = path.join(staging, item.source)
+      fs.cpSync(item.from, destination, { recursive: true, force: false, filter: file => !skipped.has(path.basename(file)) })
       const after = fingerprint(listFiles(item.from))
       if (before !== after) throw new Error(`${item.source} 在复制过程中发生变化；请关闭对应 harness 后重试`)
-      const copied = listFiles(path.join(staging, item.source))
+      const copied = listFiles(destination)
       if (copied.length !== item.files) throw new Error(`${item.source} 文件数不一致：${copied.length} != ${item.files}`)
       for (const f of copied) {
-        const size = fs.statSync(path.join(staging, item.source, f.rel)).size
+        const size = fs.statSync(path.join(destination, f.rel)).size
         if (size !== f.size) throw new Error(`${item.source} 文件大小不一致：${f.rel}`)
       }
-      streams[item.source] = streamStats(path.join(staging, item.source), item.source)
+      streams[item.source] = streamStats(destination, item.source)
     }
     const manifest = {
       version: 1,
@@ -136,7 +130,7 @@ export function migrate({ apply = false } = {}) {
       },
       streams,
       legacy: p.legacy,
-      skipped: [...SKIP_DIRS, ...SKIP_FILES],
+      skipped: p0.skipped,
     }
     fs.writeFileSync(path.join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8')
     fs.renameSync(staging, p.shared.root)
@@ -170,13 +164,11 @@ function copyAtomic(src, dst) {
   }
 }
 
-function syncStream(src, dst, trim = false) {
-  const a = trim ? jsonlPrefix(readBytes(src)) : readBytes(src)
+function syncStream(src, dst) {
+  const a = jsonlPrefix(readBytes(src))
   const b = readBytes(dst)
-  if (a === null) return { ok: true, missing: true }
-  if (!b) { copyAtomic(src, dst); return { ok: true, copied: true } }
-  if (a.equals(b)) return { ok: true }
-  if (b.length <= a.length && a.subarray(0, b.length).equals(b)) {
+  if (b?.equals(a)) return { ok: true }
+  if (!b || (b.length < a.length && a.subarray(0, b.length).equals(b))) {
     copyAtomic(src, dst)
     return { ok: true, copied: true }
   }
@@ -208,24 +200,18 @@ export function sync() {
   if (!fs.existsSync(p.shared.root)) return { ok: false, reason: '共享仓库不存在，请先 --apply' }
   const results = []
   try {
-    for (const source of ['opencode', 'dsh', 'workbuddy']) {
+    for (const source of sources) {
       const from = p.legacy[source]
       const to = p.shared[source]
       if (!fs.existsSync(from)) { results.push({ source, skipped: true }); continue }
-      if (source === 'dsh') {
-        let dirs = []
-        try { dirs = fs.readdirSync(from, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name) } catch {}
-        for (const ws of dirs) {
-          const srcStream = path.join(from, ws, 'stream.jsonl')
-          if (!fs.existsSync(srcStream)) continue
-          const r = syncStream(srcStream, path.join(to, ws, 'stream.jsonl'), true)
-          if (!r.ok) return { ok: false, reason: `dsh/${ws}：${r.reason}` }
-          mirrorFiles(path.join(from, ws), path.join(to, ws))
-        }
-      } else {
-        const r = syncStream(path.join(from, 'stream.jsonl'), path.join(to, 'stream.jsonl'), true)
-        if (!r.ok) return { ok: false, reason: `${source}：${r.reason}` }
-        mirrorFiles(from, to)
+      for (const workspace of source === 'dsh' ? workspaces(from) : ['']) {
+        const src = path.join(from, workspace)
+        const dst = path.join(to, workspace)
+        const stream = path.join(src, 'stream.jsonl')
+        if (workspace && !fs.existsSync(stream)) continue
+        const result = syncStream(stream, path.join(dst, 'stream.jsonl'))
+        if (!result.ok) return { ok: false, reason: `${workspace ? `dsh/${workspace}` : source}：${result.reason}` }
+        mirrorFiles(src, dst)
       }
       results.push({ source, ...streamStats(to, source) })
     }
@@ -257,21 +243,7 @@ if (isMain) {
   const apply = process.argv.includes('--apply')
   const doSync = process.argv.includes('--sync')
   const json = process.argv.includes('--json')
-  if (doSync) {
-    const r = sync()
-    if (json) console.log(JSON.stringify(r, null, 2))
-    else if (r.ok) {
-      console.log(`已同步到 ${r.shared}`)
-      for (const [source, s] of Object.entries(r.streams)) {
-        console.log(`  ${source.padEnd(9)} records=${s.records}${s.workspaces ? ` workspaces=${s.workspaces}` : ''}`)
-      }
-    } else {
-      console.error('同步失败：' + r.reason)
-      process.exitCode = 1
-    }
-    process.exit(process.exitCode || 0)
-  }
-  if (!apply) {
+  if (!doSync && !apply) {
     const p = plan()
     if (json) console.log(JSON.stringify(p, null, 2))
     else {
@@ -279,16 +251,16 @@ if (isMain) {
       console.log('\n这是 dry-run。关闭三个 harness 后，用 --apply 执行复制。')
     }
   } else {
-    const r = migrate({ apply: true })
+    const r = doSync ? sync() : migrate({ apply: true })
     if (json) console.log(JSON.stringify(r, null, 2))
     else if (r.ok) {
-      console.log(`已复制到 ${r.shared}`)
+      console.log(`已${doSync ? '同步' : '复制'}到 ${r.shared}`)
       for (const [source, s] of Object.entries(r.streams)) {
         console.log(`  ${source.padEnd(9)} records=${s.records}${s.workspaces ? ` workspaces=${s.workspaces}` : ''}`)
       }
-      console.log('\n旧目录未改动。重启三个 harness 后生效；需要回退时删掉共享目录即可。')
+      if (!doSync) console.log('\n旧目录未改动。重启三个 harness 后生效；需要回退时删掉共享目录即可。')
     } else {
-      console.error('迁移失败：' + r.reason)
+      console.error((doSync ? '同步失败：' : '迁移失败：') + r.reason)
       process.exitCode = 1
     }
   }

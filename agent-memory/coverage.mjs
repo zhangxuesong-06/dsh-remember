@@ -7,22 +7,19 @@
 // tools.jsonl 里，不在共享流里）。判定用文件顺序，不用时间戳排序——补写的旧记录
 // 时间可能倒序，顺序才是写入事实。
 import { pathToFileURL } from 'node:url'
+import { parseSince } from '../tools/mem-recall.mjs'
 import { readStream, streams } from './repo.mjs'
 
-const USER = new Set(['he', 'user'])
-const ME = new Set(['me', 'assistant'])
+const messageKinds = { he: 'user', user: 'user', me: 'assistant', assistant: 'assistant' }
 
 function kindOf(raw, source) {
   if (source === 'opencode') return String(raw.kind || raw.type || '')
   return String(raw.type || raw.kind || '')
 }
 
-function isMessage(raw, source, who) {
-  const kind = kindOf(raw, source)
-  const userKind = kind === 'message' || kind === 'user/message'
-  const meKind = kind === 'message' || kind === 'assistant/message'
-  if (who === 'user') return userKind && USER.has(raw.who)
-  return meKind && ME.has(raw.who)
+function messageRole(who, kind) {
+  const role = typeof who === 'string' && Object.hasOwn(messageKinds, who) && messageKinds[who]
+  return role && (kind === 'message' || kind === role + '/message') ? role : null
 }
 
 function sidOf(raw) {
@@ -32,59 +29,44 @@ function sidOf(raw) {
 // 一轮 = 一条用户消息到「下一条用户消息之前」。answered 表示这一轮里有助手消息。
 function analyse(entries, source) {
   const sessions = new Map()
+  const calls = new Set()
+  const results = new Set()
+  let lastTs = 0
   for (const { row: raw, line } of entries) {
     const sid = sidOf(raw)
     let s = sessions.get(sid)
     if (!s) {
-      s = { sid, turns: 0, answered: 0, assistant: 0, orphans: 0, turnsList: [], lastAssistantLine: 0 }
+      s = { sid, turns: 0, answered: 0, assistant: 0, orphans: 0, silent: 0 }
       sessions.set(sid, s)
     }
-    if (isMessage(raw, source, 'user')) {
-      s.current = { line, answered: false, ts: raw.ts || 0 }
-      s.turns += 1
-      s.turnsList.push(s.current)
-      continue
-    }
-    if (isMessage(raw, source, 'assistant')) {
-      s.assistant += 1
-      s.lastAssistantLine = line
-      if (s.current) s.current.answered = true
-      else s.orphans += 1
-    }
-  }
-  for (const s of sessions.values()) {
-    s.unanswered = 0
-    s.silent = 0
-    for (const turn of s.turnsList) {
-      if (turn.answered) { s.answered += 1; continue }
-      const ref = { line: turn.line, ts: turn.ts }
-      s.unanswered += 1
-      s.firstMissing ??= ref
-      if (turn.line > s.lastAssistantLine) {
-        s.silent += 1
-        s.firstSilent ??= ref
-      }
-    }
-  }
-  return sessions
-}
-
-function toolPairing(rows, source) {
-  const calls = new Map()
-  const results = new Map()
-  for (const raw of rows) {
     const kind = kindOf(raw, source)
-    const id = raw.callId || raw.callID || raw.tool_call_id || null
-    if (!id) continue
-    const key = JSON.stringify([sidOf(raw), id])
-    if (kind === 'tool/call') calls.set(key, raw)
-    else if (kind === 'tool/result') results.set(key, raw)
+    const role = messageRole(raw.who, kind)
+    const timestamp = Number(raw.ts)
+    if (timestamp > lastTs) lastTs = timestamp
+    if (role === 'user') {
+      s.turns += 1
+      s.silent += 1
+      s.firstSilent ??= { line, ts: raw.ts || 0 }
+    } else if (role === 'assistant') {
+      s.assistant += 1
+      if (!s.turns) s.orphans += 1
+      if (s.silent) {
+        // Only the latest prompt in a run receives the answer.
+        if (s.silent > 1) s.firstMissing ??= s.firstSilent
+        s.answered += 1
+        s.silent = 0
+        s.firstSilent = undefined
+      }
+    } else if (kind === 'tool/call' || kind === 'tool/result') {
+      const id = raw.callId || raw.callID || raw.tool_call_id
+      if (id) (kind === 'tool/call' ? calls : results).add(JSON.stringify([sid, id]))
+    }
   }
   let noResult = 0
   let noCall = 0
-  for (const id of calls.keys()) if (!results.has(id)) noResult += 1
-  for (const id of results.keys()) if (!calls.has(id)) noCall += 1
-  return { calls: calls.size, results: results.size, noResult, noCall }
+  for (const id of calls) if (!results.has(id)) noResult += 1
+  for (const id of results) if (!calls.has(id)) noCall += 1
+  return { sessions, lastTs, tools: { calls: calls.size, results: results.size, noResult, noCall } }
 }
 
 export function coverage({ source = null, since = null, now = Date.now() } = {}) {
@@ -95,38 +77,37 @@ export function coverage({ source = null, since = null, now = Date.now() } = {})
     const file = entry.path
     const data = readStream(file)
     const entries = since ? data.entries.filter(({ row }) => !row.ts || row.ts >= since) : data.entries
-    const rows = entries.map(({ row }) => row)
-    const sessions = analyse(entries, entry.source)
-    const tools = toolPairing(rows, entry.source)
+    const { sessions, tools, lastTs } = analyse(entries, entry.source)
     let turns = 0
     let answered = 0
     let assistant = 0
     let unanswered = 0
     let silent = 0
-    let lastTs = 0
+    let orphanAssistant = 0
     const worst = []
     const worstSilent = []
     for (const s of sessions.values()) {
+      const missing = s.turns - s.answered
       turns += s.turns
       answered += s.answered
       assistant += s.assistant
-      unanswered += s.unanswered
+      unanswered += missing
       silent += s.silent
-      if (s.unanswered) {
-        worst.push({ sid: s.sid, turns: s.turns, answered: s.answered, missing: s.unanswered, firstMissing: s.firstMissing })
+      orphanAssistant += s.orphans
+      if (missing) {
+        worst.push({ sid: s.sid, turns: s.turns, answered: s.answered, missing, firstMissing: s.firstMissing ?? s.firstSilent })
       }
       if (s.silent) {
         worstSilent.push({ sid: s.sid, silentCount: s.silent, first: s.firstSilent })
       }
     }
-    for (const r of rows) if (Number(r.ts) > lastTs) lastTs = Number(r.ts)
     worst.sort((a, b) => b.missing - a.missing)
     out.push({
       source: entry.source,
       workspace: entry.workspace,
       path: file,
       exists: !data.missing,
-      records: rows.length,
+      records: entries.length,
       skipped: data.skipped,
       sessions: sessions.size,
       turns,
@@ -140,7 +121,7 @@ export function coverage({ source = null, since = null, now = Date.now() } = {})
       // 有效覆盖：把「连发」算子轮的一部分。
       effective: turns ? +((answered + (unanswered - silent)) / turns).toFixed(3) : null,
       assistant,
-      orphanAssistant: [...sessions.values()].reduce((n, s) => n + s.orphans, 0),
+      orphanAssistant,
       tools,
       lastTs,
       worst: worst.slice(0, 5),
@@ -176,17 +157,6 @@ export function format(rows) {
     lines.push('          ' + r.path)
   }
   return lines.join('\n')
-}
-
-function parseSince(value) {
-  if (!value) return null
-  const m = /^(\d+)([dhm])$/.exec(value)
-  if (m) {
-    const n = Number(m[1])
-    return Date.now() - n * (m[2] === 'd' ? 864e5 : m[2] === 'h' ? 36e5 : 6e4)
-  }
-  const t = Date.parse(value)
-  return Number.isFinite(t) ? t : null
 }
 
 function main() {

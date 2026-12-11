@@ -2,8 +2,10 @@
 //
 // 载荷同时给驼峰和蛇形两套字段（ZCode 内部对象整体展开 + Claude 兼容别名），
 // 这里统一按「蛇形优先、驼峰兜底」取，少一处兼容就少一处静默丢数据。
-import { HOME, inScope, wsNameOf, wsOf } from './config.mjs'
-import { artifactPaths, putBlob, sha256, snapshot } from './evidence.mjs'
+import { HOME, wsNameOf, wsOf } from './config.mjs'
+import { artifactPaths, sha256, snapshot } from './evidence.mjs'
+import { clipToolText as clip, stringifyToolPayload as stringify, toolCallKey, tryPutEvidence } from './evidence-files.mjs'
+import { artifactRecords, snapshotVersions } from './artifact-files.mjs'
 import { putPending, takePending } from './pending.mjs'
 import { isAbsolute } from 'node:path'
 
@@ -39,23 +41,20 @@ export function fields(payload, now = Date.now()) {
   }
 }
 
-export function clip(s, n) {
-  const text = String(s ?? '').replace(/\s+/g, ' ').trim()
-  return text.length <= n ? text : text.slice(0, n) + '…'
-}
-
-export function stringify(value) {
-  if (typeof value === 'string') return value
-  try { return JSON.stringify(value) } catch { return String(value) }
-}
-
 function base(f, who, type, extra = {}) {
   return { who, type, ts: f.ts, ws: f.ws, wsName: f.wsName, sid: f.sid, turn: f.turn,
     ...(typeof f.cwd === 'string' && isAbsolute(f.cwd) ? { workspace: f.cwd } : {}), ...extra }
 }
 
+export function toolRecord(f, type, text, callId, eventKey, source, evidence, details) {
+  return base(f, 'act', type, {
+    text, tool: f.tool, callId, ...details, eventKey,
+    ...(evidence ? { evidence } : {}), source,
+  })
+}
+
 // ——— 用户原话 ———
-export function userRecords(f, cfg) {
+export function userRecords(f) {
   const text = String(f.prompt ?? '').trim()
   if (!text) return []
   // 极短的斜杠命令不是话，是操作。
@@ -92,7 +91,7 @@ export function assistantRecords(f) {
 // ——— 工具调用 ———
 export function preToolRecords(f, cfg) {
   if (!f.tool) return []
-  const callId = f.callId || sha256(f.tool + '\0' + stringify(f.input)).slice(0, 16)
+  const callId = toolCallKey(f.tool, f.input, f.callId)
   const paths = artifactPaths(f.tool, f.input, f.cwd)
   const before = []
   for (const p of paths) {
@@ -100,98 +99,47 @@ export function preToolRecords(f, cfg) {
   }
   if (paths.length) putPending(f.sid, callId, { paths, before, name: f.tool })
 
-  let evidence = null
-  try {
-    const body = stringify(f.input ?? {})
-    if (body) evidence = putBlob(HOME, body)
-  } catch {}
+  const body = stringify(f.input ?? {})
+  const evidence = body && tryPutEvidence(HOME, body)
 
-  return [base(f, 'act', 'tool/call', {
-    text: `我调了 ${f.tool}：${clip(stringify(f.input ?? {}), 2000)}`,
-    tool: f.tool,
-    callId,
-    eventKey: `tool:${f.sid || ''}:${callId}:call`,
-    ...(evidence ? { evidence } : {}),
-    source: { type: 'hook.pre_tool', callId },
-  })]
+  return [toolRecord(f, 'tool/call', `我调了 ${f.tool}：${clip(body, 2000)}`, callId,
+    `tool:${f.sid || ''}:${callId}:call`, { type: 'hook.pre_tool', callId }, evidence)]
 }
 
 export function postToolRecords(f, cfg) {
   if (!f.tool) return []
-  const callId = f.callId || sha256(f.tool + '\0' + stringify(f.input)).slice(0, 16)
+  const callId = toolCallKey(f.tool, f.input, f.callId)
   const pending = takePending(f.sid, callId)
   const paths = pending && Array.isArray(pending.paths) && pending.paths.length
     ? pending.paths
     : artifactPaths(f.tool, f.input, f.cwd)
   const before = pending && Array.isArray(pending.before) && pending.before.length
     ? pending.before
-    : paths.map((p) => ({ path: p, state: 'unknown' }))
+    : null
 
   const body = stringify(f.response ?? '')
-  let evidence = null
-  try { if (body) evidence = putBlob(HOME, body) } catch {}
+  const evidence = body && tryPutEvidence(HOME, body)
 
-  const files = []
-  for (let i = 0; i < paths.length; i++) {
-    let after
-    try { after = snapshot(HOME, paths[i], cfg.maxBlobBytes) } catch { after = { path: paths[i], state: 'unreadable' } }
-    files.push({ path: paths[i], before: before[i] || { path: paths[i], state: 'unknown' }, after })
-  }
+  const files = snapshotVersions(HOME, paths, before, { positional: true, maxBytes: cfg.maxBlobBytes })
 
-  const changed = files.filter((x) => {
-    const a = x.after || {}
-    const b = x.before || {}
-    if (a.state === 'saved') return b.state !== 'saved' || b.sha256 !== a.sha256
-    return a.state === 'missing' && b.state === 'saved'
-  })
+  const text = body.length > 400 ? `我处理了 ${f.tool}：结果已存为证据` : `我处理了 ${f.tool}：${clip(body, 400)}`
+  const records = [toolRecord(f, 'tool/result', text, callId, `tool:${f.sid || ''}:${callId}:result`,
+    { type: 'hook.post_tool', callId }, evidence, { status: 'completed', ...(files.length ? { files } : {}) })]
 
-  const records = [base(f, 'act', 'tool/result', {
-    text: body.length > 400 ? `我处理了 ${f.tool}：结果已存为证据` : `我处理了 ${f.tool}：${clip(body, 400)}`,
-    tool: f.tool,
-    callId,
-    status: 'completed',
-    eventKey: `tool:${f.sid || ''}:${callId}:result`,
-    ...(evidence ? { evidence } : {}),
-    ...(files.length ? { files } : {}),
-    source: { type: 'hook.post_tool', callId },
-  })]
-
-  for (const file of changed) {
-    const after = file.after || {}
-    records.push(base(f, 'act', 'artifact', {
-      text: `${after.state === 'missing' ? '删除' : '写入'} ${file.path}；工具 ${f.tool} 已完成；版本 ${after.sha256 || 'missing'}`,
-      tool: f.tool,
-      callId,
-      artifact: true,
-      path: file.path,
-      versions: file,
-      eventKey: `tool:${f.sid || ''}:${callId}:result:artifact:${file.path}`,
-      source: { type: 'tool.observation', callId },
-    }))
-  }
+  records.push(...artifactRecords({ ...records[0], files }, {
+    fields: base(f, 'act', 'artifact', { callId }), source: { type: 'tool.observation', callId },
+  }))
   return records
 }
 
 export function failToolRecords(f) {
   if (!f.tool) return []
-  const callId = f.callId || sha256(f.tool + '\0' + stringify(f.input)).slice(0, 16)
+  const callId = toolCallKey(f.tool, f.input, f.callId)
   // 把 pending 收掉：失败不会产生产物，但文件可能已经被半写。
   takePending(f.sid, callId)
   const detail = [f.error, f.errorDetails ? stringify(f.errorDetails) : ''].filter(Boolean).join('\n')
   const text = `Error: ${clip(detail || '工具调用失败', 400)}${f.isInterrupt ? '（被中断）' : ''}`
-  let evidence = null
-  try { if (detail) evidence = putBlob(HOME, detail) } catch {}
-  return [base(f, 'act', 'tool/result', {
-    text,
-    tool: f.tool,
-    callId,
-    status: 'error',
-    eventKey: `tool:${f.sid || ''}:${callId}:result`,
-    ...(evidence ? { evidence } : {}),
-    source: { type: 'hook.post_tool_failure', callId },
-  })]
-}
-
-export function inCaptureScope(f, cfg) {
-  return inScope(cfg, f.cwd)
+  const evidence = detail && tryPutEvidence(HOME, detail)
+  return [toolRecord(f, 'tool/result', text, callId, `tool:${f.sid || ''}:${callId}:result`,
+    { type: 'hook.post_tool_failure', callId }, evidence, { status: 'error' })]
 }

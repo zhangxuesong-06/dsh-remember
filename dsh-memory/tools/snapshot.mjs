@@ -8,24 +8,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { HOME, DIAG } from '../lib/config.mjs'
 import { Ledger } from '../lib/store.mjs'
-
-const argDir = (() => {
-  const i = process.argv.indexOf('--dir')
-  return i > 0 ? process.argv[i + 1] : null
-})()
-
-function listLedgerDirs(root) {
-  const out = []
-  if (!fs.existsSync(root)) return out
-  for (const name of fs.readdirSync(root)) {
-    const p = path.join(root, name)
-    try {
-      if (!fs.statSync(p).isDirectory()) continue
-      if (fs.existsSync(path.join(p, 'stream.jsonl'))) out.push(p)
-    } catch {}
-  }
-  return out
-}
+import { arg, ledgerDirectories } from '../lib/maintenance-files.mjs'
 
 function tail(file, n) {
   try {
@@ -34,7 +17,8 @@ function tail(file, n) {
   } catch { return [] }
 }
 
-const dirs = argDir ? [argDir] : listLedgerDirs(HOME)
+const argDir = arg('dir')
+const dirs = argDir ? [argDir] : ledgerDirectories(HOME)
 const report = { generatedAt: new Date().toISOString(), home: HOME, stores: [] }
 
 for (const dir of dirs) {

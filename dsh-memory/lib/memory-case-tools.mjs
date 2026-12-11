@@ -19,16 +19,22 @@ export async function refreshCaseResult(source, cue) {
   return caseResult(source, cue)
 }
 export function caseRead(source, ref, range) { return JSON.stringify(readCaseRef(source, ref, range)) }
-export function caseCommand(source, command, args, recall = caseResult) {
-  if (command === 'recall' && args.includes('--cases')) return recall(source, args.filter(arg => arg !== '--cases').join(' '))
+export function caseCommand(sourceOf, command, args, recall = caseResult) {
+  if (command === 'recall' && args.includes('--cases')) return recall(sourceOf(), args.filter(arg => arg !== '--cases').join(' '))
   if (['read', 'show'].includes(command) && args[0]?.startsWith('case:')) {
     const range = args.indexOf('--range')
-    return caseRead(source, args[0], range < 0 ? undefined : args[range + 1] ?? '')
+    return caseRead(sourceOf(), args[0], range < 0 ? undefined : args[range + 1] ?? '')
   }
   if (command === 'case-index-sync' || command === 'case-index-rebuild') {
-    const result = runCaseSync(source, command === 'case-index-rebuild')
+    const result = runCaseSync(sourceOf(), command === 'case-index-rebuild')
     if (result.state !== 'ready') process.exitCode = 1
     return JSON.stringify(result)
   }
   return null
+}
+
+export function printCaseCommand(output) {
+  if (output === null) return
+  console.log(output)
+  process.exit(process.exitCode || 0)
 }

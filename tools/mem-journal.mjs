@@ -2,28 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { FILES, openJournal, sha256, stamp } from './mem-journal-write.mjs'
 import { withMutableState } from './mem-journal-state.mjs'
+import { checkpointEntry, reportIntegrity } from './mem-journal-files.mjs'
 
 export { scanFile, sha256 } from './mem-journal-write.mjs'
 
 export function createJournal(root) {
   const journal = openJournal(root)
   const { checkpoint, readCheckpoint, atomicWrite, locked, inspect } = journal
-  function inspectAll() {
-    let state
-    try { state = readCheckpoint() } catch (error) { return { ok: false, status: 'BAD', problems: [{ reason: error.message }], files: {} } }
-    const files = {}, problems = []
-    let pending = 0, untracked = 0
-    for (const name of FILES) {
-      const saved = state.files[name]
-      const d = inspect(name, saved)
-      files[name] = { records: d.rows.length, bytes: d.bytes.length, checkpointed: !!saved, baselineAt: saved?.baselineAt, pending: d.pending }
-      problems.push(...d.problems.map((p) => ({ file: name, ...p })))
-      if (d.pending) pending++
-      if (!saved && d.bytes.length) untracked++
-    }
-    const status = problems.length ? 'BAD' : pending ? (untracked ? 'UNTRACKED' : 'PENDING') : 'OK'
-    return { ok: status === 'OK', status, pending, untracked, files, problems }
-  }
+  const inspectAll = () => reportIntegrity(FILES, readCheckpoint, inspect)
   function sync() {
     return locked(() => {
       const state = readCheckpoint()
@@ -35,9 +21,8 @@ export function createJournal(root) {
         if (d.bytes.length || state.files[name]) pending.push([name, d])
       }
       for (const [name, d] of pending) {
-        state.files[name] = { bytes: d.bytes.length, sha256: sha256(d.bytes), records: d.rows.length,
-          ...(d.bytes.length ? stamp(fs.statSync(path.join(root, name))) : {}),
-          baselineAt: state.files[name]?.baselineAt || new Date().toISOString() }
+        const metadata = d.bytes.length ? stamp(fs.statSync(path.join(root, name))) : undefined
+        state.files[name] = checkpointEntry(state.files[name], d.bytes.length, sha256(d.bytes), d.rows.length, metadata)
       }
       atomicWrite(checkpoint, state)
       return inspectAll()

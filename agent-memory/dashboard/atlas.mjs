@@ -11,9 +11,9 @@ function turnKey(record) {
   return JSON.stringify([record.store ?? [record.source, record.workspace], record.sid, turn])
 }
 
-export function indexRelations(input) {
+export function indexRelations(input, includeInLayout) {
   const records = [...input].sort((a, b) => compare(a.ref, b.ref))
-  const byRef = new Map(records.map(record => [record.ref, record]))
+  const refs = new Map(records.map(record => [record.ref, !includeInLayout || includeInLayout(record)]))
   const turns = new Map()
   const turnByRef = new Map()
   const citations = new Map()
@@ -21,17 +21,21 @@ export function indexRelations(input) {
 
   for (const record of records) {
     const key = turnKey(record)
+    const visible = refs.get(record.ref)
     if (key) {
-      if (!turns.has(key)) turns.set(key, [])
-      const members = turns.get(key)
-      if (members.length) layoutEdges.push([members[0], record.ref])
-      members.push(record.ref)
-      turnByRef.set(record.ref, members)
+      if (!turns.has(key)) turns.set(key, { members: [] })
+      const turn = turns.get(key)
+      turn.members.push(record.ref)
+      turnByRef.set(record.ref, turn.members)
+      if (visible) {
+        if (turn.anchor === undefined) turn.anchor = record.ref
+        else layoutEdges.push([turn.anchor, record.ref])
+      }
     }
     for (const target of new Set(record.references)) {
-      if (target === record.ref || !byRef.has(target)) continue
+      if (target === record.ref || !refs.has(target)) continue
       const edge = { source: record.ref, target, kind: 'reference', evidence: [record.ref, target] }
-      layoutEdges.push(edge.evidence)
+      if (visible && refs.get(target)) layoutEdges.push(edge.evidence)
       for (const ref of edge.evidence) {
         if (!citations.has(ref)) citations.set(ref, [])
         citations.get(ref).push(edge)

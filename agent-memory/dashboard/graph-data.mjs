@@ -1,10 +1,12 @@
 export const sources = {
   opencode: { label: 'OpenCode', color: '#72e9cb' },
   dsh: { label: 'DSH', color: '#a68bff' },
-  workbuddy: { label: 'WorkBuddy', color: '#ffb574', angle: -.33 },
+  workbuddy: { label: 'WorkBuddy', color: '#ffb574' },
   zcode: { label: 'ZCode', color: '#f484bf' },
-  codex: { label: 'Codex', color: '#83baff', angle: .63 },
+  codex: { label: 'Codex', color: '#83baff' },
 }
+
+export const otherEnd = (edge, ref) => edge.source === ref ? edge.target : edge.source
 
 export function randomFrom(text) {
   let hash = 2166136261

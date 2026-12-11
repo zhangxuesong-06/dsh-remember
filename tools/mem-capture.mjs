@@ -1,6 +1,6 @@
 // Shared by live hooks and replay tests. All summaries point back to source rows.
 import { sha256 } from './mem-journal-write.mjs'
-import { artifactPaths, snapshot, putBlob } from './mem-artifacts.mjs'
+import { artifactPaths, changedArtifacts, snapshot, snapshotVersions, putBlob } from './mem-artifacts.mjs'
 import { excerpt } from './mem-context.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -155,14 +155,10 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   }
   function* artifacts(row) {
     if (row.phase !== 'completed') return
-    for (const file of row.files || []) {
-      const { before, after } = file
-      if (!after || (before?.state === 'saved' && after.state === 'saved' && before.sha256 === after.sha256)) continue
-      if (after.state !== 'saved' && !(after.state === 'missing' && before?.state === 'saved')) continue
+    for (const artifact of changedArtifacts(row.files || [], row.tool)) {
       yield { who: 'system', kind: 'artifact', ws: row.ws, sid: row.sid, turnID: row.turnID, ts: row.ts,
-        text: `${after.state === 'missing' ? '删除' : '写入'} ${file.path}；工具 ${row.tool} 已完成；版本 ${after.sha256 || 'missing'}`,
-        path: file.path, versions: file, source: { type: 'tool.observation', toolEventID: row.id, callID: row.callID },
-        eventKey: keyOf('artifact', row.id, file.path) }
+        ...artifact, source: { type: 'tool.observation', toolEventID: row.id, callID: row.callID },
+        eventKey: keyOf('artifact', row.id, artifact.path) }
     }
   }
   function project(row) {
@@ -181,8 +177,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     const testPath = caseTools && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
       && testLocation(caseTools.tapPath, e.tool, e.input, ws, cwd) === call.testPath && call.testPath
     const paths = call?.files?.map((f) => f.path) || artifactPaths(e.tool, e.input, ws)
-    const files = paths.filter(p => p !== call?.testPath || testPath)
-      .map(p => ({ path: p, before: call?.files?.find(f => f.path === p) || { state: 'unknown' }, after: snapshot(ROOT, p) }))
+    const files = snapshotVersions(ROOT, paths.filter(p => p !== call?.testPath || testPath), call?.files, { includePath: false })
     const testFile = testPath && files.find(file => file.path === testPath)
     const caseTest = testFile && e.status === 'completed'
       ? caseTools.testObservation(e.input, e.result, testFile.before?.sha256, testFile.after?.sha256) : null

@@ -1,24 +1,13 @@
 // 只增不改的流。钩子进程走的「瘦写入」路径：
 // 只读尾部去重、拼一行、追加、fsync，不建反排索引——索引在常驻 MCP 里做。
-import {
-  appendFileSync, closeSync, mkdirSync, openSync, readFileSync,
-  readSync, statSync, writeFileSync, fsyncSync,
-} from 'node:fs'
+import { appendFileSync, closeSync, mkdirSync, openSync, statSync } from 'node:fs'
 import { HOME, MARKS, STREAM, loadCfg, diag, redact } from './config.mjs'
-import { createIntegrity, sha256 } from './evidence.mjs'
+import { createIntegrity } from './evidence.mjs'
+import { encodeMark, encodeRecord, isSpeech, readMarks as readLedgerMarks, speechFingerprint, speechWindow } from './ledger-records.mjs'
+import { readBytes, writeDurably } from './mem-journal-files.mjs'
 
 const TAIL_LINES = 2000
 const RECENT_LINES = 40
-
-function readFrom(file, start, end) {
-  let fd = null
-  try {
-    fd = openSync(file, 'r')
-    const buf = Buffer.alloc(Math.max(0, end - start))
-    if (buf.length) readSync(fd, buf, 0, buf.length, start)
-    return buf
-  } finally { if (fd !== null) try { closeSync(fd) } catch {} }
-}
 
 // 尾部窗口：eventKey 去重 + 内容指纹去重都在这里取。
 function tailState() {
@@ -32,38 +21,30 @@ function tailState() {
   let start = size
   while (start > 0 && (text.match(/\n/g) || []).length < TAIL_LINES && chunk <= 8 * 1024 * 1024) {
     start = Math.max(0, size - chunk)
-    text = readFrom(STREAM, start, size).toString('utf8')
+    const fd = openSync(STREAM, 'r')
+    try { text = readBytes(fd, start, size - start).toString('utf8') }
+    finally { try { closeSync(fd) } catch {} }
     chunk *= 2
   }
   let lines = text.split('\n').filter((l) => l.trim())
   if (start > 0) lines = lines.slice(1) // 第一行可能被截断
   lines = lines.slice(-TAIL_LINES)
-  for (const line of lines) {
+  const recentStart = lines.length - RECENT_LINES
+  for (const [i, line] of lines.entries()) {
     try {
       const d = JSON.parse(line)
       if (d.eventKey) keys.add(d.eventKey)
-    } catch {}
-  }
-  for (const line of lines.slice(-RECENT_LINES)) {
-    try {
-      const d = JSON.parse(line)
-      if (d.who !== 'he' && d.who !== 'me') continue
-      if (!d.text) continue
-      recent.set(fpOf(d), d.ts || 0)
+      if (i >= recentStart && d.text && isSpeech(d.who)) {
+        recent.set(speechFingerprint(d.who, d.sid, String(d.text)), d.ts || 0)
+      }
     } catch {}
   }
   return { keys, recent, size }
 }
 
-function fpOf(d) {
-  const text = String(d.text || '')
-  return `${d.who}|${d.sid || ''}|${text.length}|${text.slice(0, 48)}|${text.slice(-24)}`
-}
-
 export function writeLine(rec) {
   const line = JSON.stringify(rec) + '\n'
-  const fd = openSync(STREAM, 'a', 0o600)
-  try { writeFileSync(fd, line, 'utf8'); fsyncSync(fd) } finally { closeSync(fd) }
+  writeDurably(STREAM, line, 'a')
   return Buffer.byteLength(line, 'utf8')
 }
 
@@ -75,34 +56,16 @@ export function append(rec, opts = {}) {
   if (!text) return null
   if (cfg.redact) text = redact(text)
 
-  const d = {
-    ts: rec.ts || Date.now(),
-    who: rec.who || null,
-    ws: rec.ws || null,
-    wsName: rec.wsName || null,
-    sid: rec.sid || null,
-    turn: rec.turn ?? null,
-    text,
-    tool: rec.tool || null,
-    type: rec.type || null,
-    hash: sha256(text),
-  }
-  for (const key of ['id', 'eventKey', 'messageID', 'turnID', 'source', 'evidence', 'versions', 'workspace',
-    'files', 'status', 'artifact', 'completion', 'callId', 'path']) {
-    if (rec[key] !== undefined && rec[key] !== null) d[key] = rec[key]
-  }
+  const d = encodeRecord(rec, text, { hook: true })
 
   mkdirSync(HOME, { recursive: true })
   const tail = tailState()
   if (d.eventKey && tail.keys.has(d.eventKey)) return null
 
-  const speech = d.who === 'he' || d.who === 'me'
-  const dedupe = opts.dedupe !== false && !d.eventKey
-  if (speech && dedupe) {
-    const at = tail.recent.get(fpOf(d))
-    const winMs = text.length >= 12 ? 10 * 60 * 1000 : 60 * 1000
+  if (isSpeech(d.who) && opts.dedupe !== false && !d.eventKey) {
+    const at = tail.recent.get(speechFingerprint(d.who, d.sid, d.text))
     // 尾部窗口里记的是「写进来的时刻」还是事件时刻分不清，两种都挡。
-    if (at && Math.abs(d.ts - at) < winMs) return null
+    if (at && Math.abs(d.ts - at) < speechWindow(text)) return null
   }
 
   writeLine(d)
@@ -120,10 +83,7 @@ export function mark({ key, text, weight = 1, ws = null, wsName = null, sid = nu
   const body = String(text || '')
   if (!body) return null
   mkdirSync(HOME, { recursive: true })
-  const rec = {
-    ts: Date.now(), key: key || null, text: body, weight,
-    id: sha256(Date.now() + '|' + (key || '') + '|' + body).slice(0, 16), hash: sha256(body),
-  }
+  const rec = encodeMark(key, body, weight)
   appendFileSync(MARKS, JSON.stringify(rec) + '\n', 'utf8')
   try { createIntegrity(HOME, ['stream.jsonl', 'marks.jsonl']).record('marks.jsonl') } catch (e) {
     diag('integrity 记录失败：' + (e && e.message))
@@ -135,14 +95,4 @@ export function mark({ key, text, weight = 1, ws = null, wsName = null, sid = nu
   return rec
 }
 
-export function readMarks() {
-  const out = []
-  try {
-    const txt = readFileSync(MARKS, 'utf8')
-    for (const line of txt.split('\n')) {
-      if (!line.trim()) continue
-      try { out.push(JSON.parse(line)) } catch {}
-    }
-  } catch {}
-  return out
-}
+export const readMarks = () => readLedgerMarks(MARKS)

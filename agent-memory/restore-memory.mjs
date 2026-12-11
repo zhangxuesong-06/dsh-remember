@@ -63,7 +63,7 @@ function regularFile(root, name, required) {
 }
 
 function verifyCopy(ledger, format, blobs) {
-  const checkpoint = JSON.parse(fs.readFileSync(path.join(ledger, 'integrity.json'), 'utf8').replace(/^\uFEFF/, ''))
+  const checkpoint = readJson(path.join(ledger, 'integrity.json'))
   if (checkpoint?.version !== 1 || !object(checkpoint.files)) throw corrupt('integrity.json: invalid checkpoint')
   for (const [name, saved] of Object.entries(checkpoint.files)) {
     if (!format.journals.includes(name) || !object(saved) || !count(saved.bytes) || !count(saved.records)
@@ -121,10 +121,12 @@ function restore(adapter, input, output, layout) {
 
   const root = fs.mkdtempSync(path.join(parent, 'memory-restore-'))
   const ledger = adapter === 'dsh' ? path.join(root, adapter, name) : path.join(root, adapter)
+  const copy = (from, name) => fs.copyFileSync(from, path.join(ledger, name), fs.constants.COPYFILE_EXCL)
+  const required = new Set(['integrity.json', 'stream.jsonl', ...(manifest.files ?? [])])
   try {
     fs.mkdirSync(ledger, { recursive: true })
     for (const file of files) {
-      const from = regularFile(snapshot, file, ['integrity.json', 'stream.jsonl'].includes(file) || manifest.files?.includes(file))
+      const from = regularFile(snapshot, file, required.has(file))
       if (!from) continue
       if (format.state.includes(file)) {
         let state
@@ -134,7 +136,7 @@ function restore(adapter, input, output, layout) {
           throw corrupt(`${file}: invalid episode state`)
         }
       }
-      fs.copyFileSync(from, path.join(ledger, file), fs.constants.COPYFILE_EXCL)
+      copy(from, file)
     }
     const fromBlobs = path.join(snapshot, 'blobs')
     const blobDir = fs.lstatSync(fromBlobs, { throwIfNoEntry: false })
@@ -145,10 +147,7 @@ function restore(adapter, input, output, layout) {
     const missing = manifest.blobHashes?.find(hash => !present.has(hash))
     if (missing) throw new Error(`MISSING_BLOB: ${missing}`)
     if (blobs.length) fs.mkdirSync(path.join(ledger, 'blobs'))
-    for (const hash of blobs) {
-      const file = regularFile(fromBlobs, hash, true)
-      fs.copyFileSync(file, path.join(ledger, 'blobs', hash), fs.constants.COPYFILE_EXCL)
-    }
+    for (const hash of blobs) copy(regularFile(fromBlobs, hash, true), path.join('blobs', hash))
     const { streamBytes, ...verification } = verifyCopy(ledger, format, blobs)
     const backupBlobs = manifest.blobs?.linked + manifest.blobs?.copied
     if (!manifest.blobHashes && count(backupBlobs) && entries.length < backupBlobs) {

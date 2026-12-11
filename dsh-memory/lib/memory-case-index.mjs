@@ -2,10 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { debuglog } from 'node:util'
-import { spawn } from 'node:child_process'
+import { nodeRuntime, spawnBackground } from './background.mjs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
+import { readBytes as read } from './mem-journal-files.mjs'
 import { digest, key, projectCard, mode, referenceScope } from './memory-cards.mjs'
 
 const require = createRequire(import.meta.url)
@@ -115,10 +116,6 @@ function streamFile(source, stream) {
   return file
 }
 
-function read(fd, offset, bytes) {
-  const buffer = Buffer.allocUnsafe(bytes)
-  return buffer.subarray(0, fs.readSync(fd, buffer, 0, bytes, offset))
-}
 
 function hashPrefix(fd, offset) {
   const hash = createHash('sha256')
@@ -577,14 +574,11 @@ export function startCaseSync(adapter, root, format) {
   if (!supportedSource(adapter, format) || !path.isAbsolute(root)) return
   const key = `${adapter}:${root}`
   if (workers.has(key)) return workers.get(key)
-  const node = /[\\/]node(?:\.exe)?$/i.test(process.execPath) ? process.execPath : process.env.OPENCODE_NODE || 'node'
-  const child = spawn(node, [fileURLToPath(import.meta.url), '--sync', adapter, root, ...(format ? [format] : [])], {
-    detached: true, stdio: 'ignore', windowsHide: true,
-  })
-  child.on('error', error => debug('worker: %s', error.message))
+  const child = spawnBackground(nodeRuntime('OPENCODE_NODE'),
+    [fileURLToPath(import.meta.url), '--sync', adapter, root, ...(format ? [format] : [])],
+    error => debug('worker: %s', error.message))
   workers.set(key, child)
   child.once('close', () => workers.delete(key))
-  child.unref()
   return child
 }
 

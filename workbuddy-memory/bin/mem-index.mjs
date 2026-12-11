@@ -5,12 +5,17 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-let DatabaseSync = null
-try { ({ DatabaseSync } = require('node:sqlite')) } catch {}
+let DatabaseSync
+function databaseClass() {
+  if (DatabaseSync === undefined) {
+    try { ({ DatabaseSync } = require('node:sqlite')) } catch { DatabaseSync = null }
+  }
+  return DatabaseSync
+}
 
 const INDEX = (root) => path.join(root, 'index.db')
 export function indexExists(root) {
-  return !!DatabaseSync && fs.existsSync(INDEX(root))
+  return fs.existsSync(INDEX(root)) && !!databaseClass()
 }
 
 export function indexFresh(root, maxAge) {
@@ -30,10 +35,11 @@ function matchesStream(db, root) {
 }
 
 function open(root, readOnly = false) {
-  if (!DatabaseSync) return null
+  const Database = databaseClass()
+  if (!Database) return null
   let db
   try {
-    db = new DatabaseSync(INDEX(root), { readOnly })
+    db = new Database(INDEX(root), { readOnly })
     db.exec('PRAGMA busy_timeout=3000')
     if (readOnly) return db
     db.exec('PRAGMA journal_mode=WAL')
@@ -58,34 +64,44 @@ function tokensOf(text, tokenize) {
   return [...new Set(tokenize(text))].slice(0, 200).join(' ')
 }
 
+function documentWriter(db, tokenize) {
+  const insertDoc = db.prepare('INSERT INTO docs (id,ts,who,ws,sid,type,tool,episode_id,text) VALUES (?,?,?,?,?,?,?,?,?)')
+  const insertFts = db.prepare('INSERT INTO docs_fts (rowid,tokens) VALUES (?,?)')
+  return (id, row, episodeId) => {
+    insertDoc.run(id, row.ts || 0, row.who || '', row.ws || '', row.sid || '',
+      row.type || '', row.tool || '', episodeId, String(row.text || ''))
+    insertFts.run(id, tokensOf(row.text, tokenize))
+  }
+}
+
+function writeMeta(db, entries) {
+  const write = db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)')
+  for (const [key, value] of Object.entries(entries)) write.run(key, String(value))
+}
+
 export function buildIndex(root, store, tokenize) {
-  if (!DatabaseSync) return { ok: false, reason: 'node:sqlite unavailable' }
+  if (!databaseClass()) return { ok: false, reason: 'node:sqlite unavailable' }
   const db = open(root)
   if (!db) return { ok: false, reason: 'index open failed' }
   try {
     db.exec('BEGIN')
     db.exec('DELETE FROM docs; DELETE FROM episodes; DELETE FROM meta')
     db.exec(`DROP TABLE IF EXISTS docs_fts; CREATE VIRTUAL TABLE docs_fts USING fts5(tokens, content='')`)
-    const insertDoc = db.prepare('INSERT INTO docs (id,ts,who,ws,sid,type,tool,episode_id,text) VALUES (?,?,?,?,?,?,?,?,?)')
-    const insertFts = db.prepare('INSERT INTO docs_fts (rowid,tokens) VALUES (?,?)')
+    const insertDoc = documentWriter(db, tokenize)
     const insertEp = db.prepare(`INSERT INTO episodes
       (id,from_line,to_line,start_ts,end_ts,turns,chars,sid,ws,title,salience,emotion,domain)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     for (let i = 0; i < store.docs.length; i++) {
       const d = store.docs[i]
       if (!d) continue
-      const ep = store.episodeAt ? store.episodeAt(i) : null
-      insertDoc.run(i, d.ts || 0, d.who || '', d.ws || '', d.sid || '', d.type || '', d.tool || '', ep ? ep.id : 0, String(d.text || ''))
-      insertFts.run(i, tokensOf(d.text, tokenize))
+      insertDoc(i, d, store.episodeAt?.(i)?.id ?? 0)
     }
     for (const e of store.episodes || []) {
       insertEp.run(e.id, e.from, e.to, e.startTs, e.endTs, e.turns || 0, e.chars || 0,
         e.sid || '', e.ws || '', e.title || '', e.salience || 0, e.emotion || 0, e.domain || '')
     }
     const bytes = store.bytes
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('lines', String(store.docs.length))
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('bytes', String(bytes))
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('builtAt', String(Date.now()))
+    writeMeta(db, { lines: store.docs.length, bytes, builtAt: Date.now() })
     db.exec('COMMIT')
     return { ok: true, docs: store.docs.length, episodes: (store.episodes || []).length, bytes }
   } catch (error) {
@@ -95,7 +111,7 @@ export function buildIndex(root, store, tokenize) {
 }
 
 export function appendIndex(root, row, tokenize) {
-  if (!DatabaseSync || !fs.existsSync(INDEX(root))) return false
+  if (!indexExists(root)) return false
   if (fs.existsSync(path.join(root, '.index-building'))) return false
   const db = open(root)
   if (!db) return false
@@ -110,9 +126,7 @@ export function appendIndex(root, row, tokenize) {
     if (size - beforeBytes !== lineBytes && size - beforeBytes !== lineBytes + 1) return false
     const last = db.prepare('SELECT id FROM episodes ORDER BY id DESC LIMIT 1').get()
     const episodeId = last ? Number(last.id) : 0
-    db.prepare('INSERT INTO docs (id,ts,who,ws,sid,type,tool,episode_id,text) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(lines, row.ts || 0, row.who || '', row.ws || '', row.sid || '', row.type || '', row.tool || '', episodeId, String(row.text || ''))
-    db.prepare('INSERT INTO docs_fts (rowid,tokens) VALUES (?,?)').run(lines, tokensOf(row.text, tokenize))
+    documentWriter(db, tokenize)(lines, row, episodeId)
     if (episodeId) {
       if (row.who === 'he' || row.who === 'me') {
         db.prepare('UPDATE episodes SET end_ts=?, turns=turns+1, chars=chars+? WHERE id=?')
@@ -121,8 +135,7 @@ export function appendIndex(root, row, tokenize) {
         db.prepare('UPDATE episodes SET end_ts=? WHERE id=?').run(row.ts || 0, episodeId)
       }
     }
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('lines', String(lines + 1))
-    db.prepare('INSERT OR REPLACE INTO meta (key,value) VALUES (?,?)').run('bytes', String(size))
+    writeMeta(db, { lines: lines + 1, bytes: size })
     db.exec('COMMIT')
     return true
   } catch { return false } finally { db.close() }

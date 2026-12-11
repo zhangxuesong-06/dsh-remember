@@ -7,25 +7,23 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
+import { ADAPTERS } from './adapters/index.mjs'
+import { readJson as readConfig } from '../dsh-memory/lib/config-files.mjs'
 
-export const HARNESSES = ['dsh', 'opencode', 'workbuddy', 'zcode', 'codex']
+export const HARNESSES = Object.keys(ADAPTERS)
 
 function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-  } catch { return null }
+  try { return readConfig(file) } catch { return null }
 }
 
-function exists(file) {
-  try { return fs.existsSync(file) } catch { return false }
-}
-
-function includesSelfMemory(value) {
-  return JSON.stringify(value || '').includes('self-memory') || JSON.stringify(value || '').includes('agent-memory')
-}
+const exists = fs.existsSync
 
 export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(), codexHome = path.join(home, '.codex'), dshHome = '' } = {}) {
   const out = []
+  function add(id, installed, markers, install, details = {}) {
+    const { label, packageDir } = ADAPTERS[id].meta
+    out.push({ id, label, installed, ...details, markers: markers.filter(exists), adapter: path.join(repoRoot, packageDir), install })
+  }
 
   // ——— DSH ———
   const dshRoot = path.resolve(dshHome || path.join(home, '.dsh'))
@@ -49,15 +47,9 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
     return [{ id, manifest, registered, packageAvailable }]
   })
   if (exists(dshRoot) || profiles.length) {
-    out.push({
-      id: 'dsh',
-      label: 'DeepSeek Harness',
-      installed: exists(dshInstalled) || exists(dshConfig) || profiles.some(p => p.registered || p.packageAvailable),
-      profiles,
-      markers: [dshInstalled, dshConfig, ...profiles.map(p => p.manifest)].filter(exists),
-      adapter: path.join(repoRoot, 'dsh-memory'),
-      install: 'powershell -ExecutionPolicy Bypass -File dsh-memory/install.ps1',
-    })
+    add('dsh', exists(dshInstalled) || exists(dshConfig) || profiles.some(p => p.registered || p.packageAvailable),
+      [dshInstalled, dshConfig, ...profiles.map(p => p.manifest)],
+      'powershell -ExecutionPolicy Bypass -File dsh-memory/install.ps1', { profiles })
   }
 
   // ——— OpenCode ———
@@ -66,16 +58,12 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
   const ocConfigC = path.join(ocRoot, 'opencode.jsonc')
   const ocJson = readJson(ocConfig) || readJson(ocConfigC)
   const ocPlugins = ocJson && Array.isArray(ocJson.plugins) ? ocJson.plugins : []
-  const ocInstalled = ocPlugins.some((p) => includesSelfMemory(p)) || exists(path.join(home, '.opencode-mem', 'stream.jsonl'))
-  if (exists(ocRoot) || exists(path.join(home, '.opencode-mem'))) {
-    out.push({
-      id: 'opencode',
-      label: 'OpenCode',
-      installed: !!ocInstalled,
-      markers: [ocConfig, ocConfigC, path.join(home, '.opencode-mem')].filter(exists),
-      adapter: path.join(repoRoot, 'plugin', 'self-memory'),
-      install: '把 plugin/self-memory 的绝对路径加进 ~/.config/opencode/opencode.json 的 plugins',
-    })
+  const ocMemory = path.join(home, '.opencode-mem')
+  if (exists(ocRoot) || exists(ocMemory)) {
+    const installed = ocPlugins.some(p => /self-memory|agent-memory/.test(JSON.stringify(p || '')))
+      || exists(path.join(ocMemory, 'stream.jsonl'))
+    add('opencode', installed, [ocConfig, ocConfigC, ocMemory],
+      '把 plugin/self-memory 的绝对路径加进 ~/.config/opencode/opencode.json 的 plugins')
   }
 
   // ——— WorkBuddy ———
@@ -86,14 +74,7 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
   const wbHooks = wbJson && wbJson.hooks ? JSON.stringify(wbJson.hooks) : ''
   const wbInstalled = wbHooks.includes('self-memory') || exists(wbSkill)
   if (exists(wbRoot)) {
-    out.push({
-      id: 'workbuddy',
-      label: 'WorkBuddy',
-      installed: !!wbInstalled,
-      markers: [wbSettings, wbSkill].filter(exists),
-      adapter: path.join(repoRoot, 'workbuddy-memory'),
-      install: 'node workbuddy-memory/install.mjs',
-    })
+    add('workbuddy', wbInstalled, [wbSettings, wbSkill], 'node workbuddy-memory/install.mjs')
   }
 
   // ——— ZCode ———
@@ -106,14 +87,8 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
   const zcConfigured = /zcode-memory|hx-local/.test(zcConfigText)
   const zcInstalled = zcConfigured || exists(zcLegacyStream) || exists(zcSharedStream)
   if (exists(zcRoot)) {
-    out.push({
-      id: 'zcode',
-      label: 'ZCode',
-      installed: !!zcInstalled,
-      markers: [zcCliConfig, zcLegacyStream, zcSharedStream].filter(exists),
-      adapter: path.join(repoRoot, 'zcode-memory'),
-      install: 'node agent-memory/tools/zcode-market.mjs（然后在插件市场里安装 zcode-memory，重启 ZCode）',
-    })
+    add('zcode', zcInstalled, [zcCliConfig, zcLegacyStream, zcSharedStream],
+      'node agent-memory/tools/zcode-market.mjs（然后在插件市场里安装 zcode-memory，重启 ZCode）')
   }
 
   const codexConfig = path.join(codexHome, 'config.toml')
@@ -122,14 +97,7 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
     try {
       configured = /^\[plugins\."codex-memory@local-agent-memory"\]\s*$/m.test(fs.readFileSync(codexConfig, 'utf8'))
     } catch {}
-    out.push({
-      id: 'codex',
-      label: 'Codex',
-      installed: configured,
-      markers: [codexConfig].filter(exists),
-      adapter: path.join(repoRoot, 'codex-memory'),
-      install: 'node codex-memory/install.mjs',
-    })
+    add('codex', configured, [codexConfig], 'node codex-memory/install.mjs')
   }
   return out
 }

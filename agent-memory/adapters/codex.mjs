@@ -3,12 +3,13 @@ import path from 'node:path'
 export const meta = {
   id: 'codex',
   label: 'Codex',
+  packageDir: 'codex-memory',
   capabilities: ['hook.stdin', 'hook.process', 'skill'],
   entry: 'codex-memory/hook.mjs',
 }
 
 export function plan({ repoRoot }) {
-  const adapter = path.join(repoRoot, 'codex-memory')
+  const adapter = path.join(repoRoot, meta.packageDir)
   return {
     harness: meta.id,
     adapter,

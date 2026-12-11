@@ -1,7 +1,8 @@
 // 每条会话的跨进程状态：钩子一次一进程，锚指纹、已展示过的段、沉默闸计数得落盘。
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { SESSIONS, diag } from './config.mjs'
+import { readJson, replaceText } from './config-files.mjs'
 
 const EMPTY = { titleWritten: false, shownIds: [], idleTurns: 0, lastCue: '', compacted: false }
 
@@ -15,7 +16,7 @@ export function sessPath(sid) {
 
 export function loadSession(sid) {
   try {
-    const value = JSON.parse(readFileSync(sessPath(sid), 'utf8').replace(/^\uFEFF/, ''))
+    const value = readJson(sessPath(sid))
     if (value && typeof value === 'object') return { ...EMPTY, ...value }
   } catch {}
   return { ...EMPTY, shownIds: [] }
@@ -24,10 +25,7 @@ export function loadSession(sid) {
 export function saveSession(sid, state) {
   try {
     mkdirSync(SESSIONS, { recursive: true })
-    const file = sessPath(sid)
-    const tmp = file + '.tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 8)
-    writeFileSync(tmp, JSON.stringify({ ...EMPTY, ...state }), 'utf8')
-    renameSync(tmp, file)
+    replaceText(sessPath(sid), JSON.stringify({ ...EMPTY, ...state }))
     return true
   } catch (e) { diag('sessions 写失败：' + (e && e.message)); return false }
 }

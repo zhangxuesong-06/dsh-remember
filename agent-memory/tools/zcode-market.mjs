@@ -8,6 +8,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { buildPackage, replacePackage } from './build-package.mjs'
+import { readJson as readConfig, replaceText, timestampedBackup } from '../../dsh-memory/lib/config-files.mjs'
 
 const HOME = os.homedir()
 
@@ -30,25 +31,15 @@ function log(msg) { console.log((dry ? '[dry-run] ' : '') + msg) }
 
 function readJson(file, fallback) {
   if (!fs.existsSync(file)) return fallback
-  try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) } catch (error) {
+  try { return readConfig(file) } catch (error) {
     // 宁可不装，也不要把坏文件读成空对象再写回去——那会顺手丢掉别的插件键。
     throw new Error(`配置文件读不出来，已中止（没有覆盖）：${file} — ${error.message}`)
   }
 }
 
-function backup(file) {
-  if (!fs.existsSync(file)) return null
-  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
-  const dest = `${file}.bak-${stamp}`
-  fs.copyFileSync(file, dest)
-  return dest
-}
-
 function writeJsonAtomic(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  const tmp = file + '.tmp-' + process.pid
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + '\n', 'utf8')
-  fs.renameSync(tmp, file)
+  replaceText(file, JSON.stringify(value, null, 2) + '\n', '.tmp-' + process.pid)
 }
 
 function copyTree(src, dest) {
@@ -59,6 +50,22 @@ function copyTree(src, dest) {
     if (ent.isDirectory()) copyTree(from, to)
     else if (ent.isFile()) fs.copyFileSync(from, to)
   }
+}
+
+function writeSettings(file, value) {
+  if (fs.existsSync(file)) {
+    const saved = timestampedBackup(file)
+    fs.copyFileSync(file, saved)
+    log('  备份：' + saved)
+  }
+  writeJsonAtomic(file, value)
+}
+
+function readPluginConfig() {
+  const cfg = readJson(CONFIG, {})
+  cfg.plugins = cfg.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {}
+  cfg.plugins.enabledPlugins = cfg.plugins.enabledPlugins || {}
+  return cfg
 }
 
 function buildSuperpowers() {
@@ -82,12 +89,6 @@ function buildSuperpowers() {
       })
     })
   }
-}
-
-function buildMemory() {
-  const dest = path.join(MARKET_ROOT, 'plugins', 'zcode-memory')
-  log(`zcode-memory → ${dest}`)
-  if (!dry) buildPackage('zcode', dest)
 }
 
 function requestedPlugins() {
@@ -145,24 +146,14 @@ function register(requested) {
   if (at >= 0) list[at] = { ...list[at], ...entry }
   else list.push(entry)
   log(`注册到 ${KNOWN}（${list.length} 个市场）`)
-  if (!dry) {
-    const bak = backup(KNOWN)
-    if (bak) log('  备份：' + bak)
-    writeJsonAtomic(KNOWN, { version: 1, marketplaces: list })
-  }
+  if (!dry) writeSettings(KNOWN, { version: 1, marketplaces: list })
 
-  const cfg = readJson(CONFIG, {})
-  cfg.plugins = cfg.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {}
+  const cfg = readPluginConfig()
   cfg.plugins.enabled = cfg.plugins.enabled !== false
-  cfg.plugins.enabledPlugins = cfg.plugins.enabledPlugins || {}
   cfg.plugins.extraKnownMarketplaces = cfg.plugins.extraKnownMarketplaces || {}
   cfg.plugins.extraKnownMarketplaces[MARKET_ID] = { source: { source: 'directory', path: MARKET_ROOT } }
   log(`注册到 ${CONFIG} 的 plugins.extraKnownMarketplaces`)
-  if (!dry) {
-    const bak = backup(CONFIG)
-    if (bak) log('  备份：' + bak)
-    writeJsonAtomic(CONFIG, cfg)
-  }
+  if (!dry) writeSettings(CONFIG, cfg)
 }
 
 // 直接安装：复制到 cache/<market>/<name>/<version>，写 installed_plugins.json，
@@ -204,25 +195,21 @@ function install(requested) {
   }
 
   if (dry) return
-  const bakDb = backup(INSTALLED)
-  if (bakDb) log('  备份：' + bakDb)
-  writeJsonAtomic(INSTALLED, { version: 1, plugins: list })
+  writeSettings(INSTALLED, { version: 1, plugins: list })
 
-  const cfg = readJson(CONFIG, {})
-  cfg.plugins = cfg.plugins && typeof cfg.plugins === 'object' ? cfg.plugins : {}
+  const cfg = readPluginConfig()
   cfg.plugins.enabled = true
-  cfg.plugins.enabledPlugins = cfg.plugins.enabledPlugins || {}
   for (const id of enabled) cfg.plugins.enabledPlugins[id] = true
-  const bakCfg = backup(CONFIG)
-  if (bakCfg) log('  备份：' + bakCfg)
-  writeJsonAtomic(CONFIG, cfg)
+  writeSettings(CONFIG, cfg)
   log(`已启用：${enabled.join('、')}`)
 }
 
 try {
   log(`市场根：${MARKET_ROOT}`)
   if (withSuperpowers) buildSuperpowers()
-  buildMemory()
+  const memoryPackage = path.join(MARKET_ROOT, 'plugins', 'zcode-memory')
+  log(`zcode-memory → ${memoryPackage}`)
+  if (!dry) buildPackage('zcode', memoryPackage)
   const requested = requestedPlugins()
   register(requested)
   install(requested)

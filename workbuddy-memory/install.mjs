@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { copyPackageFiles } from '../agent-memory/tools/build-package.mjs'
+import { replaceText, timestampedBackup } from '../dsh-memory/lib/config-files.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const home = os.homedir()
@@ -11,21 +13,14 @@ const skillDir = path.join(home, '.workbuddy', 'skills', 'self-memory')
 const binDir = path.join(skillDir, 'bin')
 const settingsPath = path.join(home, '.workbuddy', 'settings.json')
 
-fs.mkdirSync(binDir, { recursive: true })
-for (const [from, to] of [
-  [path.join(here, '../dsh-memory/lib/evidence-files.mjs'), path.join(binDir, 'evidence-files.mjs')],
-  [path.join(here, '../dsh-memory/lib/mem-recall.mjs'), path.join(binDir, 'mem-recall.mjs')],
-  ...['memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-tools.mjs', 'memory-method-recall.mjs', 'tokenize.mjs'].map(name =>
-    [path.join(here, '../dsh-memory/lib', name), path.join(binDir, name)]),
-  [path.join(here, 'bin', 'mem-evidence.mjs'), path.join(binDir, 'mem-evidence.mjs')],
-  [path.join(here, 'bin', 'mem-maintenance.mjs'), path.join(binDir, 'mem-maintenance.mjs')],
-  [path.join(here, 'bin', 'mem-index.mjs'), path.join(binDir, 'mem-index.mjs')],
-  [path.join(here, 'bin', 'mem.mjs'), path.join(binDir, 'mem.mjs')],
-  [path.join(here, 'SKILL.md'), path.join(skillDir, 'SKILL.md')],
-]) {
-  fs.copyFileSync(from, to)
-  console.log('复制 ' + to)
-}
+copyPackageFiles(skillDir, here, [
+  ['../tools/mem-artifacts.mjs', 'bin/artifact-files.mjs'],
+  ['../tools/mem-journal-files.mjs', 'bin/mem-journal-files.mjs'],
+  ...['evidence-files', 'mem-recall', 'background', 'cli-read', 'episode-segments', 'ledger-records', 'maintenance-files',
+    'memory-cards', 'memory-case-index', 'memory-case-tools', 'memory-method-recall', 'memory-text', 'retrieve',
+    'signal', 'tokenize'].map(name => [`../dsh-memory/lib/${name}.mjs`, `bin/${name}.mjs`]),
+  'bin/mem-evidence.mjs', 'bin/mem-maintenance.mjs', 'bin/mem-index.mjs', 'bin/mem.mjs', 'SKILL.md',
+], to => console.log('复制 ' + to))
 
 if (!fs.existsSync(settingsPath)) {
   console.log('找不到 ' + settingsPath + '；脚本已装好，但 hook 需要手动挂。')
@@ -39,7 +34,7 @@ try { settings = JSON.parse(original) } catch (error) {
   process.exit(1)
 }
 
-const backup = settingsPath + '.bak-' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+const backup = timestampedBackup(settingsPath)
 fs.writeFileSync(backup, original, 'utf8')
 console.log('备份 ' + backup)
 
@@ -72,9 +67,7 @@ upsert('Stop')
 upsert('SubagentStop', { timeout: 20 })
 registered.push('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop')
 
-const tmp = settingsPath + '.tmp'
-fs.writeFileSync(tmp, JSON.stringify(settings, null, 2), 'utf8')
-fs.renameSync(tmp, settingsPath)
+replaceText(settingsPath, JSON.stringify(settings, null, 2), '.tmp')
 console.log('已注册 hook：' + registered.join(', '))
 console.log('捕获工具：' + TOOLS)
 console.log('重开一次 WorkBuddy 让新 hook 生效。')

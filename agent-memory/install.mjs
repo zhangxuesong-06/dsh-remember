@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { detectHarnesses, chooseHarness, HARNESSES } from './detect.mjs'
 import { ADAPTERS } from './adapters/index.mjs'
+import { replaceText, timestampedBackup } from '../dsh-memory/lib/config-files.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const REPO = path.resolve(HERE, '..')
@@ -51,12 +52,10 @@ function updateOpencodeConfig(plan) {
   json.plugins = Array.isArray(json.plugins) ? json.plugins : []
   const already = json.plugins.some((p) => String(p).replace(/\\/g, '/') === plan.pluginPath)
   if (already) return { changed: false, file }
-  const backup = file + '.bak-' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)
+  const backup = timestampedBackup(file)
   fs.copyFileSync(file, backup)
   json.plugins.push(plan.pluginPath)
-  const tmp = file + '.tmp'
-  fs.writeFileSync(tmp, JSON.stringify(json, null, 2), 'utf8')
-  fs.renameSync(tmp, file)
+  replaceText(file, JSON.stringify(json, null, 2), '.tmp')
   return { changed: true, file, backup }
 }
 

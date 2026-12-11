@@ -14,14 +14,7 @@ try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 . (Join-Path $PSScriptRoot 'tools\pnpm-entry.ps1')
 
 $src     = $PSScriptRoot
-$dsh     = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
-$dsh     = [System.IO.Path]::GetFullPath($dsh)
-$profDir = Join-Path $dsh "profiles\$Profile"
-$pkgFile = Join-Path $profDir 'package.json'
-$lockFile = Join-Path $profDir 'pnpm-lock.yaml'
-$managed = Test-Path -LiteralPath (Join-Path $profDir 'pnpm-workspace.yaml') -PathType Leaf
-$nmDir   = Join-Path $dsh 'profiles\node_modules'
-$dest    = Join-Path $nmDir 'dsh-memory'
+$dsh, $profDir, $pkgFile, $lockFile, $dest, $managed = Get-DshProfileLayout $Profile
 $shared  = Join-Path $env:USERPROFILE '.agent-memory\dsh'
 $dataDir = if ($env:DSH_MEMORY_HOME) { $env:DSH_MEMORY_HOME }
            elseif (-not $env:DSH_HOME -and (Test-Path -LiteralPath $shared)) { $shared }
@@ -50,8 +43,7 @@ if ($DryRun) {
 $needsRegister = $false
 if ($managed) {
   $spec = 'link:../node_modules/dsh-memory'
-  $manifest = Get-Content -LiteralPath $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json
-  $recorded = $manifest.dependencies.'dsh-memory'
+  $recorded = (Read-DshProfileManifest $pkgFile).dependencies.'dsh-memory'
   if ($recorded -and $recorded -ne $spec) {
     throw "$Profile profile 已从其他来源登记 dsh-memory：$recorded。请先移除该依赖再安装。"
   }
@@ -79,11 +71,8 @@ Write-Host "插件已复制。"
 
 # 3) 把共享目录登记成本地依赖，供插件管理器显示「已安装」
 if ($needsRegister) {
-  if (Test-Path -LiteralPath $lockFile) { Copy-Item -LiteralPath $lockFile -Destination "$lockFile.bak-$stamp" -Force }
-  $pnpmArgs = @('--dir', $profDir) + (Get-DshPnpmStoreArgs -ProfileDir $profDir) + @('--offline', '--ignore-scripts', '--reporter=append-only', 'add', $spec)
-  Invoke-DshPnpm -Invoker $invoker -Arguments $pnpmArgs
-  $after = Get-Content -LiteralPath $pkgFile -Raw -Encoding UTF8 | ConvertFrom-Json
-  if ($after.dependencies.'dsh-memory' -ne $spec) { throw "[dsh-memory] pnpm 登记后 package.json 里没有 $spec。" }
+  Invoke-DshPnpm -Invoker $invoker -LockFile $lockFile -Stamp $stamp -Arguments @('--offline', '--ignore-scripts', '--reporter=append-only', 'add', $spec)
+  if ((Read-DshProfileManifest $pkgFile).dependencies.'dsh-memory' -ne $spec) { throw "[dsh-memory] pnpm 登记后 package.json 里没有 $spec。" }
   if (-not (Test-Path -LiteralPath $localManifest)) { throw "[dsh-memory] pnpm 登记后没有生成 $localManifest。" }
   Write-Host "已登记 $Profile profile 依赖 -> $spec"
 } elseif ($managed) {
@@ -91,9 +80,7 @@ if ($needsRegister) {
 }
 
 # 4) 加进 bundles（幂等）
-$patch = Join-Path $dest 'tools\patch-profile.mjs'
-node $patch $profDir 'dsh-memory'
-if ($LASTEXITCODE -ne 0) { throw "更新 profile 失败（node exit $LASTEXITCODE）" }
+Update-DshProfileBundle $dest $profDir
 
 # 5) 生成 config
 if (-not (Test-Path -LiteralPath $cfgFile)) {

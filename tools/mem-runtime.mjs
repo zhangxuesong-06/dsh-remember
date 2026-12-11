@@ -14,7 +14,7 @@ import { readBlob } from './mem-artifacts.mjs'
 import { facetsOf, parseScope, matchScope, expandQuery, buildMap, vocabFromAliases, suggestAlias } from './mem-facets.mjs'
 import { buildAssoc, expandAssoc, assocStats } from './mem-assoc.mjs'
 import { tok } from './mem-tokenize.mjs'
-import { compactLimit, compactQuotes, compactRecall } from './mem-recall.mjs'
+import { addPostings, scorePosting, compactLimit, compactQuotes, compactRecall, halfLifeBoost, powerDecay } from './mem-recall.mjs'
 
 export { tok }
 
@@ -112,36 +112,27 @@ function recency(ts, now = Date.now(), params = {}) {
   if ((params.mode || 'boost') === 'boost') {
     const boost = Math.max(0, Number(params.boost ?? 0.5))
     const halfLife = Math.max(0.01, Number(params.halfLife ?? 3))
-    return 1 + boost * Math.pow(0.5, days / halfLife)
+    return halfLifeBoost(days, boost, halfLife)
   }
-  const t0 = Math.max(0.01, Number(params.t0 ?? 0.25))
-  const alpha = Math.max(0, Number(params.alpha ?? 0.8))
-  const floor = Math.min(1, Math.max(0, Number(params.floor ?? 0.03)))
-  return floor + (1 - floor) * Math.pow(1 + days / t0, -alpha)
+  return powerDecay(days, params, 1, 1)
 }
 
 function buildPostingIndex(docs, cache = { post: new Map(), dl: [], total: 0, docsLen: 0 }) {
   for (let i = cache.docsLen; i < docs.length; i++) {
-    const t = tok(docs[i].text)
-    cache.dl.push(t.length)
-    cache.total += t.length
-    const tf = new Map()
-    for (const x of t) tf.set(x, (tf.get(x) || 0) + 1)
-    for (const [k, v] of tf) {
-      let a = cache.post.get(k); if (!a) { a = []; cache.post.set(k, a) }
-      a.push(i, v)
-    }
+    const length = addPostings(cache.post, i, tok(docs[i].text))
+    cache.dl.push(length)
+    cache.total += length
   }
   cache.docs = docs
   cache.docsLen = docs.length
   return cache
 }
 
-function extendPostingIndex(cache, docs) {
-  if (!cache || !cache.post || docs.length < cache.docsLen) return null
+function refreshPostingIndex(docs, cache) {
+  if (!cache?.post || docs.length <= cache.docsLen) return buildPostingIndex(docs)
   // 只接受“尾部追加”：旧前缀的 id 必须完全没变；否则重建。
   for (let i = 0; i < cache.docsLen; i++) {
-    if ((cache.docs[i] && cache.docs[i].id) !== (docs[i] && docs[i].id)) return null
+    if (cache.docs[i]?.id !== docs[i]?.id) return buildPostingIndex(docs)
   }
   return buildPostingIndex(docs, cache)
 }
@@ -196,38 +187,31 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
   // 别名扩展：同义词表是模型能维护的那部分，错了也只是召回差一点。
   const { extra, hit } = expandQuery(query, aliases)
 
-  let post, dl, total
-  if (!ws && !scope) {
+  let index
+  if (ws || scope) index = buildPostingIndex(pool)
+  else {
     const stamp = fileStamp(STREAM)
     if (_docIndexCache.stamp !== stamp || !_docIndexCache.post) {
-      const extended = _docIndexCache.docsLen && docs.length > _docIndexCache.docsLen
-        ? extendPostingIndex(_docIndexCache, docs)
-        : null
-      _docIndexCache = extended || { stamp, ...buildPostingIndex(docs) }
+      _docIndexCache = refreshPostingIndex(docs, _docIndexCache)
       _docIndexCache.stamp = stamp
     }
-    post = _docIndexCache.post
-    dl = _docIndexCache.dl
-    total = _docIndexCache.total
-  } else {
-    const idx = buildPostingIndex(pool)
-    post = idx.post; dl = idx.dl; total = idx.total
+    index = _docIndexCache
   }
+  const { post, dl, total } = index
   const N = pool.length, avg = total / N || 1, K1 = rankCfg.bm25.k1, B = rankCfg.bm25.b
   const sc = new Map()
-  const add = (term, weight) => {
-    const a = post.get(term); if (!a) return
-    const df = a.length / 2
-    const idf = Math.log(1 + (N - df + 0.5) / (df + 0.5)) * weight
-    for (let i = 0; i < a.length; i += 2) {
-      const id = a[i], tf = a[i + 1], L = dl[id] || 1
-      sc.set(id, (sc.get(id) || 0) + idf * ((tf * (K1 + 1)) / (tf + K1 * (1 - B + B * L / avg))))
-    }
+  const hitCount = new Map()
+  const qterms = [...new Set(tok(query))]
+  const add = (term, weight, hits) => {
+    const posting = post.get(term)
+    if (posting) scorePosting(sc, posting, dl, N, avg, K1, B, weight, hits)
   }
-  for (const t of new Set(tok(query))) {
+  for (const t of qterms) {
     if (t.length === 1 && /[\u4e00-\u9fff]/.test(t)) {
       for (const k of post.keys()) if (k.length === 2 && k.includes(t)) add(k, 0.35)
-    } else add(t, 1)
+      const exact = post.get(t)
+      if (exact) for (let i = 0; i < exact.length; i += 2) hitCount.set(exact[i], (hitCount.get(exact[i]) || 0) + 1)
+    } else add(t, 1, hitCount)
   }
   for (const w of extra) for (const t of new Set(tok(w))) add(t, 0.7)
 
@@ -246,27 +230,22 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
   // 覆盖率：查询里的词，这条记录命中了几成。
   // BM25 永远能返回点什么——「量子纠缠」也会因为「时间」两个字命中一条无关记录。
   // 所以"空召回"几乎不存在，触发提示要靠覆盖率，不能靠 hits.length。
-  const qterms = [...new Set(tok(query))]
-  const hitCount = new Map()
-  for (const t of qterms) {
-    const a = post.get(t)
-    if (!a) continue
-    for (let i = 0; i < a.length; i += 2) hitCount.set(a[i], (hitCount.get(a[i]) || 0) + 1)
-  }
   const coverage = (id) => (qterms.length ? (hitCount.get(id) || 0) / qterms.length : 0)
 
   // 别名与原词占同一个覆盖位置；联想词不算直接证据。
-  const aliasGroups = Object.entries(aliases).map(([k, values]) => [k, ...(Array.isArray(values) ? values : [])])
-    .map((g) => g.map((x) => String(x).toLowerCase()).filter(Boolean))
-    .filter((g) => g.some((w) => String(query).toLowerCase().includes(w)))
+  const lowerQuery = String(query).toLowerCase()
+  const aliasGroups = Object.entries(aliases).flatMap(([key, values]) => {
+    const words = [key, ...(Array.isArray(values) ? values : [])].map(value => String(value).toLowerCase()).filter(Boolean)
+    const terms = new Set(words.filter(word => lowerQuery.includes(word)).flatMap(tok))
+    return terms.size ? [{ words, terms }] : []
+  })
   const effectiveCoverage = (id) => {
     if (!aliasGroups.length) return coverage(id)
     const doc = String(pool[id].text).toLowerCase()
     const present = new Set(qterms.filter((t) => post.get(t)?.some((v, i) => i % 2 === 0 && v === id)))
-    for (const group of aliasGroups) {
-      if (!group.some((w) => doc.includes(w))) continue
-      for (const word of group.filter((w) => String(query).toLowerCase().includes(w))) {
-        for (const t of tok(word)) if (qterms.includes(t)) present.add(t)
+    for (const { words, terms } of aliasGroups) {
+      if (words.some(word => doc.includes(word))) {
+        for (const term of qterms) if (terms.has(term)) present.add(term)
       }
     }
     return qterms.length ? present.size / qterms.length : 0
@@ -276,10 +255,14 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
   // 摘要只当索引：episode 是派生观察，不应该在默认回忆里压过原话；
   // artifact 是定位产物的锚点，略低于原话但仍可用。
   const kindWeight = (d) => (rankCfg.kindWeight[d.kind] ?? 1) * (rankCfg.whoWeight[d.who] ?? 1)
-  const scored = [...sc.entries()]
-    .filter(([i]) => effectiveCoverage(i) >= minCoverage)
-    .map(([i, s]) => ({ ...pool[i], score: s * recency(pool[i].ts, now, rankCfg.recency) * kindWeight(pool[i]), coverage: +effectiveCoverage(i).toFixed(2) }))
-    .sort((a, b) => b.score - a.score)
+  const scored = []
+  for (const [id, raw] of sc) {
+    const coverage = effectiveCoverage(id)
+    if (!(coverage >= minCoverage)) continue
+    const doc = pool[id]
+    scored.push({ ...doc, score: raw * recency(doc.ts, now, rankCfg.recency) * kindWeight(doc), coverage: +coverage.toFixed(2) })
+  }
+  scored.sort((a, b) => b.score - a.score)
 
   // 同一条消息可能被 context 和 text.ended 各写一次；旧数据还可能有整段重复。
   // 这里只做派生视图去重，不改原始账本。
