@@ -4,7 +4,8 @@ import { parseArgs } from 'node:util'
 import { createJournal, scanFile } from '../tools/mem-journal.mjs'
 import { verifyBlobs as verifyOpenCodeBlobs } from '../tools/mem-verify-blobs.mjs'
 import { createIntegrity, scan, verifyBlobs as verifyDshBlobs } from '../dsh-memory/lib/evidence.mjs'
-import { portableCaseFormat, RESTORE_ORIGIN_FILE } from '../dsh-memory/lib/memory-case-index.mjs'
+import { portableCaseFormat } from '../dsh-memory/lib/memory-case-index.mjs'
+import { RESTORE_ORIGIN_FILE, restoreSegments, sha256 } from '../tools/mem-journal-files.mjs'
 
 const journal = {
   origin: 'root',
@@ -39,6 +40,17 @@ const corrupt = detail => new Error(`CORRUPT_SNAPSHOT: ${detail}`)
 const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
 const count = value => Number.isSafeInteger(value) && value >= 0
 const object = value => value && typeof value === 'object' && !Array.isArray(value)
+
+function validateSegments(segments, streams, streamBytes) {
+  const roots = new Set()
+  for (const { originalRoot, streamBytes: boundary } of segments) {
+    if (originalRoot.includes('\0') || roots.has(originalRoot)) throw new Error('Invalid restore segment root')
+    roots.add(originalRoot)
+    for (const stream of streams) {
+      if (boundary[stream] > streamBytes[stream]) throw new Error(`Invalid restore boundary for ${stream}`)
+    }
+  }
+}
 
 function comparablePath(value) {
   if (process.platform !== 'win32') return path.resolve(value)
@@ -106,7 +118,8 @@ function restore(adapter, input, output, layout) {
   const originalRoot = manifest?.caseRoot ?? originalPath
   const files = [...format.journals, ...format.state]
   if (![originalRoot, originalPath].every(value => typeof value === 'string' && path.isAbsolute(value))
-    || (manifest.files !== undefined && (!Array.isArray(manifest.files) || !manifest.files.every(name => files.includes(name))))
+    || (manifest.files !== undefined && (!Array.isArray(manifest.files)
+      || !manifest.files.every(name => name === RESTORE_ORIGIN_FILE || files.includes(name))))
     || (manifest.blobHashes !== undefined && (!Array.isArray(manifest.blobHashes)
       || !manifest.blobHashes.every(hash => typeof hash === 'string' && hashName.test(hash))))) {
     throw corrupt(`manifest.json: invalid ${adapter} backup manifest`)
@@ -153,7 +166,25 @@ function restore(adapter, input, output, layout) {
     if (!manifest.blobHashes && count(backupBlobs) && entries.length < backupBlobs) {
       throw new Error(`MISSING_BLOB: legacy manifest recorded ${backupBlobs} entries, found ${entries.length}`)
     }
-    fs.writeFileSync(path.join(ledger, RESTORE_ORIGIN_FILE), JSON.stringify({ adapter, originalRoot, streamBytes, format: layout }), { flag: 'wx' })
+    let origin = { adapter, originalRoot, streamBytes, format: layout }
+    if (required.has(RESTORE_ORIGIN_FILE) || manifest.restoreOriginHash !== undefined) {
+      const originFile = regularFile(snapshot, RESTORE_ORIGIN_FILE, true)
+      try {
+        const bytes = fs.readFileSync(originFile)
+        if (manifest.restoreOriginHash !== sha256(bytes)) throw new Error('hash mismatch')
+        const prior = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''))
+        if (prior?.adapter !== adapter || prior.format !== layout) throw new Error('adapter or journal format mismatch')
+        const streams = ['stream', 'tools'].filter(stream => stream in streamBytes)
+        const segments = restoreSegments(prior, streams).map(({ originalRoot, streamBytes }) => ({ originalRoot, streamBytes }))
+        const last = segments.at(-1).streamBytes
+        if (streams.some(stream => last[stream] < streamBytes[stream])) {
+          segments.push({ originalRoot, streamBytes })
+        }
+        validateSegments(segments, streams, streamBytes)
+        origin = { adapter, format: layout, segments }
+      } catch (error) { throw corrupt(`${RESTORE_ORIGIN_FILE}: ${error.message}`) }
+    }
+    fs.writeFileSync(path.join(ledger, RESTORE_ORIGIN_FILE), JSON.stringify(origin), { flag: 'wx' })
     return { adapter, root, ledger, verification }
   } catch (error) {
     if (path.dirname(root) === parent) fs.rmSync(root, { recursive: true, force: true })

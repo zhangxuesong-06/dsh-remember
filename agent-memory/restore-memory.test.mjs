@@ -8,6 +8,7 @@ import { test } from 'node:test'
 import { createJournal, sha256 } from '../tools/mem-journal.mjs'
 import { putBlob } from '../tools/mem-artifacts.mjs'
 import { Ledger } from '../dsh-memory/lib/store.mjs'
+import { RESTORE_ORIGIN_FILE } from '../tools/mem-journal-files.mjs'
 
 const repo = fileURLToPath(new URL('..', import.meta.url))
 const cue = 'synthetic_restore_export'
@@ -121,10 +122,13 @@ for (const [adapter, format] of Object.entries(adapters)) {
   test(`${adapter} 快照脱离原库后，原引用、正文、角色与证据可回读`, async t => {
     const base = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'memory-recovery-'))
     t.after(() => fs.rmSync(base, { recursive: true, force: true }))
-    const project = path.join(base, 'synthetic project')
+    const fixtureOutput = process.env.MEMORY_T09_FIXTURES
+    const fixtureDirectory = fixtureOutput ? path.join(path.resolve(fixtureOutput), adapter) : null
+    if (fixtureDirectory) fs.mkdirSync(fixtureDirectory)
+    const project = path.join(fixtureDirectory ?? base, 'synthetic project')
     const sourceHome = path.join(base, 'source')
     const output = path.join(base, 'restored copies')
-    fs.mkdirSync(project)
+    fs.mkdirSync(path.join(project, '.git'), { recursive: true })
     fs.mkdirSync(output)
     const dsh = adapter === 'dsh'
     const codex = adapter === 'codex'
@@ -194,6 +198,7 @@ for (const [adapter, format] of Object.entries(adapters)) {
     delete oldManifest.blobHashes
     if (adapter !== 'opencode' && !codex) delete oldManifest.files
     fs.writeFileSync(oldManifestFile, JSON.stringify(oldManifest))
+    fs.writeFileSync(path.join(oldArchive, RESTORE_ORIGIN_FILE), '{"unexpected":"unlisted sidecar"}')
     const legacy = JSON.parse(restore(oldArchive))
     assert.deepEqual(fingerprint(first.root), fingerprint(legacy.root))
     assert.equal(fs.readdirSync(first.ledger).some(name => name.endsWith('.sqlite')), false)
@@ -214,8 +219,8 @@ for (const [adapter, format] of Object.entries(adapters)) {
     assert.deepEqual(fs.readFileSync(stream), originalBytes)
     assert.equal(caseToken(cli(first.root, 'recall', [cue, '--cases'], recoveryEnv)), originalCase)
     assert.equal(caseToken(cli(first.root, 'recall', ['write', '--cases'], recoveryEnv)), originalEvidence)
-    for (const copy of [first, second]) {
-      const row = { kind: 'decision', who: 'user', id: 'copy-local', ws: project, text: 'copy_local_decision' }
+    const appendDecision = (copy, text) => {
+      const row = { kind: 'decision', who: 'user', id: text, ws: project, text }
       if (dsh) {
         const ledger = new Ledger(copy.ledger).open()
         ledger.append({ ...row, type: row.kind, ts: 1700000000000 })
@@ -227,6 +232,7 @@ for (const [adapter, format] of Object.entries(adapters)) {
       }
       assert.equal(index(copy.root, copy.ledger, recoveryEnv).state, 'ready')
     }
+    for (const copy of [first, second]) appendDecision(copy, 'copy_local_decision')
     const localRef = caseToken(cli(first.root, 'recall', ['copy_local_decision', '--cases'], recoveryEnv))
     assert.deepEqual(JSON.parse(cli(second.root, 'show', [localRef], recoveryEnv)), { state: 'denied' })
 
@@ -257,6 +263,59 @@ for (const [adapter, format] of Object.entries(adapters)) {
       assert.deepEqual(fs.readFileSync(path.join(first.ledger, 'blobs', hashes[i])), Buffer.from(body))
       if (!codex) assert.ok(cli(first.root, adapter === 'zcode' ? 'read' : 'show', [hashes[i]]).includes(body))
     }
+
+    await t.test('snapshot-of-restore retains references from both generations', () => {
+      const args = dsh ? ['--dir', first.ledger] : adapter === 'zcode' ? [] : ['--root', first.ledger]
+      const report = JSON.parse(run(format.backup, [...args, '--backup'], { cwd: project, env: envFor(first.root) }))
+      const nextSnapshot = path.join(first.ledger, 'snapshots', (dsh ? report[0] : report).snapshot.name)
+      const nextArchive = path.join(base, 'second detached snapshot')
+      fs.cpSync(nextSnapshot, nextArchive, { recursive: true })
+      fs.renameSync(first.root, path.join(base, 'offline first restore'))
+      assert.equal(fs.existsSync(first.ledger), false)
+      const third = JSON.parse(restore(nextArchive))
+      const fourth = JSON.parse(restore(nextArchive))
+      const newest = [third, fourth].map(copy => {
+        for (const [ref, text] of [[originalCase, question], [originalEvidence, resultText], [localRef, 'copy_local_decision']]) {
+          assert.deepEqual(JSON.parse(cli(copy.root, 'show', [ref], recoveryEnv)), { state: 'exact', text })
+          assert.deepEqual(JSON.parse(cli(copy.root, 'show', [ref])), { state: 'denied' })
+        }
+        appendDecision(copy, 'second_generation_decision')
+        assert.equal(caseToken(cli(copy.root, 'recall', [cue, '--cases'], recoveryEnv)), originalCase)
+        assert.equal(caseToken(cli(copy.root, 'recall', ['copy_local_decision', '--cases'], recoveryEnv)), localRef)
+        const ref = caseToken(cli(copy.root, 'recall', ['second_generation_decision', '--cases'], recoveryEnv))
+        assert.deepEqual(JSON.parse(cli(copy.root, 'show', [ref], recoveryEnv)), { state: 'exact', text: 'second_generation_decision' })
+        return ref
+      })
+      assert.notEqual(newest[0], newest[1])
+      for (const [i, copy] of [third, fourth].entries()) {
+        assert.deepEqual(JSON.parse(cli(copy.root, 'show', [newest[1 - i]], recoveryEnv)), { state: 'denied' })
+      }
+      if (fixtureDirectory) {
+        fs.cpSync(archive, path.join(fixtureDirectory, 'generation-1'), { recursive: true })
+        fs.cpSync(nextArchive, path.join(fixtureDirectory, 'generation-2'), { recursive: true })
+        fs.writeFileSync(path.join(fixtureDirectory, 'refs.json'), JSON.stringify({
+          project, originalCase, originalEvidence, localRef, question, resultText,
+        }, null, 2))
+      }
+      const file = path.join(nextArchive, RESTORE_ORIGIN_FILE)
+      const bytes = fs.readFileSync(file)
+      const manifestFile = path.join(nextArchive, 'manifest.json')
+      const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
+      assert.ok(manifest.files.includes(RESTORE_ORIGIN_FILE))
+      const destinations = fs.readdirSync(output).sort()
+      fs.unlinkSync(file)
+      assert.match(restore(nextArchive, 1), /CORRUPT_SNAPSHOT.*restore-origin\.json.*missing/)
+      const prior = JSON.parse(bytes)
+      prior.streamBytes.stream = Number.MAX_SAFE_INTEGER
+      const invalid = JSON.stringify(prior)
+      fs.writeFileSync(file, invalid)
+      assert.match(restore(nextArchive, 1), /CORRUPT_SNAPSHOT.*restore-origin\.json.*hash mismatch/)
+      // Recompute the hash to exercise boundary validation independently of the checksum.
+      manifest.restoreOriginHash = sha256(invalid)
+      fs.writeFileSync(manifestFile, JSON.stringify(manifest))
+      assert.match(restore(nextArchive, 1), /CORRUPT_SNAPSHOT.*Invalid restore boundary for stream/)
+      assert.deepEqual(fs.readdirSync(output).sort(), destinations)
+    })
 
     for (const [name, mutate, error] of [
       ['missing-blob', folder => fs.unlinkSync(path.join(folder, 'blobs', hashes[0])), /MISSING_BLOB.*[a-f0-9]{64}/],
@@ -330,6 +389,15 @@ for (const [adapter, format] of Object.entries(adapters)) {
         const ref = caseToken(cli(restored.root, 'recall', [body, '--cases'], recoveryEnv))
         assert.deepEqual(JSON.parse(cli(restored.root, 'show', [ref], recoveryEnv)), { state: 'exact', text: body })
         assert.deepEqual(fs.readFileSync(path.join(restored.ledger, 'stream.jsonl')), before)
+        const report = JSON.parse(run(format.backup, ['--root', restored.ledger, '--backup'], { cwd: project, env: envFor(restored.root) }))
+        const detached = path.join(base, 'legacy EOF detached snapshot')
+        fs.cpSync(path.join(restored.ledger, 'snapshots', report.snapshot.name), detached, { recursive: true })
+        fs.renameSync(restored.root, path.join(base, 'offline legacy EOF restore'))
+        const next = JSON.parse(restore(detached))
+        assert.deepEqual(JSON.parse(cli(next.root, 'show', [ref], recoveryEnv)), { state: 'exact', text: body })
+        appendDecision(next, 'post_eof_append')
+        assert.equal(caseToken(cli(next.root, 'recall', [body, '--cases'], recoveryEnv)), ref)
+        assert.deepEqual(JSON.parse(cli(next.root, 'show', [ref], recoveryEnv)), { state: 'exact', text: body })
       })
     }
     assert.deepEqual(fingerprint(archive), archiveBefore)

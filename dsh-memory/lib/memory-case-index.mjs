@@ -6,7 +6,7 @@ import { nodeRuntime, spawnBackground } from './background.mjs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
-import { readBytes as read } from './mem-journal-files.mjs'
+import { readBytes as read, RESTORE_ORIGIN_FILE, restoreSegments } from './mem-journal-files.mjs'
 import { digest, key, projectCard, mode, referenceScope } from './memory-cards.mjs'
 
 const require = createRequire(import.meta.url)
@@ -25,7 +25,6 @@ function supportedSource(adapter, format) {
 }
 
 let cache
-export const RESTORE_ORIGIN_FILE = 'restore-origin.json'
 const unavailable = () => ({ state: 'unavailable', cards: [] })
 const stale = () => ({ state: 'stale', cards: [] })
 const real = value => fs.realpathSync.native(value)
@@ -45,7 +44,7 @@ export function caseSource(adapter, root, cwd, { singleProject = false, tailPoli
   const origin = restoreOrigin(adapter, root, streams, format)
   let project
   try {
-    if (singleProject) project = origin?.originalRoot || real(root)
+    if (singleProject) project = origin?.segments[0].originalRoot || real(root)
     else if (cwd && path.isAbsolute(cwd)) project = caseProject(cwd)
   } catch {}
   return { adapter, root, project, singleProject, streams, tailPolicy, origin, format, inlineToolText }
@@ -57,9 +56,9 @@ function restoreOrigin(adapter, root, streams, format) {
     const file = path.join(root, RESTORE_ORIGIN_FILE)
     if (!fs.lstatSync(file).isFile()) return null
     const origin = JSON.parse(fs.readFileSync(file, 'utf8'))
-    const valid = stream => Number.isSafeInteger(origin.streamBytes?.[stream]) && origin.streamBytes[stream] >= 0
-    if (origin?.adapter === adapter && origin.format === format && typeof origin.originalRoot === 'string' && path.isAbsolute(origin.originalRoot)
-      && streams.every(valid)) return origin
+    if (origin?.adapter === adapter && origin.format === format) {
+      return { segments: restoreSegments(origin, streams), indexKey: digest(key(origin)).slice(0, 12) }
+    }
   } catch {}
   return null
 }
@@ -69,19 +68,19 @@ function sourceRoot(source) {
 }
 
 const indexFile = source => path.join(sourceRoot(source),
-  source.origin ? `r${VERSION}-${digest(key(source.origin)).slice(0, 12)}.sqlite` : `memory-cases-${source.adapter}-v${VERSION}.sqlite`)
+  source.origin ? `r${VERSION}-${source.origin.indexKey}.sqlite` : `memory-cases-${source.adapter}-v${VERSION}.sqlite`)
 
 function scopeAt(source, project, stream, end, root) {
-  const origin = source.origin
-  if (origin && end <= origin.streamBytes[stream]) {
-    return referenceScope(digest(key(source.adapter, origin.originalRoot)), project)
+  const origin = source.origin?.segments.find(segment => end <= segment.streamBytes[stream])
+  if (origin) {
+    return referenceScope(digest(key(source.adapter, origin.originalRoot)), source.singleProject ? origin.originalRoot : project)
   }
   const localRoot = root || source.localRoot || sourceRoot(source)
   return referenceScope(source.ledger || digest(key(source.adapter, localRoot)), source.singleProject ? localRoot : project)
 }
 
 function restoredEnd(source, stream, offset) {
-  return source.streams.length === 2 && source.origin?.streamBytes[stream] === offset
+  return source.streams.length === 2 && source.origin?.segments.some(segment => segment.streamBytes[stream] === offset)
 }
 
 function open(file, readOnly) {

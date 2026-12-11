@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { collectBlobHashes } from './artifact-files.mjs'
-import { pause, withOwnerLock } from './mem-journal-files.mjs'
+import { pause, RESTORE_ORIGIN_FILE, sha256, withOwnerLock } from './mem-journal-files.mjs'
 
 export function arg(name, fallback = null) {
   const i = process.argv.indexOf('--' + name)
@@ -32,6 +32,12 @@ export function withSnapshot(root, snapshotsRoot, files, finish) {
     for (const name of files) {
       const from = path.join(root, name)
       if (fs.existsSync(from)) fs.copyFileSync(from, path.join(target, name))
+    }
+    const origin = path.join(root, RESTORE_ORIGIN_FILE)
+    const stat = fs.lstatSync(origin, { throwIfNoEntry: false })
+    if (stat) {
+      if (!stat.isFile()) throw new Error('Restore origin is not a regular file')
+      fs.copyFileSync(origin, path.join(target, RESTORE_ORIGIN_FILE))
     }
     const fromBlobs = path.join(root, 'blobs')
     const toBlobs = path.join(target, 'blobs')
@@ -112,10 +118,13 @@ export function verifyWithBlobs(root, verify, readRows, verifyBlobs) {
 }
 
 export function snapshotManifest(location, root, files, { target, stamp, toBlobs }) {
+  const origin = path.join(target, RESTORE_ORIGIN_FILE)
+  const restoreOriginHash = fs.existsSync(origin) ? sha256(fs.readFileSync(origin)) : undefined
   return {
     createdAt: new Date().toISOString(), ...location, name: stamp,
     caseRoot: fs.realpathSync.native(root),
-    files: files.filter(name => fs.existsSync(path.join(target, name))),
+    files: [...files, RESTORE_ORIGIN_FILE].filter(name => fs.existsSync(path.join(target, name))),
+    ...(restoreOriginHash ? { restoreOriginHash } : {}),
     blobHashes: fs.readdirSync(toBlobs).filter(name => /^[a-f0-9]{64}$/.test(name)),
   }
 }

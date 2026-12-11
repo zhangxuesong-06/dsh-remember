@@ -19,6 +19,7 @@ import path from 'node:path'
 import { createJournal, scanFile } from './mem-journal.mjs'
 import { verifyBlobs } from './mem-verify-blobs.mjs'
 import { caseSource, portableCaseFormat, runCaseSync } from './memory-case-index.mjs'
+import { RESTORE_ORIGIN_FILE } from './mem-journal-files.mjs'
 
 const journals = ['stream.jsonl', 'tools.jsonl', 'episodes.jsonl', 'marks.jsonl']
 const SMALL = [
@@ -42,7 +43,7 @@ const maintenance = journalMaintenance(root, ordered, {
     describeFailure: (out, blobs) => ': ' + (out.problems[0]?.reason || blobs.problems[0]?.reason || out.status),
     details: manifest => ({
       ...(format ? { adapter, format } : {}), ...manifest,
-      files: SMALL.filter(name => manifest.files.includes(name)),
+      files: [...SMALL, RESTORE_ORIGIN_FILE].filter(name => manifest.files.includes(name)),
       blobs: { ...manifest.blobs, total: manifest.blobs.linked + manifest.blobs.copied },
     }),
   },

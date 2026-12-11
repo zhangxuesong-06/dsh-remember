@@ -102,7 +102,7 @@ try {
 }
 ```
 
-启用 `MEMORY_CASE_RESTORE=1` 后，旧 `case:` 引用只在该快照已校验的字节范围内沿用原账本身份。恢复后追加的记录归各自副本。从原工作区使用重建索引时对应 CLI 的 `show $ref` 回读，DSH 在 `show` 后先传 `$workspace`，OpenCode 使用 `node "$repo\tools\mem.mjs" show $ref`。物理行引用可用 `node "$repo\agent-memory\recall.mjs" show $ref --json` 回读。旧版清单使用其绝对 `root` 或 `dir`。如果制备备份时使用过目录别名，旧清单缺少规范路径，旧 `case:` 引用可能需要重新生成。从恢复库再次备份时，以该恢复库作为新一代备份的来源。跨多代的引用传承待验。
+启用 `MEMORY_CASE_RESTORE=1` 后，旧 `case:` 引用在快照已校验的字节范围内沿用生成时的账本身份。再次备份和恢复时，快照记录各代账本身份和对应的字节上界，后续新增记录归各自副本。五端分别验证了连续两代恢复及恢复分支隔离。从原工作区使用重建索引时对应 CLI 的 `show $ref` 回读，DSH 在 `show` 后先传 `$workspace`，OpenCode 使用 `node "$repo\tools\mem.mjs" show $ref`。物理行引用可用 `node "$repo\agent-memory\recall.mjs" show $ref --json` 回读。旧版清单使用其绝对 `root` 或 `dir`。如果制备备份时使用过目录别名，旧清单缺少规范路径，旧 `case:` 引用可能需要重新生成。
 
 脚本每次在指定父目录新建恢复库，按字节复制文件和 blob。它在原始日志与完整性检查点通过校验后才返回恢复路径。缺证据返回 `MISSING_BLOB`，证据字节不符返回 `CORRUPT_BLOB`，日志、检查点或 DSH 段索引结构损坏返回 `CORRUPT_SNAPSHOT`，仍有未接纳记录返回 `UNVERIFIED_SNAPSHOT`。这些失败退出码为 `1`，本次创建的副本会清理。新清单列出已备份文件及 blob 哈希，可变状态文件的内容哈希待补。校验沿用整流扫描，超出 Node 字符串上限的日志会拒绝恢复。五端已用源码 CLI 和合成备份验证，超大账本和正式宿主重新挂载待验。
 

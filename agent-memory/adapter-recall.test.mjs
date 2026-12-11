@@ -6,6 +6,10 @@ import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { buildPackage } from './tools/build-package.mjs'
+import { createJournal } from '../tools/mem-journal.mjs'
+import { createMethodRecord } from './method-recall.mjs'
+import { caseSource, closeCaseIndexCache, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
+import { method, prepareTransfer, testFile, testName } from './fixtures/method-transfer.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const query = '稀土磁环 zirconium'
@@ -101,4 +105,57 @@ test('四端 CLI 分段定位、紧凑摘录及原样回读，DSH 与 WorkBuddy 
     .trim().split('\n').map(JSON.parse)
   assert.equal(JSON.parse(response[0].result.content[0].text)[0].ref, '0')
   assert.equal(JSON.parse(response[1].result.content[0].text).text, original.slice(0, 30))
+})
+
+test('五种方法来源保持发布引用与原始证据，逐源撤权，重复接纳和索引不增条目', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-handoff-'))
+  t.after(() => { closeCaseIndexCache(); fs.rmSync(dir, { recursive: true, force: true }) })
+  const f = prepareTransfer(dir, 'async-alignment')
+  const publication = createMethodRecord(f.source, f.publisher, method, { file: testFile, name: testName })
+  const [origin] = publication.text.match(/case:[\w:-]+/)
+  const cli = path.join(repo, 'agent-memory', 'recall.mjs')
+  const env = { ...process.env, MEMORY_CASE_RECALL: 'manual', MEMORY_CASE_RESTORE: '' }
+  const registry = {}
+  const refs = new Map()
+  const command = (sources, ...args) => {
+    const result = spawnSync(process.execPath, [cli, 'methods', ...args], {
+      cwd: f.flight, encoding: 'utf8', env: { ...env, MEMORY_CASE_SOURCES: JSON.stringify(sources) },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+
+  for (const adapter of ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']) {
+    const root = path.join(dir, adapter)
+    fs.mkdirSync(root)
+    const source = caseSource(adapter, root, f.publisher, { singleProject: adapter === 'dsh' })
+    const row = { ...publication, ws: source.project, text: publication.text.replace('method:' + method.id,
+      `method:${adapter}-${method.id}\n宿主：matrixproof${adapter}`) }
+    const journal = createJournal(root)
+    const append = () => journal.append('stream.jsonl', row, { dedupeKey: publication.id })
+    append()
+    assert.equal(runCaseSync(source).state, 'ready')
+    const entry = { adapter, root, project: source.project, fromProject: f.flight, methods: true }
+    const grants = { [adapter]: entry, mirror: entry }
+    const find = () => command(grants, 'find', '--mechanism', 'matrixproof' + adapter)
+    const first = find()
+    assert.equal(first.state, 'ready')
+    assert.equal(first.proof?.source, adapter)
+    assert.equal(first.proof.origin, origin)
+    assert.equal(first.proof.text, row.text)
+    assert.deepEqual(command(grants, 'show', 'mirror', first.proof.ref), { state: 'exact', origin, text: row.text })
+    const ledger = path.join(root, 'stream.jsonl')
+    const bytes = fs.readFileSync(ledger)
+    append()
+    assert.deepEqual(fs.readFileSync(ledger), bytes)
+    assert.equal(journal.rows('stream.jsonl').length, 1)
+    assert.equal(runCaseSync(source).progress, 0)
+    assert.deepEqual(find(), first)
+    registry[adapter] = entry
+    refs.set(adapter, first.proof.ref)
+  }
+  assert.equal(new Set(refs.values()).size, refs.size)
+  const { dsh, ...partial } = registry
+  assert.deepEqual(command(partial, 'show', 'dsh', refs.get('dsh')), { state: 'denied' })
+  assert.equal(command(partial, 'show', 'workbuddy', refs.get('workbuddy')).state, 'exact')
 })

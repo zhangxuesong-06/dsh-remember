@@ -3,6 +3,19 @@ import path from 'node:path'
 import * as crypto from 'node:crypto'
 
 const { createHash, hash, randomUUID } = crypto
+export const RESTORE_ORIGIN_FILE = 'restore-origin.json'
+
+export function restoreSegments(origin, streams) {
+  const segments = origin.segments ?? [origin]
+  if (!Array.isArray(segments) || !segments.length || !segments.every((segment, i) =>
+    typeof segment?.originalRoot === 'string' && path.isAbsolute(segment.originalRoot) &&
+    streams.every(stream => {
+      const size = segment.streamBytes?.[stream]
+      return Number.isSafeInteger(size) && size >= (i ? segments[i - 1].streamBytes[stream] : 0)
+    }))) throw new Error('Invalid restore segments')
+  return segments
+}
+
 export const sha256 = hash
   ? value => hash('sha256', value)
   : value => createHash('sha256').update(value).digest('hex')
