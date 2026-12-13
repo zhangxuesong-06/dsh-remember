@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { copyPackageFiles, replacePackage } from '../agent-memory/tools/build-package.mjs'
+import { caseReaders, copyPackageFiles, replacePackage } from '../agent-memory/tools/build-package.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const repo = path.dirname(here)
@@ -16,7 +16,7 @@ const files = [
   'codex-memory/hook.mjs',
   'agent-memory/recall.mjs',
   'agent-memory/repo.mjs',
-  ...['background.mjs', 'memory-cards.mjs', 'memory-case-index.mjs', 'memory-case-prompt.mjs', 'memory-case-tools.mjs', 'memory-method-recall.mjs', 'tokenize.mjs'].map(name => 'dsh-memory/lib/' + name),
+  ...caseReaders.map(name => `dsh-memory/lib/${name}.mjs`),
   'tools/mem-tokenize.mjs',
   ['dsh-memory/lib/mem-recall.mjs', 'tools/mem-recall.mjs'],
   'tools/mem-journal-write.mjs',

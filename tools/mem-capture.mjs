@@ -2,21 +2,9 @@
 import { sha256 } from './mem-journal-write.mjs'
 import { artifactPaths, changedArtifacts, snapshot, snapshotVersions, putBlob } from './mem-artifacts.mjs'
 import { excerpt } from './mem-context.mjs'
-import path from 'node:path'
-import fs from 'node:fs'
 
 const keyOf = (...parts) => sha256(JSON.stringify(parts))
 const fileOperation = (tool) => /(?:^|[._])(read|write|edit|patch|glob|grep|list|ls|rg|multiedit|multi_edit|apply_patch)$/.test(String(tool))
-function testLocation(tapPath, tool, input, ws, cwd) {
-  const test = tapPath(tool, input)
-  if (!test || typeof cwd !== 'string' || !path.isAbsolute(cwd)) return null
-  try {
-    const directory = fs.realpathSync.native(cwd)
-    if (directory !== fs.realpathSync.native(ws)) return null
-    const file = fs.realpathSync.native(path.join(directory, test))
-    return file === path.join(directory, test) ? file : null
-  } catch { return null }
-}
 
 export function createCapture(core, ws, { caseTools, shellEvents = false } = {}) {
   const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
@@ -146,7 +134,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     if (prior) return prior
     const input = e.input ?? {}
     const files = artifactPaths(e.tool, input, ws).map((p) => snapshot(ROOT, p))
-    const testPath = caseTools && testLocation(caseTools.tapPath, e.tool, input, ws, input.workdir ?? (shellEvents ? ws : null))
+    const testPath = caseTools?.testLocation(e.tool, input, ws, input.workdir ?? (shellEvents ? ws : null))
     if (testPath) files.push(snapshot(ROOT, testPath, 256 * 1024))
     return rememberTool({ sid, ws, callID, messageID: e.messageID, turnID: latestTurn(sid),
       tool: e.tool, phase: 'call', eventKey, fileOp: !!files.length || fileOperation(e.tool),
@@ -175,7 +163,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     const cwd = shellEvents ? shellDirs.get(call) : e.input?.workdir
     shellDirs.delete(call)
     const testPath = caseTools && call?.testPath && call.tool === e.tool && call.testCommand === e.input?.command
-      && testLocation(caseTools.tapPath, e.tool, e.input, ws, cwd) === call.testPath && call.testPath
+      && caseTools.testLocation(e.tool, e.input, ws, cwd) === call.testPath && call.testPath
     const paths = call?.files?.map((f) => f.path) || artifactPaths(e.tool, e.input, ws)
     const files = snapshotVersions(ROOT, paths.filter(p => p !== call?.testPath || testPath), call?.files, { includePath: false })
     const testFile = testPath && files.find(file => file.path === testPath)

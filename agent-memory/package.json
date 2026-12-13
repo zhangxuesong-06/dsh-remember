@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "通用安装/识别层：按 harness 选择 DSH、OpenCode 或 WorkBuddy 适配器。",
+  "description": "识别并安装 Codex、DSH、OpenCode、WorkBuddy 和 ZCode 的记忆适配器。",
   "exports": {
     ".": "./detect.mjs",
     "./install": "./install.mjs",

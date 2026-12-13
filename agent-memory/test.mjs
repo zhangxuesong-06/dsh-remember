@@ -24,6 +24,15 @@ function home(name) {
 }
 
 try {
+  const marketOnly = home('zcode-market')
+  const settings = path.join(marketOnly, '.zcode', 'cli', 'config.json')
+  const plugins = { enabledPlugins: { 'superpowers@hx-local': true } }
+  write(settings, { plugins })
+  const zcode = () => detectHarnesses({ home: marketOnly, repoRoot: repo }).find(entry => entry.id === 'zcode')
+  assert.equal(zcode().installed, false)
+  plugins.enabledPlugins['zcode-memory@hx-local'] = true
+  write(settings, { plugins })
+  assert.equal(zcode().installed, true)
   // 1. 只有 DSH，且已装记忆
   const h1 = home('dsh')
   mk(path.join(h1, '.dsh', 'profiles', 'node_modules', 'dsh-memory'))

@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto'
 
 export const digest = value => createHash('sha256').update(value).digest('hex')
 export const mode = () => ['auto', 'manual'].includes(process.env.MEMORY_CASE_RECALL) ? process.env.MEMORY_CASE_RECALL : 'off'
+export const SAFE_PATH = file => typeof file === 'string' && /^[\w./-]+\.(?:c|m)?js$/.test(file)
+  && !file.startsWith('/') && !file.split('/').includes('..')
+export const TEST_NAME = /^.{1,150}$/u
 export const key = (...fields) => JSON.stringify(fields)
 export const referenceScope = (ledger, project) => digest(key(ledger, project)).slice(0, 32)
 export const caseRef = ref => `case:${ref.scope}:${ref.stream === 'tools' ? 't' : 's'}:${ref.offset.toString(36)}:${ref.bytes.toString(36)}:${Buffer.from(ref.hash, 'hex').toString('base64url')}`
@@ -49,9 +52,13 @@ export function projectCard(kind, group, events) {
   card.summary = clip(request.data.text, 765)
   card.evidence = [request.ref, ...(episode ? [episode.ref] : [])]
   const pass = tests.at(-1)
-  const failure = pass?.data.passed && tests.findLast(e => e.ts < pass.ts && !e.data.passed
+  const sameTurn = e => e.sid === request.sid && e.turn === request.turn && e.project === request.project
+    && e.ref?.coverage !== 'sample'
+  if (pass?.data.passed !== true || !sameTurn(pass) || request.ref.coverage === 'sample'
+    || !SAFE_PATH(pass.data.path) || !TEST_NAME.test(pass.data.name || '') || !/^[a-f0-9]{64}$/.test(pass.data.sha)) return card
+  const failure = tests.findLast(e => e.ts < pass.ts && e.data.passed === false && sameTurn(e)
     && e.data.path === pass.data.path && e.data.name === pass.data.name && e.data.sha === pass.data.sha)
-  if (!failure) return card
+  if (!failure || (pass.ref.sha256 && pass.ref.sha256 === failure.ref.sha256)) return card
   const { path, name, symbol } = pass.data
   card.status = 'verified'
   card.test = { path, name, symbol, sha: pass.data.sha }

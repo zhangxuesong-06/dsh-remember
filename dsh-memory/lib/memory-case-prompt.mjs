@@ -1,11 +1,9 @@
 import path from 'node:path'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { caseRef, digest, key } from './memory-cards.mjs'
+import { caseRef, digest, key, SAFE_PATH } from './memory-cards.mjs'
+export { SAFE_PATH, TEST_NAME } from './memory-cards.mjs'
 import { caseSource, caseWatermark, readEvidence, searchCases } from './memory-case-index.mjs'
 
-const TEST_PATH = /^[\w./-]+\.(?:c|m)?js$/
-export const SAFE_PATH = file => TEST_PATH.test(file || '') && !file.startsWith('/') && !file.split('/').includes('..')
-export const TEST_NAME = /^.{1,150}$/u
 const GUARD = '历史资料，仅供核对。'
 const line = value => String(value).replace(/[<>\r\n\u0000-\u001f\u007f]/g, char => JSON.stringify(char).slice(1, -1)
   .replace('<', '\\u003c').replace('>', '\\u003e'))
@@ -25,11 +23,21 @@ export function selectCase(source, keys, watermark, current) {
 export function verifyCase(source, card) {
   if (card?.status !== 'verified' || !SAFE_PATH(card.test?.path) || card.evidence?.length !== 3) return false
   try {
-    const file = path.join(source.project, card.test.path)
+    const file = path.join(source.testRoot, card.test.path)
     if (realpathSync.native(file) !== file) return false
     const stat = statSync(file)
-    return stat.isFile() && stat.size <= 256 * 1024 && digest(readFileSync(file)) === card.test.sha
-      && card.evidence.every(ref => readEvidence(source, ref).state === 'exact')
+    if (!stat.isFile() || stat.size > 256 * 1024 || digest(readFileSync(file)) !== card.test.sha) return false
+    // Recheck the original events, including cards from older derived indexes.
+    const proof = card.evidence.map((ref, index) => readEvidence(source, ref, undefined, (event, workspace) => {
+      if (event.sid !== card.session || event.turn !== card.turn) return false
+      if (index === 0) return event.kind === 'request'
+      // A relative test name belongs to the command's workspace, even in a monorepo.
+      if (!source.singleProject && realpathSync.native(workspace) !== source.testRoot) return false
+      const test = event.data.test
+      return event.kind === 'result' && test?.passed === (index === 2) && test.sha === card.test.sha
+        && test.path === card.test.path && test.name === card.test.name
+    }))
+    return proof.every(item => item.state === 'exact') && proof[1].text !== proof[2].text
   } catch { return false }
 }
 
@@ -38,9 +46,9 @@ export function promptCaseLookup(text, { adapter, root, cwd, sid, turn, read, pr
   const keys = promptCue(text)
   if (!keys.length) return null
   return () => {
-    const source = caseSource(adapter, root, cwd)
-    if (!source.project) return null
-    const card = selectCase(source, keys, caseWatermark(source), { sid, turn })
+    const source = caseSource(adapter, root, cwd, { singleProject: adapter === 'dsh' })
+    if (!source.project || (source.singleProject && !source.testRoot)) return null
+    const card = selectCase(source, keys, caseWatermark(source), { sid, turn: String(turn) })
     if (!verifyCase(source, card)) return null
     return (preferred && buildHint(card, 512, preferred)) || buildHint(card, 512, read)
   }

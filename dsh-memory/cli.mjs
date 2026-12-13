@@ -32,7 +32,7 @@ const cfg = { ...loadCfg(), workspaces: [cwd] }
 // 多线文件夹：用 HIPPO_LINE=<线名> 指定看哪条
 const lineName = process.env.HIPPO_LINE || null
 const dir = workspaceDir(cwd, lineName)
-printCaseCommand(caseCommand(() => caseSource('dsh', dir, dir, { singleProject: true }), cmd, rest))
+printCaseCommand(caseCommand(() => caseSource('dsh', dir, cwd, { singleProject: true }), cmd, rest))
 // lines 子命令自己会开库；别为它凭空造一个空库出来
 const ledger = cmd === 'lines' ? null : new Ledger(dir, { meetingGapMs: cfg.meetingGapMs }).open()
 

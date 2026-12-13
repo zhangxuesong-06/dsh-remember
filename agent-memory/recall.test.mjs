@@ -114,6 +114,27 @@ test('复用检索索引可替换排序参数，并在去重前排除已知输�
   assert.deepEqual(search(query, { rank: { minCoverage: 1 } }), [])
 })
 
+test('只命中旧提问时，按明确轮次补一条有共同线索的迟到回答', () => {
+  const query = 'camera layout rollover export calibration offline'
+  const fields = { source: 'dsh', store: 'alpha', workspace: 'alpha', sid: 'same', turn: 0, kind: 'message', ts: NOW }
+  const prompt = { ...fields, who: 'user', line: 1, text: 'Which camera layout setting?' }
+  const reply = { ...fields, who: 'assistant', line: 8, text: 'camera uses the original settings' }
+  const other = [{ workspace: 'beta' }, { store: 'beta' }, { sid: 'else' }, { turn: 1 }, { source: 'codex' },
+    { kind: 'episode' }, { text: 'unrelated result' }].map((diff, index) => ({ ...reply, line: 10 + index, ...diff }))
+  for (const passages of [false, true]) {
+    const lookup = (...records) => cross.createRecallSearch({ records }, { passages })
+    const search = lookup(prompt, ...other, reply)
+    assert.deepEqual(search(query).map(cross.refOf), ['dsh:alpha:1', 'dsh:alpha:8'])
+    assert.equal(search(query, { n: 1 }).length, 1)
+    assert.equal(search(query, { rank: { minCoverage: 0.2 } }).length, 1)
+    assert.equal(search(query, { exclude: row => row.line === 8 }).length, 1)
+    assert.equal(lookup(prompt, ...other)(query).length, 1)
+    assert.equal(lookup({ ...prompt, text: 'Change the camera layout setting.' }, reply)(query).length, 1)
+    assert.equal(lookup(prompt, reply, { ...reply, line: 9, text: 'camera has multiple replies' })(query).length, 1)
+    assert.equal(lookup({ ...prompt, turn: null }, { ...reply, turn: null })(query).length, 1)
+  }
+})
+
 test('工具行默认搜不到，--with-tools 能搜到', () => {
   assert.equal(cross.recall('cat').length, 0)
   assert.ok(cross.recall('cat', { withTools: true }).length > 0)

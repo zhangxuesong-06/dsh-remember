@@ -81,10 +81,9 @@ export function detectHarnesses({ home = os.homedir(), repoRoot = process.cwd(),
   const zcRoot = path.join(home, '.zcode')
   const zcCliConfig = path.join(zcRoot, 'cli', 'config.json')
   const zcJson = readJson(zcCliConfig)
-  const zcConfigText = zcJson ? JSON.stringify(zcJson) : ''
   const zcLegacyStream = path.join(zcRoot, 'memory', 'stream.jsonl')
   const zcSharedStream = path.join(home, '.agent-memory', 'zcode', 'stream.jsonl')
-  const zcConfigured = /zcode-memory|hx-local/.test(zcConfigText)
+  const zcConfigured = Object.keys(zcJson?.plugins?.enabledPlugins ?? {}).some(id => /^zcode-memory(?:@|$)/.test(id))
   const zcInstalled = zcConfigured || exists(zcLegacyStream) || exists(zcSharedStream)
   if (exists(zcRoot)) {
     add('zcode', zcInstalled, [zcCliConfig, zcLegacyStream, zcSharedStream],

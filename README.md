@@ -1,19 +1,18 @@
 # agent-memory
 
-给 agent 用的长期记忆。三个 harness、一套共用的原则和证据格式。
-
-> 交接 / 排查记录见 [HANDOFF.md](HANDOFF.md)：共享仓库迁移、OpenCode 启动慢的根因与修复、测试基线、未提交改动。
+给单人长期使用的 agent 保存跨会话记忆。五个适配器采集宿主事件，共享基座生成短条目，模型可以沿引用回读已保存的原文。检索和发布范围见 [召回说明](agent-memory/RECALL.md)。
 
 | 目录 | 是什么 | 装在哪 |
 |---|---|---|
 | `agent-memory/` | 通用安装/识别层：检测 harness，选对应 adapter | 仓库根目录运行 |
-| `dsh-memory/` | DSH 插件：按工作区隔离，挂 `session/event` 自动落盘 | `~/.dsh/profiles/node_modules/` |
+| `codex-memory/` | Codex 插件，采集用户提示、末条助手回复和工具结果 | 本地 `local-agent-memory` 市场 |
+| `dsh-memory/` | DSH 插件，挂 `session/event` 自动落盘，支持个人范围和命名身份线 | `~/.dsh/profiles/node_modules/` |
 | `plugin/self-memory/` | OpenCode 插件：全局一个库，挂 `prompt` / `context` / 工具事件 | 全局 `opencode.json` 的 `plugins` |
 | `workbuddy-memory/` | WorkBuddy skill：hook 每次起进程，前后配对靠 `pending.json` | `~/.workbuddy/skills/self-memory/` |
 | `zcode-memory/` | ZCode 插件：6 个钩子瘦写入 + 常驻 MCP 检索；与其它 harness 共用共享库 | `~/.zcode/local-marketplace`（hx-local 市场） |
 | `tools/` | OpenCode 的存储与检索（CLI 和插件共用） | — |
 
-四个实现都能**不靠模型自觉**地记录：消息发生时就落盘，不是等模型想起来调工具。
+宿主事件触发写入。每端保留自己的账本和权限边界，跨项目方法复用需要显式授权发布来源。
 
 ---
 
@@ -21,6 +20,7 @@
 
 ```bash
 node agent-memory/install.mjs --dry-run
+node agent-memory/install.mjs --harness codex
 node agent-memory/install.mjs --harness dsh --workspace "D:\deepseek harness"
 node agent-memory/install.mjs --harness opencode
 node agent-memory/install.mjs --harness workbuddy
@@ -31,7 +31,7 @@ node agent-memory/install.mjs --harness zcode
 
 如果用户直接把仓库丢给模型，让它读 [`agent-memory/INSTALL.md`](agent-memory/INSTALL.md)——那份是给模型看的安装指南，包含识别规则、adapter 选择、安全约束和验证命令。
 
-**当前阶段**：安装入口统一了，三个后端仍是各自已经跑通的实现；共享 core 和运行时 MCP 入口是下一步的收敛，不在这一版里强行重写。
+OpenCode 与 Codex 共用 `tools/mem-journal-write.mjs`。DSH、ZCode 和 WorkBuddy 共用 `dsh-memory/lib/evidence-files.mjs`。五端在 `tools/mem-journal-files.mjs` 校验账本，在 `dsh-memory/lib/memory-case-source.mjs` 解析来源和原文引用，在 `memory-case-index.mjs` 维护可重建索引。
 
 ---
 
@@ -62,7 +62,7 @@ node agent-memory/dashboard/server.mjs
 
 ## 导出方法词表给 kgnav
 
-方法名与别名统一在记忆侧的独立 `methods.json` 维护，四个 harness 共用；
+五个 harness 共用记忆侧独立维护的 `methods.json` 记录方法名与别名。
 普通同义词仍在 `aliases.json`，不会自动升级成方法，PMI 共现也不参与导出。
 
 ```bash
@@ -82,9 +82,9 @@ cd dsh-memory
 powershell -ExecutionPolicy Bypass -File .\install.ps1 -Workspace "D:\你的工作区"
 ```
 
-零依赖，不需要 `npm install`。装完改 `~/.dsh/dsh-memory/config.json` 里的 `workspaces`，重启 DSH。
+装完在安装器打印的 `config.json` 中选择登记 `workspaces`、设置 `lines` 或启用 `"scope": "personal"`，再重启 DSH。详见 [DSH 配置](dsh-memory/README.md)。
 
-四个工具：`recall`（按意思）、`trace`（按字）、`remember`（特意记下）、`memory_stats`（看库）。
+使用 `recall` 找线索、`trace` 按字查、`memory_read` 读证据、`remember` 主动记录、`memory_stats` 看库。
 
 数据在 `~/.dsh/dsh-memory/<工作区>-<哈希>/`，`stream.jsonl` 是唯一真相。
 
@@ -237,27 +237,29 @@ node tools/mem-maintenance.mjs --root ~/.opencode-mem --verify
 node tools/mem-maintenance.mjs --root ~/.opencode-mem --prune
 ```
 
-`--due` 会校验、生成快照（JSONL 复制，blob 硬链接）、按 `--keep` 清理旧快照；默认保留 14 份。`--prune` 默认只试算，只清“未被任何记录引用且超过 30 天”的 blob；原始账本永不自动删除。OpenCode 在 setup、DSH 在 apply、WorkBuddy 在 SessionStart 时 spawn 这个维护进程，多个工作区实例靠锁和 `maintenance.json` 的 `lastRun` 收敛。
+`--due` 会校验、生成快照（JSONL 复制，blob 硬链接）并按 `--keep` 清理旧快照，默认保留 14 份。`--prune` 默认只试算，清理范围限于未被引用且超过 30 天的 blob。原始账本长期保留。OpenCode 在执行结束或空闲时触发后台维护，DSH 在轮次或标题结算时触发，WorkBuddy 和 ZCode 在 `Stop` 时触发。多个实例通过锁和 `maintenance.json` 的 `lastRun` 协调。
 
 ---
 
-## 三个实现怎么对齐
+## 五端如何采集和复用证据
 
-共同原则是：原文只追加、摘要只当索引、完整证据按哈希回查、自动记录不猜原因。差异只在事件模型：
+原文只追加，摘要用于导航。自动记录区分实际观察和已验证修复。下表描述仓库代码所支持的事件。正式安装以各宿主实际启用的钩子为准。
 
-- OpenCode 的 `context` 能改发出副本，所以背景紧挨着最后一条用户消息注入；
-- DSH 的 `session/event` 在一个进程里连续到达，工具调用/结果可以用内存 Map 配对；
-- WorkBuddy 的每个 hook 都是独立进程，所以配对必须落 `pending.json`。
+| 适配器 | 事件与证据 | `auto` 下的案例提示 |
+|---|---|---|
+| OpenCode | 宿主工具事件、文件前后快照与结构化终态 | 首条任务、读取或 grep 线索，支持压缩后补发 |
+| Codex | 用户提示、末条助手回复与 `PostToolUse`。过大载荷标 `sample` | 用户提交任务时核验已有案例 |
+| DSH | 同进程按账本、会话和调用编号配对 | 用户消息入账前查选定身份线，发送上下文时复核授权 |
+| WorkBuddy | 跨进程通过 `pending.json` 配对 | 首次接受带轮次的任务时查当前项目 |
+| ZCode | 钩子写入，常驻 MCP 按当前授权回读 | 用户提交任务时查当前项目 |
 
-`verify` 在三个实现里都只保证“接纳基线之后字节没被改/删/重排/截尾”，不证明内容真实，也不证明基线之前没丢过。
+`verify` 校验基线接纳后的字节完整性。判断某次修复是否适用，还要检查原始输出和当前代码。
 
 ---
 
-## 一个有意的不一致
+## 工作区与身份线
 
-DSH 按工作区**隔离**，OpenCode 用全局库**只过滤**。
-
-不是没统一，是场景不同：DSH 支持「一个文件夹住两个身份」，隔离是功能；OpenCode 只有一个用户，按文件夹切等于每次换项目就失忆。
+OpenCode 使用全局库，按工作区标签过滤。DSH 默认按登记工作区或命名身份线读写。开启个人模式后，新建的普通工作区和会话自动接入，`recall` 和 `trace` 可跨个人工作区查找。命名身份线仍独立，案例首查限当前账本，跨项目方法按来源授权。
 
 ---
 

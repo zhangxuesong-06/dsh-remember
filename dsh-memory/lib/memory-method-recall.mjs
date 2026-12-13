@@ -1,12 +1,11 @@
 import path from 'node:path'
 import { caseRef, mode } from './memory-cards.mjs'
-import { caseProject, caseSource, readCaseRef, searchCases } from './memory-case-index.mjs'
+import { caseProject, caseSource, METHOD_EVIDENCE, readCaseRef, searchMethodCards, terms } from './memory-case-index.mjs'
+import { tokenize } from './tokenize.mjs'
 
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/
 const HEADER = /^method:([a-z0-9][a-z0-9-]{0,63})\n/
-const EVIDENCE = '\n\n--- 验证原文 ---\n'
 const RECALL_BYTES = 3072
-const CANDIDATE_LIMIT = 8
 const SOURCE_REFERENCE = /^case:[a-f0-9]{32}:[st]:[a-z0-9]+:[a-z0-9]+:[\w-]{43}$/
 
 export function resolveCaseAlias(entry, cwd, identityLine = null) {
@@ -14,8 +13,7 @@ export function resolveCaseAlias(entry, cwd, identityLine = null) {
     if (entry && (entry.fromLine ?? null) === identityLine
       && path.isAbsolute(cwd) && path.isAbsolute(entry.root) && path.isAbsolute(entry.fromProject) && path.isAbsolute(entry.project)
       && caseProject(entry.fromProject) === caseProject(cwd)) {
-      const project = entry.adapter === 'dsh' ? entry.root : entry.project
-      return caseSource(entry.adapter, entry.root, project, { singleProject: entry.adapter === 'dsh', format: entry.format })
+      return caseSource(entry.adapter, entry.root, entry.project, { singleProject: entry.adapter === 'dsh', format: entry.format })
     }
   } catch {}
 }
@@ -34,36 +32,98 @@ function allowedSources({ cwd, registryJSON, identityLine } = {}) {
   return sources
 }
 
+// Score the same concept once even if the publication gives both spellings.
+const concepts = text => text.replace(/时间戳|\btimestamps\b/gi, ' timestamp ')
+const bigram = /^\p{Script=Han}{2}$/u
+
+// Count independent clues in the publication, never words from its proof log.
+function methodScore(id, summary, { query, cue, identifiers, single }) {
+  if (identifiers.has(id)) return Number.MAX_SAFE_INTEGER
+  const matches = new Set(tokenize(id).filter(term => query.has(term)))
+  let primary = 0
+  let fragments = 0
+  for (const line of summary.split('\n')) {
+    let value = line.slice(line.indexOf('：') + 1)
+    const supporting = /^(适用|排除|先核对|验证)：/.test(line)
+    if (supporting) value = value.replace(/当前(?:实现|代码)|检查|核对|验证|测试|导致/g, ' ')
+    // Partial bigrams in a list of Chinese clues need independent context.
+    const partial = line.startsWith('线索：') && value.includes(' ') && !value.includes(cue)
+      && !value.split(/\s+/).some(word => word && cue.includes(word))
+    let previous
+    for (const term of tokenize(concepts(value))) {
+      if (!query.has(term) || matches.has(term)) continue
+      // A supporting phrase such as "array index" alone is too weak.
+      if (supporting && previous && (cue.includes(`${previous} ${term}`) ||
+        (bigram.test(term) && previous[1] === term[0]))) continue
+      previous = term
+      matches.add(term)
+      if (!supporting) primary++
+      if (partial && bigram.test(term)) fragments++
+    }
+  }
+  if (matches.size === fragments) return 0
+  if (matches.size === 1 && (!primary || (!matches.has(single) && !/\d/.test(matches.values().next().value)))) return 0
+  return matches.size + primary
+}
+
+function methodQuery(input) {
+  const raw = String(input).slice(0, 2048).normalize('NFKC')
+  const identifiers = new Set(raw.toLowerCase().split(/[^\w-]+/))
+  const words = terms(concepts(raw))
+  const query = new Set(words)
+  // Keep literal identifiers and versions. Also recognize headers.retryAfter
+  // and retry_after when a publication used the words "Retry-After".
+  const split = raw.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/(?<=[a-z])[_.](?=[a-z])/gi, ' ')
+  if (split !== raw) {
+    for (const word of tokenize(concepts(split))) {
+      if (query.size >= 64) break
+      query.add(word)
+    }
+  }
+  if (query.has('asynchronous')) query.add('async')
+  const tokens = [...query]
+  if (query.has('timestamp')) tokens.push('timestamps', ...tokenize('时间戳'))
+  return { query, tokens, identifiers, cue: split.toLowerCase(), single: words.length === 1 ? words[0] : null }
+}
+
 export function recallMethods(sources, cue, { withProof = false, defaultMode = 'off' } = {}) {
   const activeMode = process.env.MEMORY_CASE_RECALL === undefined ? defaultMode : mode()
   if (activeMode === 'off') return { state: 'unavailable', methods: [] }
   if (!sources.size) return { state: 'denied', methods: [] }
-  const methods = [], seen = new Set()
+  const seen = new Set()
+  const clues = methodQuery(cue)
+  let best = []
   let state = 'unavailable'
-  let proofRef
   for (const [alias, source] of sources) {
-    const result = searchCases(source, { cue, limit: CANDIDATE_LIMIT })
-    if (result.state !== 'ready' || result.cards.length === CANDIDATE_LIMIT) withProof = false
-    if (result.state === 'stale' && state !== 'ready') state = 'stale'
-    if (result.state !== 'ready') continue
-    state = 'ready'
-    for (const card of result.cards) {
+    const key = JSON.stringify([source.adapter, source.root, source.project, source.format, source.singleProject])
+    if (seen.has(key)) continue
+    seen.add(key)
+    const ranked = best.slice()
+    const result = searchMethodCards(source, clues.tokens, card => {
       const header = card.summary.match(HEADER)
-      const evidenceStart = card.summary.indexOf(EVIDENCE)
-      if (card.kind !== 'decision' || card.status === 'superseded' || !header || evidenceStart < 0) continue
-      const ref = caseRef(card.evidence[0])
-      if (seen.has(ref)) continue
-      if (proofRef && proofRef !== ref) withProof = false
-      proofRef ??= ref
+      const evidenceStart = card.summary.indexOf(METHOD_EVIDENCE)
+      if (!header || evidenceStart < 0 || card.evidence[0]?.coverage !== 'full') return
       const summary = card.summary.slice(header[0].length, evidenceStart)
+      const score = methodScore(header[1], summary, clues)
+      if (!score) return
+      const ref = caseRef(card.evidence[0])
+      if (ranked.some(hit => hit.entry.ref === ref)) return
       const entry = { id: header[1], card: card.id, source: alias, summary, ref }
-      if (Buffer.byteLength(JSON.stringify({ state, methods: [...methods, entry] })) >= RECALL_BYTES) continue
-      seen.add(ref)
-      methods.push(entry)
-      if (methods.length === 3) return { state, methods }
+      ranked.push({ score, entry })
+      ranked.sort((a, b) => b.score - a.score)
+      if (ranked.length > 3) ranked.pop()
+    })
+    if (result.state !== 'ready') {
+      withProof = false
+      if (result.state === 'stale' && state !== 'ready') state = 'stale'
+      continue
     }
+    state = 'ready'
+    best = ranked
   }
-  if (withProof && methods.length === 1) {
+  const methods = best.map(hit => hit.entry)
+  while (methods.length && Buffer.byteLength(JSON.stringify({ state, methods })) >= RECALL_BYTES) methods.pop()
+  if (withProof && best.length === 1 && methods.length) {
     const { id, source, ref } = methods[0]
     const { state: coverage, text, origin, next } = showMethod(sources.get(source), ref)
     const result = { state, proof: { id, source, ref, origin, text } }
@@ -74,10 +134,10 @@ export function recallMethods(sources, cue, { withProof = false, defaultMode = '
 
 function showMethod(source, ref) {
   if (!source) return { state: 'denied' }
-  const result = readCaseRef(source, ref)
+  const result = readCaseRef(source, ref, undefined, event => event.kind === 'decision')
   if (result.state !== 'exact') return result
-  const evidenceStart = result.text.indexOf(EVIDENCE)
-  const origin = result.text.slice(evidenceStart + EVIDENCE.length).split('\n', 1)[0]
+  const evidenceStart = result.text.indexOf(METHOD_EVIDENCE)
+  const origin = result.text.slice(evidenceStart + METHOD_EVIDENCE.length).split('\n', 1)[0]
   if (!HEADER.test(result.text) || evidenceStart < 0 || !SOURCE_REFERENCE.test(origin)) return { state: 'denied' }
   return { ...result, origin }
 }

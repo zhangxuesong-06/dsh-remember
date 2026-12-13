@@ -1,6 +1,6 @@
 # 方法词表 → kgnav
 
-方法名和别名只在记忆侧维护。四个 harness 共用共享根目录下独立的 `methods.json`；
+五个 harness 共用记忆侧共享根目录下独立的 `methods.json`，在这里维护方法名和别名。
 命令不加载检索器、不探测或读取原文库。`--root` 可显式指定，默认取
 `AGENT_MEMORY_HOME` 或 `~/.agent-memory`，**不是** `OPENCODE_MEM_HOME`。
 

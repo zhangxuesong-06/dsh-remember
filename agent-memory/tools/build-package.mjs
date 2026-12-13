@@ -3,7 +3,10 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repo = fileURLToPath(new URL('../../', import.meta.url))
-const shared = ['assemble', 'background', 'config-files', 'episode-segments', 'evidence-files', 'ledger-base', 'ledger-records', 'maintenance-files', 'mem-recall', 'memory-cards', 'memory-case-index', 'memory-case-prompt', 'memory-case-tools', 'memory-method-recall', 'memory-method-tools', 'memory-text', 'retrieve', 'signal', 'tokenize']
+export const caseReaders = ['background', 'memory-cards', 'memory-case-index', 'memory-case-source',
+  'memory-case-prompt', 'memory-case-tools', 'memory-method-recall', 'tokenize']
+const shared = [...caseReaders, 'assemble', 'config-files', 'episode-segments', 'evidence-files', 'ledger-base',
+  'ledger-records', 'maintenance-files', 'mem-recall', 'memory-method-tools', 'memory-regression', 'memory-text', 'retrieve', 'signal']
   .map((name) => `lib/${name}.mjs`)
 
 // Build beside the installed package so a failed copy leaves the previous version usable.

@@ -10,6 +10,14 @@ import { tokenize } from './tokenize.mjs'
 import { episodeAnnotation, episodeLimits, episodeTraces, segmentEpisodes } from './episode-segments.mjs'
 
 const STATE_VERSION = 6
+
+// Live relays used a line prefix, historical imports a session prefix. Both
+// carry the same message ID within this ledger. Keep the stored keys intact.
+function eventIdentity(row) {
+  return row.type === 'user/message' && row.source?.kind === 'relay' && row.source.gid
+    ? `relay:${row.source.gid}` : row.eventKey
+}
+
 export class LedgerBase {
   constructor(dir, opts, createIntegrity) {
     this.dir = dir
@@ -115,7 +123,6 @@ export class LedgerBase {
     let added = 0
     eachLedgerLine(buffer, (record, _index, offset, bytes) => {
       if (tail ? record : record !== undefined) {
-        if (record?.eventKey) this._eventKeys.add(record.eventKey)
         this._indexDoc(record, start + offset, bytes)
         added++
       } else if (!tail) this.docs.push(null)
@@ -125,6 +132,8 @@ export class LedgerBase {
   }
 
   _indexDoc(d, off, bytes) {
+    const event = eventIdentity(d)
+    if (event) this._eventKeys.add(event)
     const id = this.docs.length
     const text = String(d.text || '').slice(0, INDEX_CHARS)
     this.docs.push({
@@ -175,11 +184,12 @@ export class LedgerBase {
     if (!text) return -1
     // DSH refreshes before deduplication. ZCode retains its check just before the write.
     const stat = this.workspaceEpisodes ? null : this.refresh()
-    if (rec.eventKey && this._eventKeys.has(rec.eventKey)) return -1
+    const event = eventIdentity(rec)
+    if (event && this._eventKeys.has(event)) return -1
 
     // Only speech may be a duplicate. Repeated tool actions are separate evidence.
     let fp
-    if (opts.dedupe !== false && !rec.eventKey && isSpeech(rec.who)) {
+    if (opts.dedupe !== false && !event && isSpeech(rec.who)) {
       fp = speechFingerprint(rec.who, rec.sid, text)
       const at = this._recent.get(fp)
       if (at && Date.now() - at < speechWindow(text)) return -1
@@ -191,7 +201,6 @@ export class LedgerBase {
     this._writeRow(line, opts, stat)
     const off = this.bytes
     this.bytes += bytes
-    if (row.eventKey) this._eventKeys.add(row.eventKey)
     const id = this._indexDoc(row, off, bytes)
     if (fp) this._recent.set(fp, Date.now())
     if (this._recent.size > 4000) {
@@ -199,7 +208,7 @@ export class LedgerBase {
       for (const [key, time] of this._recent) if (time < cut) this._recent.delete(key)
       if (this._recent.size > 6000) this._recent.clear()
     }
-    this._checkpointRow(opts)
+    this._checkpointRow(opts, line)
     this._dirty = true
     return id
   }
@@ -322,9 +331,10 @@ export class LedgerBase {
   mark({ key, text, weight = 1 }) {
     const body = String(text || '')
     const rec = encodeMark(key, body, weight)
-    appendFileSync(this.marksPath, JSON.stringify(rec) + '\n', 'utf8')
+    const line = JSON.stringify(rec) + '\n'
+    appendFileSync(this.marksPath, line, 'utf8')
     this.marks.push(rec)
-    try { this.integrity.record('marks.jsonl') } catch (e) { this._lastIntegrityError = e && e.message }
+    try { this.integrity.record('marks.jsonl', line) } catch (e) { this._lastIntegrityError = e && e.message }
     this.saveState()
     return rec
   }

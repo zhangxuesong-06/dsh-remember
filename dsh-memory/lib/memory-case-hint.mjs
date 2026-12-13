@@ -1,9 +1,10 @@
 import path from 'node:path'
 import { readFileSync, realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { digest, key } from './memory-cards.mjs'
+import { digest, key, SAFE_PATH, TEST_NAME } from './memory-cards.mjs'
 import { sameVersion, scopeOf, statID, toolGroup } from './memory-case-index.mjs'
-import { SAFE_PATH, TEST_NAME } from './memory-case-prompt.mjs'
+export { caseWatermark, searchCases, startCaseSync } from './memory-case-index.mjs'
+export { tapPath, testLocation, testObservation } from './memory-regression.mjs'
 export { buildHint, promptCue, selectCase, verifyCase } from './memory-case-prompt.mjs'
 
 // OpenCode writes the current prompt and tool events before serving model input.
@@ -34,34 +35,6 @@ export function openCodeTailPolicy(source, { watermark, current, pendingRecall }
     }
     return true
   }
-}
-
-export function tapPath(tool, input) {
-  if (!/^(?:(?:[\w-]+[._])?)(?:shell|bash|powershell)$/i.test(tool)) return null
-  const match = /^node(?:\.exe)? --test(?: --test-reporter=tap)? ([\w./-]+)$/.exec(input?.command || '')
-  return SAFE_PATH(match?.[1]) ? match[1] : null
-}
-
-export function testObservation(input, result, beforeHash, afterHash) {
-  const path = tapPath('shell', input)
-  const { output, metadata } = result || {}
-  if (output && (metadata?.status !== 'completed' || metadata.truncated !== false
-    || metadata.exit !== output.exitCode || metadata.signal || output.signal
-    || metadata.timeout || metadata.killed)) return null
-  const content = output ? output.output : result?.content
-  const exitCode = output ? output.exitCode : result?.exitCode
-  if (!path || !/^[a-f0-9]{64}$/.test(beforeHash || '') || beforeHash !== afterHash
-    || typeof content !== 'string' || content.length > 16000 || ![0, 1].includes(exitCode)) return null
-  const normalized = content.replaceAll('\r\n', '\n')
-  const tests = [...normalized.matchAll(/^(ok|not ok) 1 - (.+)$/gm)]
-  if (tests.length !== 1 || !/^TAP version 13\n/.test(normalized) || !/^1\.\.1$/m.test(normalized)
-    || !/^# tests 1$/m.test(normalized) || !/^# skipped 0$/m.test(normalized) || !/^# todo 0$/m.test(normalized)) return null
-  const [, status, name] = tests[0]
-  if (!TEST_NAME.test(name) || /\s#\s*(SKIP|TODO)\b/i.test(name)) return null
-  const passed = status === 'ok' && exitCode === 0 && /^# pass 1$/m.test(normalized) && /^# fail 0$/m.test(normalized)
-  const failed = status === 'not ok' && exitCode === 1 && /^# pass 0$/m.test(normalized)
-    && /^# fail 1$/m.test(normalized) && /^\s+code: ['"]?ERR_ASSERTION['"]?\s*$/m.test(normalized)
-  return passed || failed ? { path, name, passed, sha: beforeHash } : null
 }
 
 export function testCue(event, project) {

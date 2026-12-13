@@ -5,14 +5,15 @@ import { readBytes } from './mem-journal-files.mjs'
 export const INDEX_CHARS = 1600
 
 // Decode only from a line boundary to preserve UTF-8 split across file reads.
-export function tailLines(file, limit) {
+export function tailLines(file, limit, maxBytes = Infinity) {
   const fd = openSync(file, 'r')
   try {
     let end = fstatSync(fd).size
+    const floor = Math.max(0, end - maxBytes)
     let lines = 0, hasBytes = false
     const chunks = []
-    scan: while (end > 0) {
-      const start = Math.max(0, end - 64 * 1024)
+    scan: while (end > floor) {
+      const start = Math.max(floor, end - 64 * 1024)
       const chunk = readBytes(fd, start, end - start)
       let cursor = chunk.length
       while (cursor > 0) {
@@ -29,8 +30,21 @@ export function tailLines(file, limit) {
       chunks.push(chunk)
       end = start
     }
-    return Buffer.concat(chunks.reverse()).toString('utf8').split('\n').filter(Boolean)
+    const text = Buffer.concat(chunks.reverse()).toString('utf8').split('\n')
+    if (floor && end === floor) text.shift()
+    return text.filter(Boolean)
   } finally { closeSync(fd) }
+}
+
+// Most hooks carry a unique event key. Parse only potential matches, including
+// alternate legal JSON encodings from older writers. A text hit alone is not an ID.
+export function tailHasEvent(file, eventKey, maxBytes) {
+  const quoted = JSON.stringify(eventKey)
+  for (const line of tailLines(file, 2000, maxBytes)) {
+    if (!line.includes(quoted) && !line.includes('\\u') && !line.includes('\\/')) continue
+    try { if (JSON.parse(line)?.eventKey === eventKey) return true } catch {}
+  }
+  return false
 }
 
 // Preserve physical record slots and byte offsets. An unfinished tail stays unread.
@@ -49,7 +63,7 @@ export function eachLedgerLine(buffer, visit) {
 }
 
 const recordKeys = ['id', 'eventKey', 'messageID', 'turnID', 'source', 'evidence', 'versions', 'files',
-  'status', 'artifact', 'completion', 'callId', 'path']
+  'status', 'artifact', 'completion', 'callId', 'path', 'caseTest']
 const workspaceKeys = [...recordKeys, 'ws', 'wsName']
 const hookKeys = [...recordKeys.slice(0, 7), 'workspace', ...recordKeys.slice(7)]
 const workBuddyKeys = [...recordKeys.slice(1), 'agent', 'expert', 'linked', 'durationMs']

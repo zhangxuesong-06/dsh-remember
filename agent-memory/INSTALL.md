@@ -14,7 +14,7 @@ node agent-memory/install.mjs --dry-run --json
 
 1. `choice.ok === true` → 直接用选中的 harness，执行下面的安装命令。
 2. `choice.ambiguous === true` → 有多个 harness 都装过记忆。**这时才问用户**要用哪一个；不要替用户猜。
-3. `candidates` 为空 → 没发现 DSH / OpenCode / WorkBuddy / ZCode。问用户实际用的是哪个，或确认路径。
+3. `candidates` 为空 → 核对 DSH / OpenCode / WorkBuddy / ZCode / Codex 的实际安装路径。
 4. 只有一个候选但 `installed === false` → 说明软件在，但记忆没装过；可以装，但先确认用户要装的是这个。
 
 ## 1. 五个 adapter
@@ -29,7 +29,7 @@ node agent-memory/install.mjs --dry-run --json
 
 `--dry-run` 只打印计划，不写文件。正式安装前先跑一次，确认 `adapter` 路径和动作对。
 
-新增一个 harness 时，只需要在 `agent-memory/adapters/` 加一个文件（导出 `meta` 和 `plan()`），再在 `adapters/index.mjs` 登记；安装器和识别逻辑不用改。
+新增宿主时，在 `agent-memory/adapters/` 提供 `meta`、`plan()` 并在 `adapters/index.mjs` 登记。在 `detect.mjs` 加入该宿主可核实的安装标记。运行时复用共享来源、授权、索引和回读接口，独立包需带齐这些依赖。新账本可选用 [journal-v1](RECALL.md) 接入，分别验证事件采集、同项目提示、授权方法查询、原文回读和恢复。
 
 每个 adapter 声明自己依赖的能力：
 
@@ -55,7 +55,7 @@ node agent-memory/install.mjs --dry-run --json
 3. 改 `settings.json` / `opencode.json` / profile `package.json` 前必须备份；安装器已经会备份，手动改也要备份。
 4. 不要把用户原话、密钥、完整记忆库贴进对话或日志。
 5. 安装失败时不要连续重试；先读错误，确认是路径、权限还是版本问题。
-6. 不要为了“一次装全”把三个都装上；只装用户实际在用的那个。
+6. 只安装用户选择的宿主适配器。
 
 ## 4. 安装后验证
 

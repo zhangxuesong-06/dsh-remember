@@ -3,9 +3,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { caseSource, caseWatermark, closeCaseIndexCache, readEvidence, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, caseWatermark, closeCaseIndexCache, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { digest } from '../dsh-memory/lib/memory-cards.mjs'
-import { buildHint, promptCue, testCue } from '../dsh-memory/lib/memory-case-hint.mjs'
+import { buildHint, promptCue, selectCase, testCue, verifyCase } from '../dsh-memory/lib/memory-case-hint.mjs'
 import { ADAPTERS } from './adapters/index.mjs'
 
 const fixture = JSON.parse(fs.readFileSync(new URL('./fixtures/memory-cases.json', import.meta.url), 'utf8'))
@@ -20,6 +20,9 @@ function checkCase(directory, [id, kind, symbol]) {
   const tools = path.join(root, 'tools.jsonl')
   const file = `test/${id}.test.mjs`
   const name = `retries share ${symbol}`
+  const testText = `import test from 'node:test'\ntest('${name}', () => {})\n`
+  fs.mkdirSync(path.join(project, 'test'))
+  fs.writeFileSync(path.join(project, file), testText)
   const ws = kind === 'foreign' ? foreign : project
   const record = (data, sid = 'old') => JSON.stringify({ ws, sid, turnID: 'first', ...data }) + '\n'
   const output = (passed, sid) => {
@@ -27,7 +30,7 @@ function checkCase(directory, [id, kind, symbol]) {
     const hash = digest(bytes)
     fs.writeFileSync(path.join(blobs, hash), bytes)
     return { phase: 'completed', tool: 'shell', id: `${sid}-${passed}`, ts: passed ? 3 : 2,
-      output: { sha256: hash }, caseTest: { path: file, name, passed, sha: 'a'.repeat(64) } }
+      output: { sha256: hash }, caseTest: { path: file, name, passed, sha: digest(testText) } }
   }
   const sessions = kind === 'ambiguous' ? ['old', 'other'] : ['old']
   if (kind !== 'none') {
@@ -54,9 +57,8 @@ function checkCase(directory, [id, kind, symbol]) {
     : kind === 'unobservable' ? []
       : testCue({ tool: 'grep', status: 'completed', result: { content:
         `${kind === 'wrong-path' ? 'other.test.mjs' : file}:1:test('${kind === 'wrong-anchor' ? name + ' again' : name}', () => {})` } })
-  const { cards } = searchCases(source, { keys, watermark })
-  const candidate = cards.length === 1 && cards[0].evidence.every(ref => readEvidence(source, ref).state === 'exact') ? cards[0] : null
-  const hint = buildHint(candidate, 512)
+  const candidate = selectCase(source, keys, watermark, { sid: 'new', turn: 'first' })
+  const hint = verifyCase(source, candidate) && buildHint(candidate, 512)
   return { id, kind, expected: kind === 'tool' || kind === 'prompt', delivered: !!hint, bytes: Buffer.byteLength(hint || '') + (hint ? 2 : 0) }
 }
 

@@ -1,7 +1,7 @@
 import { createCapture } from './mem-capture.mjs'
 import { injectBackground, injectBlock, excerpt, memoryPage } from './mem-context.mjs'
 import { quoteFields, rangeField } from './mem-recall.mjs'
-import { caseSource, caseWatermark, searchCases, readCaseRef, startCaseSync } from './memory-case-index.mjs'
+import { caseSource, readCaseRef } from './memory-case-source.mjs'
 import { caseRef, digest, mode, renderCards } from './memory-cards.mjs'
 import { nodeRuntime, runBackground } from './background.mjs'
 import { realpathSync } from 'node:fs'
@@ -28,7 +28,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     timer = setTimeout(() => {
       timer = undefined
       syncRequested = false
-      worker = startCaseSync('opencode', core.ROOT)
+      worker = caseTools.startCaseSync('opencode', core.ROOT)
       worker?.on('close', () => {
         worker = undefined
         if (syncRequested) scheduleSync()
@@ -89,7 +89,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       s.lastBlockKey = ''
       s.compactPending = false
       if (auto) {
-        s.caseTurn = { watermark: caseWatermark(source), initial: caseTools.promptCue(text), observed: [], delivered: false,
+        s.caseTurn = { watermark: caseTools.caseWatermark(source), initial: caseTools.promptCue(text), observed: [], delivered: false,
           checkedTool: false, bytes: 0 }
       }
     }
@@ -240,7 +240,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       replayed = true
     } catch (error) { core.diag('重放失败：' + error.message) }
   }
-  await registerMemoryTools(ctx, core, ws, source, resolveAlias, ensureProjections)
+  await registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections)
   core.diag(`plugin v2 载入 · ws=${ws}`)
   return async () => {
     closed = true
@@ -251,7 +251,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   }
 }
 
-async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensureProjections) {
+async function registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections) {
   const addMethods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
     ? (await import('./memory-method-tools.mjs')).addOpenCodeMethods : null
   await ctx.tool.transform((editor) => {
@@ -283,7 +283,7 @@ async function registerMemoryTools(ctx, core, ws, source, resolveAlias, ensurePr
       ...(source ? { cases: { type: 'boolean', description: '查当前项目的短条目和证据引用。' } } : {}),
     }, ['query'], async (input) => {
       if (source && input.cases) {
-        return { content: renderCards(searchCases(source, { cue: input.query, pendingRecall: true }), input.n) }
+        return { content: renderCards(caseTools.searchCases(source, { cue: input.query, pendingRecall: true }), input.n) }
       }
       ensureProjections()
       if (input.passage || input.compact) {

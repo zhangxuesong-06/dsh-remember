@@ -8,19 +8,16 @@ import { replaceText } from './config-files.mjs'
 import { createPendingStore, pendingKey } from './evidence-files.mjs'
 
 export { pendingKey as keyOf }
-export const { read: readPending, write: writePending } = createPendingStore(HOME, PENDING, replaceText,
+const store = createPendingStore(HOME, PENDING, replaceText,
   error => diag('pending 写失败：' + (error && error.message)))
+export const { read: readPending, write: writePending } = store
 
 export function putPending(sid, callId, value) {
-  const map = readPending()
-  map[pendingKey(sid, callId)] = { ...value, ts: Date.now() }
-  return writePending(map)
+  return store.put(pendingKey(sid, callId), value)
 }
 
 export function takePending(sid, callId) {
-  const map = readPending()
   const key = pendingKey(sid, callId)
-  const value = map[key] || null
-  if (value) { delete map[key]; writePending(map) }
-  return value
+  const entry = store.get(key)
+  return entry && store.take(key, entry)
 }

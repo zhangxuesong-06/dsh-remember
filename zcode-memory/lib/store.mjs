@@ -29,8 +29,8 @@ export class Ledger extends LedgerBase {
     appendFileSync(this.streamPath, line, 'utf8')
   }
 
-  _checkpointRow() {
-    try { this.integrity.record('stream.jsonl') } catch (e) { this._lastIntegrityError = e && e.message }
+  _checkpointRow(opts, line) {
+    try { this.integrity.record('stream.jsonl', line) } catch (e) { this._lastIntegrityError = e && e.message }
   }
 
   // 常驻读侧用：钩子进程把新行追加到盘上，这里只解析新增的那一段。

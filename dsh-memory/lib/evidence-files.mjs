@@ -1,8 +1,8 @@
 // Shared file primitives for the DSH, ZCode and WorkBuddy evidence ledgers.
-import { mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { artifactPaths as collectPaths, putBlob, sha256 } from './artifact-files.mjs'
-import { checkpointEntry, inspectJournal, readCheckpoint, reportIntegrity, scanJournal, writeCheckpoint } from './mem-journal-files.mjs'
+import { checkedAppend, checkRecordHashes, checkpointEntry, inspectJournal, readCheckpoint, reportIntegrity, scanJournal, withOwnerLock, writeCheckpoint } from './mem-journal-files.mjs'
 export { putBlob, readBlob, sha256, snapshot, verifyBlobs } from './artifact-files.mjs'
 
 export const atomicWrite = (file, value) => writeCheckpoint(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2))
@@ -33,7 +33,8 @@ export function collectContent(content) {
     if (block?.type === 'text' && block.text) parts.push(block.text)
     else if (block?.type === 'image') images++
   }
-  return { text: parts.join('\n').trim(), images }
+  const text = typeof content === 'string' ? content : parts.join('\n')
+  return { text: text.trim() ? text : '', images }
 }
 
 export const pendingKey = (sid, callId) => `${sid || ''}|${callId || ''}`
@@ -61,25 +62,57 @@ export function createPendingStore(root, file, writeText, onError, { legacy = fa
       return true
     } catch (error) { onError(error); return false }
   }
-  return { read, write }
+  // Independent hook processes may be handling unrelated calls at the same time.
+  function update(key, entry, expected) {
+    if (!entry && !existsSync(file)) return null
+    try {
+      return withOwnerLock(root, '.pending-lock', { timeout: 500, interval: 5, busy: 'Pending tools are busy' }, () => {
+        const map = read()
+        if (entry) {
+          map[key] = { ...entry, ts: Date.now() }
+          return write(map)
+        }
+        const saved = map[key]
+        if (!saved || (expected && saved.ts !== expected.ts)) return null
+        delete map[key]
+        return write(map) && Date.now() - saved.ts < ttl ? saved : null
+      })
+    } catch (error) { onError(error); return null }
+  }
+  const get = key => {
+    const entry = read()[key]
+    return entry && Date.now() - entry.ts < ttl ? entry : null
+  }
+  return { read, write, get, put: (key, entry) => update(key, entry), take: (key, expected) => update(key, null, expected) }
 }
 
-export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
-  acceptRecord, acceptEmpty = true,
-} = {}) {
+export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], { acceptEmpty = true } = {}) {
   const checkpoint = path.join(root, 'integrity.json')
   const read = () => readCheckpoint(checkpoint)
   const inspect = (name, saved) => inspectJournal(path.join(root, name), saved)
   const verify = () => reportIntegrity(names, read, inspect)
-  const accept = (state, name, record = false) => {
+  const accept = (state, name, record = false, line) => {
     const previous = state.files[name]
+    if (typeof line === 'string' && /^[^\n]+\n$/.test(line)) {
+      const digest = checkedAppend(path.join(root, name), previous, { line })
+      if (digest) {
+        const row = JSON.parse(line)
+        if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(`Invalid record in ${name}`)
+        const problems = []
+        checkRecordHashes([row], problems)
+        if (problems.length) throw new Error(`Integrity failure in ${name}: ${problems[0].reason}`)
+        state.files[name] = checkpointEntry(previous, previous.bytes + Buffer.byteLength(line),
+          digest.digest('hex'), previous.records + 1, { textChecked: true })
+        return
+      }
+    }
     const data = inspect(name, previous)
     if (data.problems.length) throw new Error(`Integrity failure in ${name}: ${data.problems[0].reason}`)
     if (data.partial) throw new Error(record && acceptEmpty
       ? 'Journal has an incomplete tail; run verify'
       : `Incomplete tail in ${name}; wait for the writer to finish`)
     if (data.bytes.length || previous || (record && acceptEmpty)) {
-      state.files[name] = checkpointEntry(previous, data.bytes.length, sha256(data.bytes), data.rows.length)
+      state.files[name] = checkpointEntry(previous, data.bytes.length, sha256(data.bytes), data.rows.length, { textChecked: true })
     }
   }
   const sync = () => {
@@ -92,8 +125,7 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
   const record = (name, appendedLine) => {
     if (!names.includes(name)) throw new Error('Unknown integrity file')
     const state = read()
-    if (acceptRecord) acceptRecord(root, state.files, name, appendedLine)
-    else accept(state, name, true)
+    accept(state, name, true, appendedLine)
     atomicWrite(checkpoint, state)
   }
   return { root, names, verify, sync, record }

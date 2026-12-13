@@ -87,9 +87,9 @@ function text(value, isError = false) {
 
 async function callTool(name, args = {}) {
   const cfg = loadCfg()
+  if (!cfg.enabled || !inScope(cfg, cwd())) return text(JSON.stringify({ state: 'denied' }))
   const method = methods.get(name)
-  if (method) return text(JSON.stringify(cfg.enabled && inScope(cfg, cwd())
-    ? method.execute(args, { cwd: cwd() }) : { state: 'denied' }))
+  if (method) return text(JSON.stringify(method.execute(args, { cwd: cwd() })))
   if (name === 'recall') {
     const query = String(args.query || '').trim()
     if (query && args.cases === true) return text(await refreshCaseResult(currentCaseSource(), query))

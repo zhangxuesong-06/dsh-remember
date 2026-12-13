@@ -73,7 +73,7 @@ console.log('1) 开场与压缩')
 
 console.log('2) 用户原话')
 {
-  const prompt = '把 dsh-memory 适配到 ZCode，数据要进共享库'
+  const prompt = '\t把 dsh-memory 适配到 ZCode，数据要进共享库 \r\n'
   const res = hook({ hook_event_name: 'UserPromptSubmit', prompt })
   const user = rows().filter((r) => r.type === 'user/message')
   ok('落盘一条 user/message', user.length === 1 && user[0].text === prompt)
@@ -98,12 +98,12 @@ console.log('3) 重复事件去重')
 console.log('4) 助手长回答')
 {
   const marker = '【中段标记】'
-  const long = 'A'.repeat(8000) + marker + 'B'.repeat(8000)
+  const long = '  ' + 'A'.repeat(8000) + marker + 'B'.repeat(8000) + '\r\n'
   hook({ hook_event_name: 'Stop', last_assistant_message: long, turnId: 'turn_3' })
   hook({ hook_event_name: 'Stop', last_assistant_message: long, turnId: 'turn_3' })
   const me = rows().filter((r) => r.type === 'assistant/message')
   ok('只落一条', me.length === 1, 'got ' + me.length)
-  ok('长回答完整不截断', me[0] && me[0].text.includes(marker) && me[0].text.length === long.length, me[0] ? String(me[0].text.length) : 'none')
+  ok('长回答保留缩进、中部和末尾换行', me[0]?.text === long)
 }
 
 console.log('5) 工具调用与证据')
@@ -399,6 +399,15 @@ console.log('13) MCP 短条目索引落后一条时回查旧证据')
   mkdirSync(foreign)
   const denied = ref && call('memory_read', { id: ref.slice('case:'.length) }, { ...caseEnv, ZCODE_PROJECT_DIR: foreign })
   ok('省略前缀不跨越项目授权', denied?.state === 'denied', JSON.stringify(denied))
+  for (const cfg of [{ enabled: false }, { enabled: true, workspaces: [foreign] }]) {
+    writeFileSync(join(caseStore, 'config.json'), JSON.stringify(cfg))
+    const before = readFileSync(stream, 'utf8')
+    for (const [name, args] of [['memory_read', { id: '0' }], ['recall', { query: 'zcode_quartz' }],
+      ['remember', { text: '不应保存' }], ['trace', { query: 'zcode_quartz' }], ['memory_stats', {}]]) {
+      ok(`禁用或超出范围时拒绝 ${name}`, call(name, args).state === 'denied')
+    }
+    ok('被拒绝时原文与笔记均未写入', readFileSync(stream, 'utf8') === before && !existsSync(join(caseStore, 'marks.jsonl')))
+  }
 }
 
 console.log('14) auto 在用户未提醒时送 verified 案例提示')
@@ -411,13 +420,15 @@ console.log('14) auto 在用户未提醒时送 verified 案例提示')
   const name = 'retries share export_id'
   const testText = `import test from 'node:test'\ntest('${name}', () => {})\n`
   writeFileSync(join(ws, file), testText)
-  const tapOutput = 'TAP version 13\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n'
+  const tapOutput = `TAP version 13\nok 1 - ${name}\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n`
+  const failure = `TAP version 13\nnot ok 1 - ${name}\n  code: 'ERR_ASSERTION'\n1..1\n# tests 1\n# pass 0\n# fail 1\n# skipped 0\n# todo 0\n`
   const proof = sha256(tapOutput)
   writeFileSync(join(autoStore, 'blobs', proof), tapOutput)
+  writeFileSync(join(autoStore, 'blobs', sha256(failure)), failure)
   const now = Date.now()
   const rows = [
     { id: 'old-request', ts: now - 3, who: 'he', type: 'user/message', sid: 'old-auto', turn: 'old-turn', ws, text: '以前处理过 export_id 重试去重' },
-    { id: 'old-failure', ts: now - 2, type: 'tool/result', phase: 'completed', sid: 'old-auto', turn: 'old-turn', ws, tool: 'shell', callID: 'old-call', evidence: { sha256: proof },
+    { id: 'old-failure', ts: now - 2, type: 'tool/result', phase: 'completed', sid: 'old-auto', turn: 'old-turn', ws, tool: 'shell', callID: 'old-failure', evidence: { sha256: sha256(failure) },
       caseTest: { path: file, name, passed: false, sha: sha256(testText) } },
     { id: 'old-pass', ts: now - 1, type: 'tool/result', phase: 'completed', sid: 'old-auto', turn: 'old-turn', ws, tool: 'shell', callID: 'old-call', evidence: { sha256: proof },
       caseTest: { path: file, name, passed: true, sha: sha256(testText) } },

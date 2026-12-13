@@ -37,7 +37,7 @@ function normalize({ source, workspace, path }, line, raw) {
     text: String(raw.text ?? ''),
     sid: raw.sid || null,
     messageID: raw.messageID || null,
-    turnID: raw.turnID || null,
+    turnID: raw.turnID ?? null,
     turn: raw.turn ?? null,
     tool: raw.tool || null,
     rawType: type || String(raw.kind || ''),

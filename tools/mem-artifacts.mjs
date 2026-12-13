@@ -44,14 +44,14 @@ export function snapshot(root, file, maxBytes = 8 * 1024 * 1024, { dryRun = fals
 }
 
 export function artifactPaths(tool, input, directory, policy = 'opencode') {
-  const name = String(tool).split(/[._]/).pop().toLowerCase()
+  const name = String(tool).toLowerCase()
   const paths = []
   const add = (p) => { if (typeof p === 'string' && p.trim()) paths.push(path.resolve(directory, p)) }
-  const extra = (policy !== 'opencode' && name === 'ops_replace') || (policy === 'extended'
-    && (/^(applypatch|notebookedit|notebook_edit)$/.test(name) || /applypatch$/.test(String(tool))))
-  if (extra || /^(write|edit|patch|multiedit|multi_edit|apply_patch)$/.test(name) || /(?:apply_patch|multi_edit)$/.test(String(tool))) {
-    add(input?.filePath || input?.file_path || input?.path || input?.file)
-    for (const edit of input?.edits || []) add(edit.filePath || edit.file_path || edit.path)
+  const extra = (policy !== 'opencode' && /(?:^|[._])ops_replace$/.test(name))
+    || (policy === 'extended' && /(?:applypatch|notebook_?edit)$/.test(name))
+  if (extra || /(?:^|[._])(?:write|edit|patch|multiedit)$/.test(name) || /(?:apply_patch|multi_edit)$/.test(name)) {
+    add(input?.filePath || input?.file_path || input?.path || input?.file || input?.notebook_path)
+    if (Array.isArray(input?.edits)) for (const edit of input.edits) add(edit?.filePath || edit?.file_path || edit?.path)
     const patch = input?.patchText || input?.patch || input?.input || ''
     if (typeof patch === 'string') {
       for (const match of patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)) add(match[1].trim())

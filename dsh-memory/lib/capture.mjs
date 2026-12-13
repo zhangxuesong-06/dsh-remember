@@ -5,8 +5,9 @@
 // 是经历的一部分。人回忆一件事的时候，记得住自己当时做了什么。
 
 import { artifactPaths, snapshot } from './evidence.mjs'
-import { collectContent as blocksText, tryPutEvidence } from './evidence-files.mjs'
+import { collectContent as blocksText, pendingKey, tryPutEvidence } from './evidence-files.mjs'
 import { artifactRecords, snapshotVersions } from './artifact-files.mjs'
+import { beginTest, finishTest } from './memory-regression.mjs'
 
 export { blocksText }
 
@@ -29,27 +30,6 @@ export function setCaptureHuman(name) {
   _humanName = String(name || 'human').trim() || 'human'
 }
 
-// ——— 群消息的进程内去重（2026-10-30，另一位维护者指出来的真实风险）———
-// 为什么需要：gid 不落库（store 只留七个字段），所以「同一条群消息被投两次」只剩
-// store 那层的 10 分钟内容指纹挡着。隔十几分钟又投一次，指纹窗口早过了，
-// 记忆里就会多出一条一模一样的 he——预激活端出来就是两行重复的「你说过」。
-// 键用 (消息原始 ts, 正文前 40 字)：同一个人在同一毫秒说同一句话，现实里不会发生。
-// 代价：这是**进程内**的，重启就清空。它是一道补丁，不是根治——根治要靠 gid 落库，
-// 那要动存储层，观察期不动。
-const _relaySeen = new Set()
-const RELAY_SEEN_MAX = 2000
-
-function seenRelay(key) {
-  if (_relaySeen.has(key)) return true
-  _relaySeen.add(key)
-  if (_relaySeen.size > RELAY_SEEN_MAX) {
-    // 满了就丢掉最早的一半（Set 保插入序）：群消息一天几十条，这个容量够撑很久
-    let drop = _relaySeen.size - Math.floor(RELAY_SEEN_MAX * 0.7)
-    for (const k of _relaySeen) { if (drop-- <= 0) break; _relaySeen.delete(k) }
-  }
-  return false
-}
-
 // 这些工具的结果就是文件内容本身，记了只会污染记忆
 //
 // 2026-10-26 补的：`ops_grep`（dsh-ops 的 rust 搜索工具）返回的也是文件内容，
@@ -62,7 +42,7 @@ const FILE_OPS = new Set([
 ])
 
 // 工具的「调用」和「结果」是两个事件，结果里不带工具名，只能自己记一下
-const callNames = new Map()
+const unpaired = new Map()
 
 // 完整保存可见文本；只有病态大的输入才截断，并留下明确标记。
 const MAX_TEXT = 2 * 1024 * 1024
@@ -80,20 +60,6 @@ function parseArgs(raw) {
 function eventId(ctx, event) {
   if (typeof event.seq === 'number') return `${ctx.lineKey || ctx.sid || ''}:${event.seq}`
   return `${ctx.lineKey || ctx.sid || ''}:${event.type}:${event.time || ''}`
-}
-
-function noteCall(callId, name) {
-  if (!callId) return
-  callNames.set(callId, name)
-  if (callNames.size > 500) {
-    const drop = callNames.size - 400
-    let i = 0
-    for (const k of callNames.keys()) { if (i++ >= drop) break; callNames.delete(k) }
-  }
-}
-
-function nameOfCall(callId) {
-  return callNames.get(callId) || ''
 }
 
 const NOISE_PREFIX = [
@@ -115,17 +81,11 @@ function clip(s, n) {
 
 const saveEvidence = (root, text) => root ? tryPutEvidence(root, text, error => _log('证据写入失败：' + error.message)) : null
 
-// 一个会话事件 → 0..n 条记忆记录
-// ctx.sid：这条事件属于哪个会话。**去重键必须带它**，否则同一个 host 进程里
-// 所有线共用一个 Set，第一条线记完，别的线全被判「重复」——2026-10-31 实测踩到：
-// 「重启完成」只进了另一条线，另一位维护者那条什么都没记。
+// 一个会话事件 → 0..n 条记忆记录。账本按 eventKey 对实时事件和回填统一去重。
 export function eventToRecords(event, ctx) {
   if (!event || !event.type) return []
   const ts = event.time || Date.now()
-  // 去重键里的「线身份」：**优先用线名**，没有才退回会话 id。
-  // 为什么不能用 sid 当键（2026-10-31 另一位维护者点出来的）：sid 是会话 id，
-  // 同一条线开个新会话，键就变了——同一批群消息会在同一条线里再记一遍。
-  // 那条线的库是同一个，结果就是预激活里端出两条一模一样的话。
+  // 同一身份线上的多个会话可收到同一个群消息编号。
   const lineKey = String((ctx && (ctx.line || ctx.sid)) || '')
   const baseKey = eventId(ctx || {}, event)
   const data = event.data || {}
@@ -152,7 +112,7 @@ export function eventToRecords(event, ctx) {
         const out2 = []
         const rejects = []
         const ids = []
-        let mine = 0, skipped = 0, dups = 0
+        let mine = 0, skipped = 0
         for (const it of items) {
           if (!it || !it.from) { rejects.push('拒收 (无from) 字段不全'); continue }
           if (it.from !== _humanName) { skipped += 1; continue }
@@ -164,13 +124,8 @@ export function eventToRecords(event, ctx) {
             rejects.push(`拒收 ${it.id || '(无id)'} 缺${!it.id ? 'id' : 'text'}`)
             continue
           }
-          const body = String(it.text || '').trim()
+          const body = String(it.text)
           if (!body || isNoise(body)) { rejects.push(`拒收 ${it.id} 空或噪声`); continue }
-          // 同一条消息被投第二次：直接跳过，不记、也不进 gid 日志（它已经记过了）
-          // 键里缺 ts 时退回唤醒体的 event.time，**不能用 0**——0 是所有缺 ts 的消息
-          // 共享的同一个键，会把「同前缀、都没 ts」的两条不同消息判成重复，安静地丢一条。
-          if (seenRelay(`${lineKey}|${Number(it.ts) || ts}|${body.slice(0, 40)}`)) { dups += 1; continue }
-          // gid 现在会随记录落库（store 保留 source 字段），重放和验收都能对上。
           out2.push({
             who: 'he', ts: Number(it.ts) || ts, text: fullText(body), turn: null, type: event.type,
             messageID: it.id, eventKey: `${lineKey}:relay:${it.id}`,
@@ -187,10 +142,10 @@ export function eventToRecords(event, ctx) {
         if (items.length || out2.length) {
           // 标签优先写线名（人看得懂），没有线名才写会话 id 前 8 位
           const tag = (ctx && ctx.line) ? `line=${ctx.line}` : (lineKey ? `sid=${lineKey.slice(0, 8)}` : 'line=?')
-          _log(`[${tag}] items 收到 ${items.length} 条 · ${_humanName} ${mine} 条 · 记了 ${out2.length} 条 · 跳过(非${_humanName}) ${skipped} 条 · 拒收 ${rejects.length} 条${dups ? ` · 重复 ${dups} 条` : ''}`)
+          _log(`[${tag}] items 收到 ${items.length} 条 · ${_humanName} ${mine} 条 · 待入账 ${out2.length} 条 · 跳过(非${_humanName}) ${skipped} 条 · 拒收 ${rejects.length} 条`)
           for (const r of rejects.slice(0, 5)) _log(`[${tag}]   ` + r)
           if (rejects.length > 5) _log(`[${tag}]   其余 ${rejects.length - 5} 条拒收略`)
-          if (ids.length) _log(`[${tag}]   记下 gid：${ids.join(',')}`)
+          if (ids.length) _log(`[${tag}]   待入账 gid：${ids.join(',')}`)
         }
         return out2
       }
@@ -223,12 +178,21 @@ export function eventToRecords(event, ctx) {
 
     case 'tool/call': {
       const name = data.name || '?'
-      noteCall(data.callId, name)
       const args = parseArgs(data.arguments)
       const raw = typeof data.arguments === 'object' && data.arguments !== null ? JSON.stringify(args) : String(data.arguments || '')
       const paths = ctx && ctx.root ? artifactPaths(name, args, ctx.cwd) : []
       const before = paths.map((p) => ctx.historical ? { path: p, state: 'unknown' } : snapshot(ctx.root, p))
-      if (ctx && ctx.pending && data.callId) ctx.pending.set(data.callId, { paths, before, name, ts })
+      if (data.callId) {
+        const key = pendingKey(ctx?.sid, data.callId)
+        if (ctx?.pending) {
+          const test = !ctx.historical && beginTest({ ...ctx, tool: name, input: args, turn: data.turn, callId: data.callId })
+          ctx.pending.set(key, { paths, before, name, ts, test })
+        }
+        else {
+          unpaired.set(key, { name })
+          if (unpaired.size > 500) unpaired.delete(unpaired.keys().next().value)
+        }
+      }
       const evidence = saveEvidence(ctx?.root, raw)
       const summary = clip(raw.replace(/\s+/g, ' '), 300)
       return [{
@@ -246,12 +210,19 @@ export function eventToRecords(event, ctx) {
       const msg = data.message || {}
       const { text } = blocksText(msg.content)
       const callId = msg.toolCallId || data.callId || null
-      const tool = String(data.name || msg.toolName || (callId ? nameOfCall(callId) : '') || '')
-      const pending = callId && ctx && ctx.pending ? ctx.pending.get(callId) : null
-      if (callId && ctx && ctx.pending) ctx.pending.delete(callId)
+      const calls = ctx?.pending ?? unpaired
+      const key = pendingKey(ctx?.sid, callId)
+      const pending = callId && calls.get(key)
+      if (pending) calls.delete(key)
+      const tool = String(data.name || msg.toolName || pending?.name || '')
       const paths = (pending && pending.paths) || (ctx && ctx.root ? artifactPaths(tool, data.input, ctx.cwd) : [])
       const files = snapshotVersions(ctx?.root, paths, pending?.before)
-      const evidence = saveEvidence(ctx?.root, text || '')
+      const output = msg.content?.length === 1 && msg.content[0]?.type === 'text' ? msg.content[0].text : null
+      const test = pending?.test && typeof output === 'string' && finishTest(pending.test, {
+        tool, input: data.input, turn: data.turn, cwd: ctx.cwd,
+        response: { ...msg, content: output, stdout: output },
+      })
+      const evidence = saveEvidence(ctx?.root, test ? output : text || '')
       const body = text || '(无输出)'
       let summary
       if (msg.isError) summary = clip(body, 240) + '（报错了）'
@@ -261,6 +232,7 @@ export function eventToRecords(event, ctx) {
       const result = {
         who: 'act', ts, text: summary, tool, turn: data.turn ?? null, type: event.type,
         callId, status: msg.isError ? 'error' : 'completed', evidence, files,
+        ...(test && evidence && !msg.isError && { caseTest: test }),
         eventKey: baseKey, source: sourceOf('tool/result'),
       }
       return [result, ...artifactRecords(result, {

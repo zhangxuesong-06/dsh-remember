@@ -241,6 +241,15 @@ ok('句子末尾的句号不并进词里', (() => { const ts = tokenize('现在�
 
 console.log('\n[10] 捕获规则')
 const { eventToRecords, setCaptureHuman } = await import('./lib/capture.mjs')
+{
+  const pending = new Map()
+  const capture = (sid, type, name) => eventToRecords({ type, data: { name, callId: 'same-id', turn: 3 } }, { sid, pending })
+  capture('one', 'tool/call', 'Read')
+  capture('two', 'tool/call', 'Write')
+  ok('同库并行会话允许重用调用编号', pending.size === 2)
+  ok('工具结果只匹配本会话', capture('one', 'tool/result')[0].tool === 'Read' && pending.size === 1)
+  ok('另一会话的调用仍可配对', capture('two', 'tool/result')[0].tool === 'Write' && pending.size === 0)
+}
 const ev1 = (content, kind = 'user') => ({ type: 'user/message', time: Date.now(), data: { content, source: { kind } } })
 const img = { type: 'image', attachment: {} }
 const r1 = eventToRecords(ev1([img]))
@@ -251,11 +260,37 @@ const r3 = eventToRecords(ev1([{ type: 'text', text: 'hi' }], 'user-approval'))
 ok('审批消息不当成他的话', r3.length === 0)
 const r4 = eventToRecords(ev1([{ type: 'text', text: '看这张' }, img]))
 ok('图文混排都留下', r4.length === 1 && r4[0].text.includes('看这张') && r4[0].text.includes('图×1'))
+{
+  const text = '    print("保留缩进") \r\n'
+  for (const content of [text, [{ type: 'text', text }]]) {
+    ok('用户文本保持原样', eventToRecords(ev1(content))[0]?.text === text)
+    const answer = { type: 'assistant/message', data: { message: { content } } }
+    ok('助手文本保持原样', eventToRecords(answer)[0]?.text === text)
+  }
+  ok('空白消息不入库', !eventToRecords(ev1([{ type: 'text', text: ' \r\n' }])).length)
+}
 
 // 群聊里「人」的名字必须能配：原来写死 '用户' 是功能耦合，开源后别人的「人」不叫这个名。
 // 名字对不上不会报错，只会安静地少记——所以这里必须把两个方向都钉住（我记你 / 我不记错的人）。
 const relayEv = (items) => ({ type: 'user/message', time: Date.now(), data: { content: [], source: { kind: 'relay', items } } })
 setCaptureHuman('')
+{
+  const items = ['old', 'new'].map(id => ({ id, from: 'human', ts: 5, text: '  ' + '同一前缀'.repeat(12) + id + '\n' }))
+  const relay = (ctx = { line: 'same-line' }) => eventToRecords(relayEv(items), ctx)
+  const ledger = new Ledger(mkdtempSync(join(tmpdir(), 'hippo-relay-'))).open()
+  try {
+    for (const row of relay({ sid: 'backfilled' })) ledger.append(row)
+    ledger.close()
+    ledger.open()
+    for (const row of relay()) ledger.append(row)
+    ok('同毫秒同前缀的不同群消息都能入库，相同编号只存一次', ledger.docs.length === 2
+      && items.every((item, i) => ledger.fullRecord(i).text === item.text))
+    ok('另一账本独立接收同批群消息', relay().length === 2)
+  } finally {
+    ledger.close()
+    rmSync(ledger.dir, { recursive: true, force: true })
+  }
+}
 ok('没配名字时兜底是 human', eventToRecords(relayEv([{ id: 'g1', from: 'human', text: '在吗', ts: 1 }]), { line: 't' }).length === 1)
 ok('名字对不上就不记', eventToRecords(relayEv([{ id: 'g2', from: '用户', text: '在吗', ts: 2 }]), { line: 't' }).length === 0)
 setCaptureHuman('用户')

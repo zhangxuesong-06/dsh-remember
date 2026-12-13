@@ -49,12 +49,12 @@ export class Ledger extends LedgerBase {
     appendFileSync(writer?.fd ?? this.streamPath, line, 'utf8')
   }
 
-  _checkpointRow({ deferIntegrity }) {
-    if (!deferIntegrity) this.checkpointStream()
+  _checkpointRow({ deferIntegrity }, line) {
+    if (!deferIntegrity) this.checkpointStream(line)
   }
 
-  checkpointStream() {
-    try { this.integrity.record('stream.jsonl'); this._lastIntegrityError = null }
+  checkpointStream(line) {
+    try { this.integrity.record('stream.jsonl', line); this._lastIntegrityError = null }
     catch (e) { this._lastIntegrityError = e && e.message }
   }
 

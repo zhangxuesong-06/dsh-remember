@@ -6,7 +6,9 @@
 node codex-memory/install.mjs
 ```
 
-安装器打包本地 marketplace，再用 `codex plugin` 注册并安装。安装后打开新会话，在 Codex 的 Hooks 页面审阅 `codex-memory` 的两个钩子。插件从信任之后的新会话事件开始记录。当前覆盖钩子提供的文字，工具、子代理和中断回复的采集待后续实现。
+安装器打包本地 marketplace，再用 `codex plugin` 注册并安装。安装后打开新会话，在 Codex 的 Hooks 页面审阅 `UserPromptSubmit`、`Stop` 和 `PostToolUse`。插件从受信后的新事件开始记录。
+
+`PostToolUse` 把调用参数和结果写入 `tools.jsonl`。两者合计序列化超过 128 KiB 时，账本保留调用标识和 `sample` 标记。当前钩子缺少执行前的测试文件版本，因此只将工具结果作为观察保存。`auto` 可以按项目查证已有的已验证案例。
 
 按需使用 `codex-memory` 技能，或从仓库直接调用共享检索和体检。
 

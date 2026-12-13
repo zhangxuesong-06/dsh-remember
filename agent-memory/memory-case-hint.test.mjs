@@ -5,6 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
 import { buildHint, testCue, testObservation } from '../dsh-memory/lib/memory-case-hint.mjs'
+import { beginTest, finishTest } from '../dsh-memory/lib/memory-regression.mjs'
 
 const file = 'test/export.test.mjs'
 const label = 'retries share export_id'
@@ -21,6 +22,12 @@ test('严格取结构化退出码、测试版本和完整 TAP 终态', () => {
   assert.equal(testObservation(command, { content: tap(true) }, hash, hash), null)
   assert.equal(testObservation({ command: `${command.command} || true` }, output, hash, hash), null)
   assert.equal(testObservation(command, output, hash, 'b'.repeat(64)), null)
+  for (const incomplete of [
+    { truncated: true }, { status: 'running' }, { killed: true }, { signal: 'SIGINT' }, { timeout: true },
+    { content: tap(true) + 'not ok 2 - extra\n' },
+    { content: tap(true) + '# cancelled 1\n' }, { content: tap(true) + '# fail 1\n' },
+    { content: tap(true) + '1..1\n' }, { content: tap(true) + '# tests 2\n' },
+  ]) assert.equal(testObservation(command, { ...output, ...incomplete }, hash, hash), null)
 })
 
 test('OpenCode shell 仅用完整终态的结构化 stdout 和进程退出码', () => {
@@ -35,6 +42,29 @@ test('OpenCode shell 仅用完整终态的结构化 stdout 和进程退出码', 
     }
     assert.equal(testObservation(command, { ...result, output: { output: tap(passed) } }, hash, hash), null)
   }
+})
+
+test('跨进程测试配对拒绝错误、相互矛盾或中断的工具终态', t => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'case-terminal-'))
+  const previous = process.env.MEMORY_CASE_RECALL
+  process.env.MEMORY_CASE_RECALL = 'manual'
+  t.after(() => {
+    if (previous === undefined) delete process.env.MEMORY_CASE_RECALL
+    else process.env.MEMORY_CASE_RECALL = previous
+    fs.rmSync(cwd, { recursive: true, force: true })
+  })
+  fs.mkdirSync(path.join(cwd, 'test'))
+  fs.writeFileSync(path.join(cwd, file), 'stable test')
+  const call = { tool: 'Bash', input: command, cwd, turn: 0, sid: 'one', callId: 'two' }
+  const before = beginTest(call)
+  const finish = extra => finishTest(before, {
+    ...call, response: { truncated: false, exit_code: 0, stdout: tap(true), ...extra },
+  })
+  assert.equal(finish({})?.passed, true)
+  for (const flags of [
+    { is_error: true }, { isError: true }, { error: 'execution failed' }, { exitCode: 1, exit_code: 0, stdout: tap(false) },
+    { metadata: { exit: 1 } }, { metadata: { cancelled: true } }, { metadata: { truncated: true } },
+  ]) assert.equal(finish(flags), undefined, JSON.stringify(flags))
 })
 
 test('只从限定工具的文件和明文测试名生成组合键', () => {

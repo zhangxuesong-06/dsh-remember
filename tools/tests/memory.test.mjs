@@ -35,6 +35,41 @@ test('完整保存长回答中部和尾部；相同开头不合并；来源事�
   assert.equal(core.verify().status, 'OK')
 })
 
+test('跨进程检查点能跳过旧行解析，仍校验旧字节、最大编号和重复事件', () => {
+  const append = (dedupeKey, beforeAppend) => core.journal.append('stream.jsonl', { text: 'fresh' }, { dedupeKey, beforeAppend })
+  const prefix = '{"text":"legacy","seq":84,"eventKey":"old"}'
+  fs.writeFileSync(core.STREAM, prefix + '\n{"text":"second","seq":3}')
+  assert.equal(append('first').seq, 85)
+  const parse = JSON.parse
+  try {
+    JSON.parse = (text, ...args) => {
+      assert.notEqual(text, prefix, 'verified history should not be reparsed')
+      return parse(text, ...args)
+    }
+    assert.equal(append('unique').seq, 86)
+  } finally { JSON.parse = parse }
+  assert.equal(append('old').seq, 84)
+  assert.equal(append('using-history', rows => assert.equal(rows.length, 4)).seq, 87)
+  const checkpoint = path.join(root, 'integrity.json')
+  const saved = JSON.parse(fs.readFileSync(checkpoint, 'utf8'))
+  saved.files['stream.jsonl'].maxSeq = 2
+  fs.writeFileSync(checkpoint, JSON.stringify(saved))
+  assert.equal(append('after-stale-metadata').seq, 88)
+  const original = fs.readFileSync(core.STREAM, 'utf8')
+  fs.writeFileSync(core.STREAM, original.replace('legacy', 'edited'))
+  assert.throws(() => append('unseen'), /checkpointed bytes changed/)
+  fs.writeFileSync(core.STREAM, original + '{"text":"pending"}\n')
+  assert.throws(() => append('pending'), /Uncheckpointed tail/)
+})
+
+test('旧账本转义过的事件键仍只写一次', () => {
+  fs.writeFileSync(core.STREAM, '{"eventKey":"\\u0061bc","seq":9,"text":"legacy"}\n')
+  core.journal.append('stream.jsonl', { text: 'next' })
+  const result = core.journal.append('stream.jsonl', { text: 'duplicate' }, { dedupeKey: 'abc' })
+  assert.equal(result.seq, 9)
+  assert.equal(core.readAll().length, 2)
+})
+
 test('同一消息的 observed/final 同文只留一条；recall 视图去重', () => {
   const c = createCapture(core, root)
   c.user('s', 'u', '问', 1)
@@ -271,6 +306,8 @@ test('同义词单独命中可召回；patch 的增删改和移动路径都能�
   core.addAlias('vmware', '虚拟机')
   assert.ok(core.recall('虚拟机').some((r) => r.text === 'vmware implementation'))
   assert.equal(artifactPaths('functions.apply_patch', { patchText: '*** Add File: a\n*** Update File: b\n*** Move to: c\n*** Delete File: d\n' }, root).length, 4)
+  assert.deepEqual(artifactPaths('mcp.ops_replace', { path: 'a' }, root, 'shared'), [path.join(root, 'a')])
+  assert.deepEqual(artifactPaths('notebook_edit', { notebook_path: 'b' }, root, 'extended'), [path.join(root, 'b')])
 })
 
 test('默认相关优先、新鲜只加分；衰减模式仍偏向新记录', () => {

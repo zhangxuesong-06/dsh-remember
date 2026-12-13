@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { caseSource, closeCaseIndexCache, runCaseSync } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseSource, closeCaseIndexCache, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
+import { caseRef } from '../dsh-memory/lib/memory-cards.mjs'
 import { openJournal } from '../tools/mem-journal-write.mjs'
 import { prepareTransfer, releaseFlight, method, testFile, testName, navFile, hiddenDiagnostic, runRegression, task, stagedTask } from './fixtures/method-transfer.mjs'
 import * as shared from './method-recall.mjs'
@@ -193,6 +194,26 @@ test('五端方法入口共用授权、候选去重、逐字回读和参数校�
   assert.equal(result.proof.source, 'approved')
   assert.equal(result.proof.text, publication.text)
   assert.ok(publication.text.includes(result.proof.origin))
+  // An incidental match in the verification log must not trigger method discovery.
+  for (const mechanism of [
+    '生成月报打印第 1 页', '测试结果 1', '当前页码 1', 'TAP version', 'duration_ms', 'poses follow exposures',
+    'sample', 'method', '方法 线索 验证', result.proof.origin,
+    '当前实现有问题', '检查当前实现运行测试失败', '当前实现按权限分组',
+    'async function fetchUser() 请求超时', 'pair of API keys', 'readable streams backpressure',
+    'tokenTimestamp expired', 'audit.timestamps.sort', '写入日志时更新 timestamp', '时间戳格式化为本地时间',
+    '取数组下标越界导致配置读取失败', '计算下标偏移修复数组越界',
+  ]) {
+    assert.deepEqual(findPublishedMethods({ mechanism }, ctx), { state: 'ready', methods: [] }, mechanism)
+  }
+  assert.deepEqual(findPublishedMethods({ mechanism: method.id }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '第 1 路采样按数组下标配对' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '下标' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '时间戳配对' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '用下标取值对齐采样' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '出现位姿延迟' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '同一时刻仍出现固定方向翻转' }, ctx), result)
+  const longQuery = 'frames.map((frame, i) => poses.find(row => row[0] === frame)?.[1]) 从输入列表逐个查找匹配项并返回结果，按时间戳配对'
+  assert.deepEqual(findPublishedMethods({ mechanism: longQuery }, ctx), result)
   assert.deepEqual(publishedMethodCommand(['find', '--mechanism', input.mechanism, '--symptom', input.symptom], ctx), result)
   const ref = { source: 'duplicate', ref: result.proof.ref }
   const read = readPublishedMethod(ref, ctx)
@@ -218,12 +239,58 @@ test('五端方法入口共用授权、候选去重、逐字回读和参数校�
   assert.deepEqual(readPublishedMethod({ source: 'approved', ref: '' }, ctx), { state: 'invalid' })
   assert.deepEqual(publishedMethodCommand(['find', '--symptom', 'oops'], ctx), { state: 'invalid' })
 
+  const retry = shared.createMethodRecord(f.source, f.publisher, {
+    ...method, id: 'rate-limit', title: '服务端限流', symptoms: 'HTTP 429 Retry-After v2.4',
+    applies: '请求可重试', exclude: '身份失效', check: '核对响应头', validate: '按秒重试',
+  }, { file: testFile, name: testName })
+  journal.append('stream.jsonl', retry)
+  assert.equal(runCaseSync(source).state, 'ready')
+  for (const mechanism of ['HTTP 429', '429', '2.4', 'headers.retryAfter', 'retry_after']) {
+    assert.equal(findPublishedMethods({ mechanism }, ctx).proof?.text, retry.text)
+  }
+  assert.deepEqual(findPublishedMethods({ mechanism: 'TAP version 13' }, ctx), { state: 'ready', methods: [] })
+  assert.deepEqual(findPublishedMethods({ mechanism: 'headers.retryCount' }, ctx), { state: 'ready', methods: [] })
+
   const pathToStream = path.join(f.shared, 'stream.jsonl')
   const before = fs.readFileSync(pathToStream, 'utf8')
   fs.writeFileSync(pathToStream, before.replace('异步流', '同步流'))
   assert.equal(readPublishedMethod(ref, ctx).state, 'corrupt')
   fs.unlinkSync(pathToStream)
   assert.equal(readPublishedMethod(ref, ctx).state, 'missing')
+})
+
+test('同库普通消息无法冒充方法，普通卡和重复别名不能挤掉发布，跨库按相关性排序', async context => {
+  const { findPublishedMethods, readPublishedMethod } = await import('../dsh-memory/lib/memory-method-recall.mjs')
+  const f = fixture(context)
+  const publish = (id, ws = f.publisher) => shared.createMethodRecord(f.source, ws, {
+    ...method, id, applies: '两路采样（samples）按数组位置（array index）配对',
+  }, { file: testFile, name: testName })
+  const journal = openJournal(f.shared)
+  const source = caseSource('codex', f.shared, f.publisher)
+  const grant = root => ({ adapter: 'codex', root, project: f.publisher, fromProject: f.flight, methods: true })
+  const ctx = { cwd: f.flight, registryJSON: JSON.stringify({ a: grant(f.shared), b: grant(f.shared) }), defaultMode: 'manual' }
+  const find = mechanism => findPublishedMethods({ mechanism }, ctx)
+  const record = publish(method.id)
+  journal.append('stream.jsonl', { ...record, id: 'not-published', kind: 'constraint' })
+  assert.equal(runCaseSync(source).state, 'ready')
+  const fake = searchCases(source, { cue: '下标' }).cards[0]
+  const ref = caseRef(fake.evidence[0])
+  assert.deepEqual(readPublishedMethod({ source: 'a', ref }, ctx), { state: 'denied' })
+  for (let i = 0; i < 12; i++) journal.append('stream.jsonl', { kind: 'decision', ws: f.publisher, text: '下标' })
+  journal.append('stream.jsonl', record)
+  assert.equal(runCaseSync(source).state, 'ready')
+  assert.equal(find('下标').proof?.text, record.text)
+  assert.deepEqual(find('array index out of bounds while parsing config'), { state: 'ready', methods: [] })
+  assert.deepEqual(find('config.arrayIndex out of bounds'), { state: 'ready', methods: [] })
+  const other = fs.mkdtempSync(path.join(path.dirname(f.shared), 'other-'))
+  const first = openJournal(other)
+  for (let i = 0; i < 4; i++) first.append('stream.jsonl', publish('alternative-' + i))
+  assert.equal(runCaseSync(caseSource('codex', other, f.publisher)).state, 'ready')
+  ctx.registryJSON = JSON.stringify({ first: grant(other), exact: grant(f.shared) })
+  const multiple = find(method.id + ' 数组下标配对')
+  assert.equal(multiple.methods[0].source, 'exact')
+  assert.ok(multiple.methods.length > 1 && multiple.methods.length <= 3)
+  assert.ok(Buffer.byteLength(JSON.stringify(multiple)) < 3072)
 })
 
 for (const scenario of ['async-alignment', 'axis-sign']) {

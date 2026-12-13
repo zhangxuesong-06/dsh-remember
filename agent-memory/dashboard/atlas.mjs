@@ -1,15 +1,10 @@
 import createGraph from 'ngraph.graph'
 import forceLayout from 'ngraph.forcelayout'
 import { pointDistance, randomFrom } from './graph-data.mjs'
+import { turnKey } from '../../tools/mem-recall.mjs'
 
 export const galaxyRadius = 360
 const compare = (a, b) => a < b ? -1 : Number(a > b)
-
-function turnKey(record) {
-  const turn = record.turnID ?? record.turn
-  if (!record.sid || !(typeof turn === 'string' && turn !== '' || Number.isSafeInteger(turn))) return null
-  return JSON.stringify([record.store ?? [record.source, record.workspace], record.sid, turn])
-}
 
 export function indexRelations(input, includeInLayout) {
   const records = [...input].sort((a, b) => compare(a.ref, b.ref))

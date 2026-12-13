@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { copyPackageFiles } from '../agent-memory/tools/build-package.mjs'
+import { caseReaders, copyPackageFiles } from '../agent-memory/tools/build-package.mjs'
 import { replaceText, timestampedBackup } from '../dsh-memory/lib/config-files.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -16,9 +16,9 @@ const settingsPath = path.join(home, '.workbuddy', 'settings.json')
 copyPackageFiles(skillDir, here, [
   ['../tools/mem-artifacts.mjs', 'bin/artifact-files.mjs'],
   ['../tools/mem-journal-files.mjs', 'bin/mem-journal-files.mjs'],
-  ...['evidence-files', 'mem-recall', 'background', 'cli-read', 'episode-segments', 'ledger-records', 'maintenance-files',
-    'memory-cards', 'memory-case-index', 'memory-case-tools', 'memory-method-recall', 'memory-text', 'retrieve',
-    'signal', 'tokenize'].map(name => [`../dsh-memory/lib/${name}.mjs`, `bin/${name}.mjs`]),
+  ...[...caseReaders, 'evidence-files', 'mem-recall', 'cli-read', 'episode-segments', 'ledger-records',
+    'maintenance-files', 'memory-regression', 'memory-text', 'retrieve', 'signal']
+    .map(name => [`../dsh-memory/lib/${name}.mjs`, `bin/${name}.mjs`]),
   'bin/mem-evidence.mjs', 'bin/mem-maintenance.mjs', 'bin/mem-index.mjs', 'bin/mem.mjs', 'SKILL.md',
 ], to => console.log('复制 ' + to))
 

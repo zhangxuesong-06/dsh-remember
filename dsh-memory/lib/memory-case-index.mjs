@@ -6,85 +6,23 @@ import { nodeRuntime, spawnBackground } from './background.mjs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
-import { readBytes as read, RESTORE_ORIGIN_FILE, restoreSegments } from './mem-journal-files.mjs'
-import { digest, key, projectCard, mode, referenceScope } from './memory-cards.mjs'
+import { readBytes as read } from './mem-journal-files.mjs'
+import { digest, key, projectCard, mode } from './memory-cards.mjs'
+import { BATCH, caseSource, mapRow, restoredEnd, sourceRoot, streamFile, supportedSource } from './memory-case-source.mjs'
+export { caseProject, caseSource, portableCaseFormat, readCaseRef, readEvidence, scopeOf } from './memory-case-source.mjs'
 
 const require = createRequire(import.meta.url)
 const debug = debuglog('memory-cases')
-const BATCH = 1024 * 1024
 const VERSION = 3
 const CARD_ROWID_SPAN = 2 ** 40
-const LEGACY_ADAPTERS = ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']
-export function portableCaseFormat(adapter, format) {
-  return format === 'journal-v1' && typeof adapter === 'string' && /^[a-z0-9][a-z0-9-]{0,63}$/.test(adapter)
-    && !LEGACY_ADAPTERS.includes(adapter)
-}
-
-function supportedSource(adapter, format) {
-  return format === undefined ? LEGACY_ADAPTERS.includes(adapter) : portableCaseFormat(adapter, format)
-}
-
 let cache
 const unavailable = () => ({ state: 'unavailable', cards: [] })
 const stale = () => ({ state: 'stale', cards: [] })
-const real = value => fs.realpathSync.native(value)
-
-export function caseProject(cwd) {
-  const origin = real(cwd)
-  for (let dir = origin; ; dir = path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, '.git'))) return dir
-    if (path.dirname(dir) === dir) return origin
-  }
-}
-
-export function caseSource(adapter, root, cwd, { singleProject = false, tailPolicy, format } = {}) {
-  if (!supportedSource(adapter, format)) throw new TypeError('Unsupported case source')
-  const inlineToolText = adapter === 'codex' || format !== undefined
-  const streams = inlineToolText || adapter === 'opencode' ? ['stream', 'tools'] : ['stream']
-  const origin = restoreOrigin(adapter, root, streams, format)
-  let project
-  try {
-    if (singleProject) project = origin?.segments[0].originalRoot || real(root)
-    else if (cwd && path.isAbsolute(cwd)) project = caseProject(cwd)
-  } catch {}
-  return { adapter, root, project, singleProject, streams, tailPolicy, origin, format, inlineToolText }
-}
-
-function restoreOrigin(adapter, root, streams, format) {
-  if (process.env.MEMORY_CASE_RESTORE !== '1') return null
-  try {
-    const file = path.join(root, RESTORE_ORIGIN_FILE)
-    if (!fs.lstatSync(file).isFile()) return null
-    const origin = JSON.parse(fs.readFileSync(file, 'utf8'))
-    if (origin?.adapter === adapter && origin.format === format) {
-      return { segments: restoreSegments(origin, streams), indexKey: digest(key(origin)).slice(0, 12) }
-    }
-  } catch {}
-  return null
-}
-
-function sourceRoot(source) {
-  return real(source.root)
-}
-
 const indexFile = source => path.join(sourceRoot(source),
   source.origin ? `r${VERSION}-${source.origin.indexKey}.sqlite` : `memory-cases-${source.adapter}-v${VERSION}.sqlite`)
 
-function scopeAt(source, project, stream, end, root) {
-  const origin = source.origin?.segments.find(segment => end <= segment.streamBytes[stream])
-  if (origin) {
-    return referenceScope(digest(key(source.adapter, origin.originalRoot)), source.singleProject ? origin.originalRoot : project)
-  }
-  const localRoot = root || source.localRoot || sourceRoot(source)
-  return referenceScope(source.ledger || digest(key(source.adapter, localRoot)), source.singleProject ? localRoot : project)
-}
-
-function restoredEnd(source, stream, offset) {
-  return source.streams.length === 2 && source.origin?.segments.some(segment => segment.streamBytes[stream] === offset)
-}
-
 function open(file, readOnly) {
-  if (fs.existsSync(file) && real(file) !== file) throw new Error('Index path redirected')
+  if (fs.existsSync(file) && fs.realpathSync.native(file) !== file) throw new Error('Index path redirected')
   const db = process.versions.bun
     ? new (require('bun:sqlite').Database)(file, { readonly: readOnly })
     : new (require('node:sqlite').DatabaseSync)(file, { readOnly })
@@ -108,14 +46,6 @@ export function closeCaseIndexCache() {
   cache = undefined
 }
 
-function streamFile(source, stream) {
-  if (!source.streams.includes(stream)) throw new Error('Unknown source stream')
-  const file = path.join(sourceRoot(source), stream + '.jsonl')
-  if (real(file) !== file) throw new Error('Source path redirected')
-  return file
-}
-
-
 function hashPrefix(fd, offset) {
   const hash = createHash('sha256')
   for (let start = 0; start < offset;) {
@@ -138,56 +68,8 @@ function compatibleCursor(stat, prior) {
     || (stat.size === prior.size && sameVersion(stat, prior))))
 }
 
-export function scopeOf(source, row) {
-  if (source.singleProject) return source.project
-  const workspace = row.workspace ?? row.ws
-  if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) return null
-  if (source.projects?.has(workspace)) return source.projects.get(workspace)
-  let project = null
-  try { project = caseProject(workspace) } catch {}
-  if (source.projects && source.projects.size < 128) source.projects.set(workspace, project)
-  return project
-}
-
-function mapRow(source, row, stream, offset, hash, bytes) {
-  const project = scopeOf(source, row)
-  if (!project) return null
-  const sid = row.sid || ''
-  const turn = row.turnID ?? row.turn
-  const type = row.kind || row.type
-  const id = String(row.id || row.eventKey || row.seq || `${offset}:${hash}`)
-  const ref = { scope: scopeAt(source, project, stream, offset + bytes), stream, id,
-    field: 'text', coverage: row.coverage === 'sample' || row.completion === 'preview' ? 'sample' : 'full', hash, offset, bytes }
-  const event = { project, sid, turn: turn == null ? null : String(turn), id, ref, ts: Number(row.ts) || 0 }
-  if (stream === 'tools' || type === 'tool/call' || type === 'tool/result') {
-    const phase = row.phase || row.status
-    const kind = phase === 'call' || type === 'tool/call' ? 'call' : 'result'
-    const evidence = (kind === 'call' ? row.input : row.output) || row.evidence
-    if (evidence?.sha256) Object.assign(ref, { field: 'blob', sha256: evidence.sha256 })
-    else if (!source.inlineToolText || typeof row.text !== 'string') ref.coverage = 'sample'
-    const test = row.caseTest || null
-    return { ...event, kind, data: { call: row.callID || row.callId, origin: row.callEventID, tool: row.tool,
-      phase, path: row.files?.[0]?.path, error: row.error, test } }
-  }
-  if (type === 'episode') return { ...event, kind: 'episode', data: {} }
-  if (['decision', 'constraint', 'correction', 'withdrawal'].includes(type)) {
-    return { ...event, kind: type === 'withdrawal' ? 'correction' : type, data: { text: row.text, supersedes: row.supersedes } }
-  }
-  if (row.who === 'user' || row.who === 'he') {
-    if (row.source?.type === 'derived.observation') return null
-    const request = { ...event, kind: 'request', data: { text: row.text } }
-    if (sid && turn != null) return request
-    if (sid && ['user/message', 'hook.user_prompt'].includes(row.source?.type)) {
-      return { ...request, turn: key('unpaired-user', id), data: { text: row.text, unpaired: true } }
-    }
-  }
-  if (source.adapter !== 'opencode' && ['assistant', 'me'].includes(row.who) && sid && turn != null) {
-    return { ...event, kind: 'episode', data: {} }
-  }
-  return null
-}
-
-const terms = text => [...new Set(tokenize(String(text).slice(0, 2048)))].slice(0, 64)
+export const METHOD_EVIDENCE = '\n\n--- 验证原文 ---\n'
+export const terms = text => [...new Set(tokenize(String(text).slice(0, 2048)))].slice(0, 64)
 const encoded = word => 'x' + Buffer.from(word).toString('hex')
 const projectTerm = project => 'p' + digest(project).slice(0, 32)
 export const toolGroup = (sid, call, id) => key('tool', sid, sid && call ? call : id)
@@ -199,7 +81,9 @@ function saveCard(prepare, project, card) {
     card.status = 'superseded'
     card.keys = []
   }
-  const words = terms(`${card.summary} ${card.anchors.join(' ')}`)
+  let text = card.summary
+  if (card.kind === 'decision' && text.startsWith('method:')) text = text.split(METHOD_EVIDENCE, 1)[0]
+  const words = terms([text, ...card.anchors].join(' '))
   const { rowid, fts_id } = prepare(`INSERT INTO cards(id,project,card) VALUES (?,?,?)
     ON CONFLICT(id) DO UPDATE SET card=excluded.card RETURNING rowid,fts_id`)
     .get(card.id, project, JSON.stringify(card))
@@ -215,8 +99,7 @@ function saveCard(prepare, project, card) {
 
 function applyRow(prepare, event) {
   if (!event) return
-  const project = event.project
-  const { kind, id, sid, turn, data } = event
+  const { project, kind, id, sid, turn, data } = event
   if (kind === 'decision' || kind === 'constraint' || kind === 'correction') {
     if (kind === 'correction' && typeof data.supersedes === 'string') {
       prepare('INSERT OR IGNORE INTO corrections VALUES (?,?)').run(project, data.supersedes)
@@ -410,16 +293,76 @@ function fresh(source, db, options) {
   return true
 }
 
-export function searchCases(source, { cue = '', keys = [], watermark, current, limit = 8, pendingRecall = false } = {}) {
+function readIndex(source, options, select) {
   if (!source.project) return unavailable()
-  const count = Math.max(1, Math.min(8, Number(limit) || 8))
   let db
   let transaction = false
   try {
     db = openRead(source)
     db.exec('BEGIN')
     transaction = true
-    if (!fresh(source, db, { watermark, current, pendingRecall })) return stale()
+    if (!fresh(source, db, options)) return stale()
+    return select(db)
+  } catch { return unavailable() }
+  finally {
+    if (transaction) {
+      try { db.exec('ROLLBACK') } catch {}
+    }
+  }
+}
+
+// The publication header is indexed even on v3 indexes that included proof logs.
+// Filter before ranking. Ordinary cards must never consume a method slot.
+export function searchMethodCards(source, tokens, select) {
+  return readIndex(source, {}, db => {
+    const marker = `project:${projectTerm(source.project)} AND terms:${encoded('method')}`
+    const sql = `SELECT cards.card FROM card_fts
+      JOIN cards ON cards.rowid=card_fts.rowid % ${CARD_ROWID_SPAN}
+      WHERE card_fts MATCH ? AND cards.project=?`
+    const visit = (query, match) => {
+      const rows = db.prepare(query)
+      for (const row of rows.iterate(match, source.project)) {
+        const card = JSON.parse(row.card)
+        if (card.kind === 'decision' && card.status !== 'superseded' && card.summary.startsWith('method:')) select(card)
+      }
+    }
+    // A full 64-term posting can omit a relevant exclusion at the end of a publication.
+    if (tokens.length) {
+      const boundary = 64 * CARD_ROWID_SPAN
+      visit(`${sql} AND card_fts.rowid<${boundary}`, `${marker} AND terms:(${tokens.map(encoded).join(' OR ')})`)
+      visit(`${sql} AND card_fts.rowid>=${boundary}`, marker)
+    } else {
+      visit(sql, marker)
+    }
+    return { state: 'ready' }
+  })
+}
+
+// BM25 recomputes corpus frequencies for every MATCH. Reuse only row IDs and
+// scores on this read connection, within the current SQLite snapshot.
+function groupScores(db, groups, sql, count) {
+  const version = db.prepare('PRAGMA data_version').get().data_version
+  if (cache.version !== version || !Number.isInteger(version)) {
+    cache.version = version
+    cache.scores = new Map()
+  }
+  const scores = cache.scores
+  const values = []
+  for (const expression of groups) {
+    let rows = scores.get(expression)
+    if (!rows) {
+      rows = db.prepare(`${sql} ORDER BY rowid LIMIT 8`).all(expression)
+      if (scores.size >= 32) scores.delete(scores.keys().next().value)
+      scores.set(expression, rows)
+    }
+    for (const { rowid, score } of rows.slice(0, count)) values.push(rowid, score)
+  }
+  return values
+}
+
+export function searchCases(source, { cue = '', keys = [], watermark, current, limit = 8, tokens, pendingRecall = false } = {}) {
+  const count = Math.max(1, Math.min(8, Number(limit) || 8))
+  return readIndex(source, { watermark, current, pendingRecall }, db => {
     if (watermark) {
       const lookup = db.prepare('SELECT id FROM auto_keys WHERE project=? AND key=? LIMIT 9')
       const ids = new Set(keys.slice(0, 4).flatMap(value => lookup.all(source.project, value).map(row => row.id)))
@@ -427,7 +370,7 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
       const get = db.prepare('SELECT card FROM cards WHERE project=? AND id=?')
       return { state: 'ready', cards: [...ids].map(id => JSON.parse(get.get(source.project, id).card)) }
     }
-    let words = terms(cue).slice(0, 16).map(encoded)
+    let words = (tokens ?? terms(cue).slice(0, 16)).map(encoded)
     const project = projectTerm(source.project)
     const match = expression => `project:${project} AND terms:(${expression})`
     const byLength = 'FROM card_fts WHERE card_fts MATCH ? ORDER BY rowid LIMIT ?'
@@ -470,11 +413,11 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
           }
         }
         // Keep an overlapping card's best score across groups.
-        const matches = [...groups]
-        const group = `SELECT * FROM (${score} ORDER BY rowid LIMIT ?)`
-        hits = `SELECT rowid, min(score) AS score FROM (${matches.map(() => group).join(' UNION ALL ')})
+        const values = groupScores(db, groups, score, count)
+        const pairs = Array(values.length / 2).fill('(?,?)').join(',')
+        hits = `SELECT column1 AS rowid, min(column2) AS score FROM (VALUES ${pairs})
           GROUP BY rowid ORDER BY ${rank} LIMIT ?`
-        args = [...matches.flatMap(expression => [expression, count]), count]
+        args = [...values, count]
       } else {
         // The Nth full match caps the candidates.
         hits = `${score}${cutoff ? ' AND rowid<=?' : ''} ORDER BY ${rank} LIMIT ?`
@@ -485,78 +428,8 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
       JOIN cards ON cards.rowid=hits.rowid % ${CARD_ROWID_SPAN} AND cards.project=?
       ORDER BY hits.score, hits.rowid % ${CARD_ROWID_SPAN}`).all(...args, source.project)
     return { state: 'ready', cards: rows.map(row => JSON.parse(row.card)) }
-  } catch { return unavailable() }
-  finally {
-    if (transaction) {
-      try { db.exec('ROLLBACK') } catch {}
-    }
-  }
+  })
 }
-
-export function readEvidence(source, ref, range) {
-  if (!source.project || !ref || !source.streams.includes(ref.stream)
-    || !Number.isSafeInteger(ref.offset) || ref.offset < 0) return { state: 'denied' }
-  let fd
-  try {
-    const root = sourceRoot(source)
-    const size = ref.bytes
-    if (!Number.isSafeInteger(size) || size < 1 || size >= BATCH) return { state: 'missing' }
-    const end = ref.offset + size
-    if (ref.scope !== scopeAt(source, source.project, ref.stream, end, root)) return { state: 'denied' }
-    fd = fs.openSync(streamFile(source, ref.stream), 'r')
-    if (ref.offset && read(fd, ref.offset - 1, 1)[0] !== 10) return { state: 'corrupt' }
-    const bytes = read(fd, ref.offset, size + 1)
-    const atRestoredEnd = bytes.length === size && restoredEnd(source, ref.stream, end)
-    if (!atRestoredEnd && (bytes.length !== size + 1 || bytes[size] !== 10)) return { state: 'missing' }
-    const line = bytes.subarray(0, size)
-    const row = JSON.parse(line.toString('utf8').replace(/^\uFEFF/, ''))
-    if (scopeOf(source, row) !== source.project) return { state: 'denied' }
-    if (digest(line) !== ref.hash) return { state: 'corrupt' }
-    const event = mapRow(source, row, ref.stream, ref.offset, ref.hash, size)
-    if (!event || ref.id !== undefined && (event.id !== ref.id || event.ref.sha256 !== ref.sha256
-      || event.ref.field !== ref.field)) return { state: 'corrupt' }
-    let text
-    const { field, sha256 } = event.ref
-    if (field === 'blob') {
-      if (!/^[a-f0-9]{64}$/.test(sha256)) return { state: 'corrupt' }
-      const file = path.join(root, 'blobs', sha256)
-      if (real(file) !== file || fs.statSync(file).size > BATCH) return { state: 'missing' }
-      const blob = fs.readFileSync(file)
-      if (digest(blob) !== sha256) return { state: 'corrupt' }
-      try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(blob) }
-      catch { return { state: 'missing' } }
-    } else {
-      text = row.text
-    }
-    if (typeof text !== 'string') return { state: 'missing' }
-    if (range) {
-      const [start, stop] = range
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(stop) || start < 0 || stop <= start || stop > text.length
-        || [start, stop].some(i => /[\uDC00-\uDFFF]/.test(text[i] || ''))) return { state: 'missing' }
-      text = text.slice(start, stop)
-    }
-    return { state: event.ref.coverage === 'sample' ? 'sample' : 'exact', text }
-  } catch (error) {
-    return { state: error.code === 'ENOENT' ? 'missing' : 'corrupt' }
-  } finally { if (fd !== undefined) fs.closeSync(fd) }
-}
-
-export function readCaseRef(source, value, range) {
-  const token = typeof value === 'string' && /^case:([a-f0-9]{32}):([st]):([a-z0-9]{1,11}):([a-z0-9]{1,4}):([\w-]{43})$/.exec(value)
-  if (!source.project || !token) return { state: 'denied' }
-  const [, scope, stream, offset, bytes, hash] = token
-  const ref = { scope, stream: stream === 't' ? 'tools' : 'stream', offset: parseInt(offset, 36), bytes: parseInt(bytes, 36),
-    hash: Buffer.from(hash, 'base64url').toString('hex') }
-  const match = typeof range === 'string' && range.match(/^(\d+):(\d+)$/)
-  if (range !== undefined && !match) return { state: 'denied' }
-  const result = readEvidence(source, ref, match ? [Number(match[1]), Number(match[2])] : undefined)
-  if (match || !result.text || result.text.length <= 12000) return result
-  const boundary = offset => offset - Number(/[\uDC00-\uDFFF]/.test(result.text[offset] || ''))
-  const end = boundary(12000)
-  return { ...result, text: result.text.slice(0, end),
-    next: `${end}:${boundary(Math.min(end + 12000, result.text.length))}`, total: result.text.length }
-}
-
 
 export function runCaseSync(source, rebuild = false, batches = 8) {
   let result

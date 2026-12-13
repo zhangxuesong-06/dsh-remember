@@ -28,25 +28,29 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const argv = process.argv.slice(2)
+if (argv[0] === 'methods') {
+  const { publishedMethodCommand } = await import('./memory-method-recall.mjs')
+  console.log(JSON.stringify(publishedMethodCommand(argv.slice(1), { cwd: process.cwd() })))
+  process.exit(0)
+}
 const canonicalHook = argv.length === 1 && argv[0] === 'hook'
 let hookInput
 if (canonicalHook) {
   try { hookInput = JSON.parse(readStdin()) } catch {}
-  if (hookInput?.hook_event_name === 'SessionStart') {
-    sessionStart(hookInput)
-    process.exit(0)
-  }
+  if (hookInput?.hook_event_name === 'SessionStart' && hookInput.source !== 'compact') process.exit(0)
 }
 
-const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memoryText, { runBackground }] = await Promise.all([
+const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memoryText, { runBackground }, tests] = await Promise.all([
   import('./mem-evidence.mjs'), import('./evidence-files.mjs'), import('./artifact-files.mjs'),
   import('./ledger-records.mjs'), import('./mem-index.mjs'), import('./mem-recall.mjs'),
   import('./tokenize.mjs'), import('./memory-text.mjs'), import('./background.mjs'),
+  canonicalHook && ['PreToolUse', 'PostToolUse'].includes(hookInput?.hook_event_name)
+    && ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL) ? import('./memory-regression.mjs') : null,
 ])
 const { atomicWrite, createIntegrity, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } = evidence
 const { collectContent, createPendingStore, pendingKey, stringifyToolPayload, toolCallKey, tryPutEvidence } = evidenceFiles
 const { artifactRecords, snapshotVersions } = artifacts
-const { eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks: readLedgerMarks, speechWindow, tailLines } = records
+const { eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks: readLedgerMarks, speechWindow, tailHasEvent, tailLines } = records
 const { buildIndex, appendIndex, promptIndex, indexFresh } = index
 const { addPostings, recallFlags } = recall
 const { tokenize } = tokens
@@ -137,20 +141,14 @@ function append(cwd, rec) {
 
   // 来源事件 ID 优先：同一事件重放多少次都只落一条。
   if (rec.eventKey) {
-    try {
-      for (const ln of tailLines(STREAM, 2000)) {
-        let d
-        try { d = JSON.parse(ln) } catch { continue }
-        if (d.eventKey === rec.eventKey) return -1
-      }
-    } catch {}
+    try { if (tailHasEvent(STREAM, rec.eventKey)) return -1 } catch {}
   }
 
   // 同一个人十分钟内说了两遍一模一样的话不再记；动手不参与去重。
   // 有 eventKey 时不走内容指纹——不同事件说同样的话是两次经历。
   if (!rec.eventKey && isSpeech(rec.who)) {
     try {
-      const tail = readFileSync(STREAM, 'utf8').slice(-24000).split('\n').filter(Boolean).slice(-40)
+      const tail = tailLines(STREAM, 40)
       const now = Date.now()
       for (const ln of tail) {
         let d
@@ -169,7 +167,7 @@ function append(cwd, rec) {
     const line = JSON.stringify(out) + '\n'
     appendFileSync(STREAM, line, 'utf8')
     try { integrity.record('stream.jsonl', line) } catch (e) { diag('检查点更新失败：' + e.message) }
-    try { appendIndex(ROOT, out, tokenize) } catch (e) { diag('索引追加失败：' + e.message) }
+    try { appendIndex(ROOT, out, tokenize, line) } catch (e) { diag('索引追加失败：' + e.message) }
     return 0
   } catch (e) {
     diag('写流失败：' + e.message)
@@ -183,8 +181,9 @@ function remember(cwd, text, key) {
   try { mkdirSync(ROOT, { recursive: true }) } catch {}
   const body = String(text || '')
   const rec = encodeMark(key, body, undefined, wsOf(cwd))
-  appendFileSync(MARKS, JSON.stringify(rec) + '\n', 'utf8')
-  try { integrity.record('marks.jsonl') } catch (e) { diag('检查点更新失败：' + e.message) }
+  const line = JSON.stringify(rec) + '\n'
+  appendFileSync(MARKS, line, 'utf8')
+  try { integrity.record('marks.jsonl', line) } catch (e) { diag('检查点更新失败：' + e.message) }
   return rec
 }
 
@@ -248,7 +247,6 @@ function primeFromIndex({ rows, episodes, recent }, recencyOf, opts = {}) {
   const freshCut = Date.now() - (opts.freshMin || 20) * 60 * 1000
   const groups = new Map()
   for (const r of rows) {
-    if (!r.episode_id) continue
     const ep = byId.get(r.episode_id)
     if (!ep) continue
     if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
@@ -325,7 +323,7 @@ function readStdin() {
 
 function tailTranscript(path) {
   try {
-    const lines = readFileSync(path, 'utf8').trim().split('\n').slice(-40)
+    const lines = tailLines(path, 40)
     for (let i = lines.length - 1; i >= 0; i--) {
       let o
       try { o = JSON.parse(lines[i]) } catch { continue }
@@ -344,7 +342,7 @@ function tailTranscript(path) {
 
 // ——— 工具证据：hook 每次都是新进程，前后配对必须落盘 ———
 
-const { read: readPending, write: writePending } = createPendingStore(ROOT, PENDING, atomicWrite,
+const pending = createPendingStore(ROOT, PENDING, atomicWrite,
   error => diag('写 pending 失败：' + error.message), { legacy: true })
 
 function callIdOf(p) { return p.tool_use_id || p.tool_call_id || p.call_id || null }
@@ -427,13 +425,12 @@ function recordToolCall(p, cwd, sid) {
   const { name, args, raw, callId, keyId, key, meta } = toolFields(p, sid, true)
   const paths = artifactPaths(name, args, cwd)
   const before = paths.map((fp) => snapshot(ROOT, fp))
-  const pending = readPending()
-  pending[key] = { paths, before, name, agent: meta.agent, expert: meta.expert, ts: Date.now() }
-  writePending(pending)
+  const test = tests?.beginTest({ tool: name, input: args, cwd: p.cwd, sid, turn: p.turn_id, callId })
+  pending.put(key, { paths, before, name, test, agent: meta.agent, expert: meta.expert })
   const evidence = saveEvidence(raw)
   append(cwd, {
     who: 'act', sid, text: `我调了 ${name}：${squeeze(raw, isLightTool(name) ? 160 : 300)}`, tool: name, type: 'tool/call',
-    callId, eventKey: `tool:${sid || ''}:${keyId}:call`, evidence,
+    callId, turnID: p.turn_id, eventKey: `tool:${sid || ''}:${keyId}:call`, evidence,
     ...(meta.agent ? { agent: meta.agent } : {}),
     ...(meta.expert ? { expert: meta.expert } : {}),
     source: { type: 'hook.pre_tool', callId },
@@ -472,8 +469,7 @@ function appendExpertRef(cwd, sid, expert, toolName, keyId, note = '') {
 
 function recordToolResult(p, cwd, sid) {
   const { name, args, callId, keyId, key, meta } = toolFields(p, sid)
-  const pending = readPending()
-  const entry = pending[key]
+  const entry = pending.get(key)
   const agent = meta.agent || entry?.agent
   const expert = meta.expert || entry?.expert
   const response = p.tool_response !== undefined ? p.tool_response
@@ -487,6 +483,9 @@ function recordToolResult(p, cwd, sid) {
   const light = isLightTool(name)
   const keepBlob = !!text && (!light || isError || size <= LIGHT_BLOB_MAX || isAgentTool(name))
   const evidence = keepBlob ? saveEvidence(text) : null
+  const test = evidence && !isError && tests?.finishTest(entry?.test, {
+    tool: name, input: p.tool_input ?? p.tool_args, cwd: p.cwd, turn: p.turn_id, response,
+  })
   const flat = String(text || '').replace(/\s+/g, ' ').trim()
   const summary = isError ? squeeze(text, 240) + '（报错了）'
     : /^(write|edit|patch|multiedit|multi_edit|apply_patch|ops_replace)$/i.test(name) ? `我处理了 ${name}：结果已存为证据`
@@ -494,13 +493,14 @@ function recordToolResult(p, cwd, sid) {
     : (squeeze(flat, 220) || '(无输出)')
   const result = {
     who: 'act', sid, text: summary, tool: name, type: 'tool/result',
-    callId, status: isError ? 'error' : 'completed', evidence, files, linked: !!entry,
+    callId, turnID: p.turn_id, status: isError ? 'error' : 'completed', evidence, files, linked: !!entry,
+    ...(test && { caseTest: test }),
     eventKey: `tool:${sid || ''}:${keyId}:result`,
     agent, expert,
     source: { type: 'hook.post_tool', callId },
   }
   const saved = append(cwd, result)
-  if (saved === 0 && entry) { delete pending[key]; writePending(pending) }
+  if (saved === 0 && entry) pending.take(key, entry)
 
   // 子智能体回来：结果全文存证据，附耗时与成败
   if (isAgentTool(name)) {
@@ -552,13 +552,14 @@ function sessionStart(payload) {
 }
 
 function assistantText(payload, fallback) {
-  return String(payload.last_assistant_message || fallback || '').trim()
-    || (payload.transcript_path ? tailTranscript(payload.transcript_path) : '')
+  const text = String(payload.last_assistant_message || fallback || '')
+  if (text.trim()) return text
+  return payload.transcript_path ? tailTranscript(payload.transcript_path) : ''
 }
 
 function recordSpeech(cwd, sid, text, { turn_id: turnID }, role, messageID) {
   const user = role === 'user'
-  append(cwd, {
+  return append(cwd, {
     who: user ? 'he' : 'me', sid, text, type: `${role}/message`, messageID, turnID,
     eventKey: messageID ? `${role}:${sid || ''}:${messageID}` : null,
     source: { type: user ? 'hook.user_prompt' : 'hook.stop', messageID },
@@ -566,9 +567,11 @@ function recordSpeech(cwd, sid, text, { turn_id: turnID }, role, messageID) {
 }
 
 async function runHook(p) {
+  if (!cfg.enabled) return
   if (!canonicalHook) try { p = JSON.parse(readStdin()) } catch {}
   if (p === undefined) { diag('hook 输入不是 JSON'); return }
   const ev = p.hook_event_name || ''
+  if (!cfg.captureTools && ['PreToolUse', 'PostToolUse', 'SubagentStop'].includes(ev)) return
   const cwd = p.cwd || process.env.CODEBUDDY_PROJECT_DIR || process.cwd()
   const sid = p.session_id || null
 
@@ -578,10 +581,10 @@ async function runHook(p) {
   }
 
   if (ev === 'UserPromptSubmit') {
-    const prompt = String(p.prompt || '').trim()
+    const original = String(p.prompt || '')
+    const prompt = original.trim()
     if (!prompt) return
     if (prompt.startsWith('/') && prompt.length < 40) return
-    if (!tokenize(prompt).length) return
     let block = ''
     try {
       const { priming, recencyOf } = await import('./retrieve.mjs')
@@ -597,7 +600,16 @@ async function runHook(p) {
         : store ? priming(store, prompt, { ...opts, maxDf: cfg.primeMaxDf, recency }) : []
       block = [opening && arriveBlock(opening), primeBlock(hits)].filter(Boolean).join('\n\n')
     } catch (error) { diag('醒来或预激活失败：' + error.message) }
-    recordSpeech(cwd, sid, prompt, p, 'user', p.message_id || p.prompt_id || null)
+    let hint
+    if (process.env.MEMORY_CASE_RECALL === 'auto' && sid && p.turn_id != null && p.cwd && prompt.includes('`')) {
+      try {
+        const { promptCaseLookup } = await import('./memory-case-prompt.mjs')
+        hint = promptCaseLookup(prompt, { adapter: 'workbuddy', root: ROOT, cwd, sid,
+          turn: p.turn_id, read: '用 mem.mjs show 回读' })?.()
+      } catch (error) { diag('案例查找失败：' + error.message) }
+    }
+    const saved = recordSpeech(cwd, sid, original, p, 'user', p.message_id || p.prompt_id || null)
+    if (hint && saved === 0) block = [hint, block].filter(Boolean).join('\n\n')
     if (block) writeOut({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } })
     return
   }
@@ -645,11 +657,6 @@ async function runHook(p) {
 
 // ————————————————————— CLI —————————————————————
 
-if (argv[0] === 'methods') {
-  const { publishedMethodCommand } = await import('./memory-method-recall.mjs')
-  console.log(JSON.stringify(publishedMethodCommand(argv.slice(1), { cwd: process.cwd() })))
-  process.exit(0)
-}
 const flags = { full: false, limit: null, key: null, ws: null }
 const rest = []
 for (let i = 0; i < argv.length; i++) {

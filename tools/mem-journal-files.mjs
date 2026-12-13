@@ -139,6 +139,40 @@ export function checkRecordHashes(rows, problems) {
   }
 }
 
+// Reuse a checked prefix only when the actual bytes still match. A possible
+// duplicate, escaped key or intervening writer needs the normal record scan.
+export function checkedAppend(file, saved, { line = '', dedupeKey } = {}) {
+  if (!saved?.textChecked || !Number.isSafeInteger(saved.records) || saved.records < 0 ||
+      !Number.isSafeInteger(saved.bytes) || saved.bytes < 0) return
+  if (dedupeKey && (typeof dedupeKey !== 'string' || !/^[\w.:-]{1,256}$/.test(dedupeKey))) return
+  const needle = dedupeKey && Buffer.from(`"${dedupeKey}"`)
+  const tail = Buffer.from(line)
+  const digest = createHash('sha256')
+  if (!fs.existsSync(file)) return
+  const fd = fs.openSync(file, 'r')
+  try {
+    if (fs.fstatSync(fd).size !== saved.bytes + tail.length) return
+    const block = Buffer.allocUnsafe(Math.min(saved.bytes, 256 * 1024))
+    let overlap = 0
+    for (let offset = 0; offset < saved.bytes;) {
+      const length = Math.min(block.length - overlap, saved.bytes - offset)
+      if (fs.readSync(fd, block, overlap, length, offset) !== length) return
+      const bytes = block.subarray(0, overlap + length)
+      if (needle && (bytes.includes(needle) || bytes.includes('\\u'))) return
+      digest.update(bytes.subarray(overlap))
+      offset += length
+      if (offset === saved.bytes && bytes.at(-1) !== 10) return
+      if (needle && offset < saved.bytes) {
+        overlap = needle.length - 1
+        bytes.copy(block, 0, bytes.length - overlap)
+      }
+    }
+    if (digest.copy().digest('hex') !== saved.sha256) throw new Error('Integrity failure: checkpointed bytes changed, deleted or reordered')
+    if (tail.length && !readBytes(fd, saved.bytes, tail.length).equals(tail)) return
+    return digest.update(tail)
+  } finally { fs.closeSync(fd) }
+}
+
 export function inspectJournal(file, saved, { includePartialLine = false, forAppend = false } = {}) {
   const data = scanJournal(file, includePartialLine)
   const problems = [...data.errors]

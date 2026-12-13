@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { caseRef, digest } from '../dsh-memory/lib/memory-cards.mjs'
+import { caseSource, mapRow } from '../dsh-memory/lib/memory-case-source.mjs'
 
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -64,6 +66,11 @@ test('DSH 适配器识别桌面接线缺失，并修复 DSH_HOME 下选定的 pr
 test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t) => {
   const { dir, env } = fixture(t)
   const entry = pathToFileURL(path.join(repo, 'plugin', 'self-memory', 'index.js')).href
+  const row = { kind: 'decision', text: '原文\n逐字回读', ws: dir, id: 'old' }
+  const line = JSON.stringify(row)
+  const source = caseSource('opencode', dir, dir)
+  const ref = caseRef(mapRow(source, row, 'stream', 0, digest(line), Buffer.byteLength(line)).ref)
+  fs.writeFileSync(path.join(dir, 'stream.jsonl'), line + '\n')
   const code = `
     import { registerHooks } from 'node:module'
     import fs from 'node:fs'
@@ -77,10 +84,14 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
     const { default: plugin } = await import(${JSON.stringify(entry)})
     const root = process.env.OPENCODE_MEM_HOME
     const hooks = new Map()
+    const tools = new Map()
     const hook = async (name, handler) => { hooks.set(name, handler); return () => {} }
+    const transform = callback => callback({ namespace() {}, add: tool => tools.set(tool.options.namespace + '.' + tool.name, tool) })
     const cleanup = await plugin.setup({
-      location: { directory: root }, session: { hook, context: () => [] }, tool: {}, event: {}, command: {},
+      location: { directory: root }, session: { hook, context: () => [] }, tool: { hook, transform }, event: {}, command: {},
     })
+    if (typeof cleanup !== 'function') throw new Error('Plugin setup failed')
+    const proof = await tools.get('mem.read').execute({ ref: ${JSON.stringify(ref)} })
     const file = path.join(root, 'maintenance.json')
     const lock = path.join(root, '.maintenance-lock')
     if (fs.existsSync(file) || fs.existsSync(lock)) throw new Error('Maintenance ran during setup')
@@ -95,26 +106,41 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
       return total + Buffer.byteLength(text.replace(/\\r?\\n/g, '\\r\\n'))
     }, 0)
     console.log(JSON.stringify({
+      proof: JSON.parse(proof.content),
+      tools: [...tools.keys()],
       maintenance: JSON.parse(fs.readFileSync(file, 'utf8')),
       cacheBytes,
       cacheFiles: fs.readdirSync(cache, { recursive: true }).map(name => path.basename(name)),
     }))
-    await cleanup?.()
+    await cleanup()
   `
   const config = { ...env, OPENCODE_MEM_HOME: dir, MEMORY_CASE_RECALL: 'off', MEMORY_DISABLE_MAINTENANCE: '0' }
   delete config.MEMORY_CASE_SOURCES
   const result = JSON.parse(run(process.execPath, ['--input-type=module', '-e', code], config))
+  assert.deepEqual(result.proof, { state: 'exact', text: row.text })
+  assert.ok(!result.tools.includes('method.find'))
   assert.equal(result.maintenance.root, dir)
   assert.ok(result.maintenance.snapshot)
   assert.ok(result.cacheFiles.includes('mem-plugin.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-maintenance.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-core.mjs'))
   assert.ok(!result.cacheFiles.includes('mem-journal.mjs'))
+  assert.ok(result.cacheFiles.includes('memory-case-source.mjs'))
+  assert.ok(!result.cacheFiles.includes('memory-case-index.mjs'))
   assert.ok(!result.cacheFiles.includes('memory-case-hint.mjs'))
   assert.ok(!result.cacheFiles.includes('memory-method-recall.mjs'))
   assert.ok(result.cacheFiles.includes('mem-runtime.mjs'))
   const baselineBytes = 87_469 // ccfde0f, CRLF runtime bytes
   assert.ok(result.cacheBytes - baselineBytes <= 32 * 1024, `OpenCode runtime growth: ${result.cacheBytes - baselineBytes} B`)
+  const methods = path.join(dir, 'methods')
+  fs.mkdirSync(methods)
+  const active = JSON.parse(run(process.execPath, ['--input-type=module', '-e', code], {
+    ...config, OPENCODE_MEM_HOME: methods, MEMORY_CASE_SOURCES: '{}',
+  }))
+  assert.equal(active.proof.state, 'denied')
+  assert.ok(active.tools.includes('method.find') && active.tools.includes('method.read'))
+  assert.ok(active.cacheFiles.includes('memory-case-index.mjs'))
+  assert.ok(!active.cacheFiles.includes('memory-case-hint.mjs'))
 })
 
 test('Windows DSH 安装复用发布清单，升级移除开发文件并保留现有配置', { skip: process.platform !== 'win32' }, async (t) => {

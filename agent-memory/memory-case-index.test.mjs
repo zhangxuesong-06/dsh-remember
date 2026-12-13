@@ -3,17 +3,19 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test, { afterEach } from 'node:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as caseIndex from '../dsh-memory/lib/memory-case-index.mjs'
 import { caseSource, caseWatermark, readCaseRef, readEvidence, runCaseSync, searchCases, syncCaseIndex } from '../dsh-memory/lib/memory-case-index.mjs'
 import { buildHint, openCodeTailPolicy, verifyCase } from '../dsh-memory/lib/memory-case-hint.mjs'
 import { caseRef, digest } from '../dsh-memory/lib/memory-cards.mjs'
 import { eventToRecords } from '../dsh-memory/lib/capture.mjs'
 import { Ledger } from '../dsh-memory/lib/store.mjs'
+import { atomicWrite, createPendingStore, pendingKey } from '../dsh-memory/lib/evidence-files.mjs'
 import { createJournal } from '../tools/mem-journal.mjs'
+import { buildPackage } from './tools/build-package.mjs'
 
 afterEach(() => caseIndex.closeCaseIndexCache?.())
 
@@ -196,8 +198,15 @@ test('轮次超过保留上限后撤销旧案例的自动资格', t => {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const stream = path.join(root, 'stream.jsonl'), tools = path.join(root, 'tools.jsonl')
   const row = fields => JSON.stringify({ ws: root, sid: 'old', turnID: 'turn', ...fields }) + '\n'
-  const observation = (id, ts, passed) => row({ id, ts, phase: 'completed', caseTest: {
-    path: 't.test.mjs', name: 'regression', passed, sha: 'a'.repeat(64),
+  fs.writeFileSync(path.join(root, 't.test.mjs'), 'stable version')
+  fs.mkdirSync(path.join(root, 'blobs'))
+  const output = ['assertion failed', 'regression passed'].map(text => {
+    const sha256 = digest(text)
+    fs.writeFileSync(path.join(root, 'blobs', sha256), text)
+    return { sha256 }
+  })
+  const observation = (id, ts, passed) => row({ id, ts, phase: 'completed', output: output[Number(passed)], caseTest: {
+    path: 't.test.mjs', name: 'regression', passed, sha: digest('stable version'),
   } })
   fs.writeFileSync(stream, row({ id: 'request', who: 'user', text: 'regression', ts: 1 }))
   fs.writeFileSync(tools, observation('fail', 2, false) + observation('pass', 3, true))
@@ -205,6 +214,7 @@ test('轮次超过保留上限后撤销旧案例的自动资格', t => {
   const search = () => searchCases(source, { watermark: caseWatermark(source), keys: ['["test","t.test.mjs","regression"]'] }).cards
   assert.equal(syncCaseIndex(source).state, 'ready')
   assert.equal(search().length, 1)
+  assert.ok(verifyCase(source, search()[0]))
   fs.appendFileSync(tools, Array.from({ length: 61 }, (_, i) => observation('pass-' + i, i + 4, true)).join(''))
   assert.equal(syncCaseIndex(source).state, 'ready')
   assert.equal(search().length, 1)
@@ -395,6 +405,47 @@ test('项目内只有一个有效词时，长查询走同一条按长度读取�
   assert.ok(SQL.mock.calls.every(call => !call.arguments[0].includes('bm25(')))
 })
 
+test('混合查询复用相同词组的评分，外部同步后按新索引重排', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-score-')))
+  let db
+  t.after(() => {
+    db?.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const source = caseSource('codex', root, root)
+  const stream = path.join(root, 'stream.jsonl')
+  const append = (id, text) => fs.appendFileSync(stream, JSON.stringify({ id, text, kind: 'decision', ws: root }) + '\n')
+  for (let i = 0; i < 12; i++) append(String(i), 'shared')
+  append('first', 'shared amber')
+  append('second', 'shared violet')
+  assert.equal(syncCaseIndex(source).state, 'ready')
+  db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
+  const { rank } = fullRanking(db, source)
+  const prepare = DatabaseSync.prototype.prepare
+  let scoredGroups = 0
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    scoredGroups += sql.match(/bm25\(card_fts\)/g)?.length ?? 0
+    return prepare.call(this, sql)
+  })
+  const check = (cue, limit) => {
+    const cards = searchCases(source, { cue, limit }).cards
+    assert.deepEqual(cards, rank(cue, limit))
+    cards[0].summary = 'changed by caller'
+  }
+  check('shared amber', 3)
+  check('shared violet', 8)
+  check('shared amber', 8)
+  assert.equal(scoredGroups, 3)
+  append('second', 'shared updated')
+  append('replacement', 'shared violet updated')
+  assert.equal(searchCases(source, { cue: 'shared violet' }).state, 'stale')
+  const sync = spawnSync(process.execPath, [fileURLToPath(new URL('../dsh-memory/lib/memory-case-index.mjs', import.meta.url)),
+    '--sync', 'codex', root], { encoding: 'utf8' })
+  assert.equal(sync.status, 0, sync.stderr)
+  check('shared violet', 8)
+  assert.equal(scoredGroups, 5)
+})
+
 test('四词完整共现不足时，候选分组仍保留完整 BM25 排序', t => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-four-terms-')))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -558,21 +609,23 @@ test('五端共享索引接受带可靠退出证据的 verified 案例', { concu
   t.after(() => caseIndex.closeCaseIndexCache?.())
   const file = 'export.test.mjs', name = 'verified adapter case'
   const testText = `import test from 'node:test'\ntest('${name}', () => {})\n`
-  const output = 'TAP version 13\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n'
-  const sha = digest(output), inputSha = digest('test input')
+  const output = `TAP version 13\nok 1 - ${name}\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n`
+  const failure = `TAP version 13\nnot ok 1 - ${name}\n  code: 'ERR_ASSERTION'\n1..1\n# tests 1\n# pass 0\n# fail 1\n# skipped 0\n# todo 0\n`
+  const sha = digest(output), failedSha = digest(failure), inputSha = digest('test input')
   for (const adapter of ['opencode', 'codex', 'dsh', 'workbuddy', 'zcode']) {
     const root = path.join(base, adapter), project = adapter === 'dsh' ? root : path.join(root, 'project')
     fs.mkdirSync(project, { recursive: true })
     fs.writeFileSync(path.join(project, file), testText)
     fs.mkdirSync(path.join(root, 'blobs'), { recursive: true })
     fs.writeFileSync(path.join(root, 'blobs', sha), output)
+    fs.writeFileSync(path.join(root, 'blobs', failedSha), failure)
     fs.writeFileSync(path.join(root, 'blobs', inputSha), 'test input')
     fs.writeFileSync(path.join(root, 'stream.jsonl'), [
       { id: 'request', ts: 1, who: adapter === 'dsh' ? 'he' : 'user', type: 'user/message', sid: 'old', turnID: 'turn', ws: project, text: 'verify adapter case' },
       { id: 'call', ts: 2, type: 'tool/call', phase: 'call', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', input: { sha256: inputSha } },
-      { id: 'failed', ts: 3, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', output: { sha256: sha },
+      { id: 'failed', ts: 3, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', output: { sha256: failedSha },
         caseTest: { path: file, name, passed: false, sha: digest(testText) } },
-      { id: 'result', ts: 4, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'call', output: { sha256: sha },
+      { id: 'result', ts: 4, type: 'tool/result', phase: 'completed', sid: 'old', turnID: 'turn', ws: project, tool: 'shell', callID: 'retry', output: { sha256: sha },
         caseTest: { path: file, name, passed: true, sha: digest(testText) } },
     ].map(row => JSON.stringify(row)).join('\n') + '\n')
     const source = caseSource(adapter, root, adapter === 'dsh' ? root : project, { singleProject: adapter === 'dsh' })
@@ -581,5 +634,201 @@ test('五端共享索引接受带可靠退出证据的 verified 案例', { concu
     const card = cards.find(item => item.status === 'verified')
     assert.ok(card, adapter)
     assert.equal(verifyCase(source, card), true, adapter)
+    assert.equal(readEvidence(source, card.evidence[1]).text, failure)
+    assert.equal(readEvidence(source, card.evidence[2]).text, output)
+    const [request, , pass] = card.evidence
+    assert.equal(verifyCase(source, { ...card, evidence: [request, pass, pass] }), false)
+    assert.equal(verifyCase(source, { ...card, evidence: [request, request, pass] }), false)
+    if (adapter === 'dsh') {
+      const noWorkspace = caseSource('dsh', root, undefined, { singleProject: true })
+      assert.equal(verifyCase(noWorkspace, card), false)
+    }
+  }
+})
+
+test('多个独立钩子交错登记、消费和过期清理只影响对应调用', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-pending-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const file = path.join(root, 'pending.json')
+  const module = new URL('../dsh-memory/lib/evidence-files.mjs', import.meta.url).href
+  const store = createPendingStore(root, file, atomicWrite, assert.fail)
+  const key = pendingKey('A', '1')
+  assert.ok(store.put(key, { name: 'first' }))
+  const first = store.get(key)
+  const writer = `
+    import { atomicWrite, createPendingStore, pendingKey } from ${JSON.stringify(module)}
+    const [root, file, sid] = process.argv.slice(1)
+    const store = createPendingStore(root, file, atomicWrite, error => { throw error })
+    for (let i = 1; i <= 5; i++) store.put(pendingKey(sid, i), { name: sid })
+  `
+  await Promise.all(['B', 'C', 'D'].map(async sid => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', writer, root, file, sid], { windowsHide: true })
+    const [status] = await once(child, 'close')
+    assert.equal(status, 0)
+  }))
+  assert.deepEqual(store.take(key, first), first)
+  assert.equal(store.take(key), null)
+  assert.equal(Object.keys(store.read()).length, 15)
+  assert.equal(store.get(pendingKey('D', '1')).name, 'D')
+  atomicWrite(file, { [key]: { ...first, ts: 1 } })
+  assert.equal(store.get(key), null)
+  assert.equal(store.take(key), null)
+})
+
+test('同一 Git 根下的同名测试只在原工具工作目录通过证据核对', t => {
+  const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-test-cwd-')))
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const project = path.join(base, 'project')
+  const child = path.join(project, 'child')
+  const sibling = path.join(project, 'sibling')
+  for (const dir of [project, path.join(project, '.git'), child, sibling]) fs.mkdirSync(dir)
+  const file = 'same.test.mjs'
+  const contents = "test('same test', () => {})"
+  const scope = { ws: child, sid: 'session', turn: 'first' }
+  fs.writeFileSync(path.join(child, file), contents)
+  fs.writeFileSync(path.join(base, 'stream.jsonl'), JSON.stringify({ ...scope, who: 'user', text: 'check' }) + '\n')
+  const events = [false, true].map((passed, i) => ({ ...scope, id: `output-${i}`, ts: i + 1,
+    type: 'tool/result', phase: 'completed', text: passed ? 'ok' : 'failed',
+    caseTest: { path: file, name: 'same test', sha: digest(contents), passed } }))
+  fs.writeFileSync(path.join(base, 'tools.jsonl'), events.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const source = caseSource('codex', base, child)
+  assert.equal(syncCaseIndex(source).state, 'ready')
+  const card = searchCases(source, { cue: 'check' }).cards.find(item => item.status === 'verified')
+  assert.ok(card)
+  assert.equal(verifyCase(source, card), true)
+  for (const cwd of [project, sibling]) {
+    fs.writeFileSync(path.join(cwd, file), contents)
+    const other = caseSource('codex', base, cwd)
+    assert.equal(verifyCase(other, card), false)
+    assert.equal(readEvidence(other, card.evidence[2]).text, 'ok')
+  }
+  fs.writeFileSync(path.join(child, file), 'changed')
+  assert.equal(verifyCase(source, card), false)
+})
+
+test('DSH、WorkBuddy、ZCode 从调用前后事件生成可回读的真实测试结果，重建后仍可查证', async t => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-test-capture-'))
+  const project = path.join(base, 'project')
+  fs.mkdirSync(project)
+  const isolated = { MEMORY_CASE_RECALL: 'auto', DSH_HOME: path.join(base, 'home'),
+    DSH_MEMORY_HOME: path.join(base, 'memory'), DSH_DISABLE_MAINTENANCE: '1' }
+  const previous = Object.fromEntries(Object.keys(isolated).map(key => [key, process.env[key]]))
+  Object.assign(process.env, isolated)
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    caseIndex.closeCaseIndexCache()
+    fs.rmSync(base, { recursive: true, force: true })
+  })
+  const pkg = path.join(base, 'candidate')
+  buildPackage('dsh', pkg)
+  const load = name => import(pathToFileURL(path.join(pkg, name)))
+  const { workspaceDir } = await load('lib/config.mjs')
+  const dshDir = workspaceDir(project)
+  fs.mkdirSync(isolated.DSH_MEMORY_HOME)
+  fs.writeFileSync(path.join(isolated.DSH_MEMORY_HOME, 'config.json'), JSON.stringify({
+    workspaces: [project], enabled: true, perTurnPriming: false, anchor: false, arrival: false, backfillOnMount: false,
+  }))
+  const file = 'codec.test.mjs'
+  const command = `node --test --test-reporter=tap ${file}`
+  const tests = `import test from 'node:test'
+import assert from 'node:assert/strict'
+import value from './codec.mjs'
+test('codec preserves zero', () => assert.equal(value, 0))\n`
+  fs.writeFileSync(path.join(project, file), tests)
+  const prompt = 'review codec handling'
+  for (const adapter of ['dsh', 'workbuddy', 'zcode']) {
+    const root = adapter === 'dsh' ? dshDir : path.join(base, adapter)
+    fs.mkdirSync(root)
+    fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ enabled: true, exclude: [] }))
+    const env = { ...process.env, WORKBUDDY_MEM_HOME: root, ZCODE_MEM_HOME: root,
+      MEMORY_DISABLE_MAINTENANCE: '1', WORKBUDDY_DISABLE_MAINTENANCE: '1', ZCODE_DISABLE_MAINTENANCE: '1' }
+    delete env.NODE_TEST_CONTEXT
+    const sid = 'capture', turn = 'one'
+    const ledger = adapter === 'dsh' && new Ledger(root).open()
+    const ctx = { sid, root, cwd: project, pending: new Map() }
+    const args = adapter === 'zcode' ? ['../zcode-memory/bin/hook.mjs'] : ['../workbuddy-memory/bin/mem.mjs', 'hook']
+    args[0] = fileURLToPath(new URL(args[0], import.meta.url))
+    const hook = payload => {
+      const input = JSON.stringify({ ...payload, cwd: project })
+      const result = spawnSync(process.execPath, args, { env, input, cwd: project, encoding: 'utf8' })
+      assert.equal(result.status, 0, result.stderr)
+      return result.stdout
+    }
+    let seq = 0
+    function emit(event, callId, response) {
+      if (ledger) {
+        const type = { UserPromptSubmit: 'user/message', PreToolUse: 'tool/call', PostToolUse: 'tool/result' }[event]
+        const data = { name: 'Bash', callId, arguments: { command }, source: { kind: 'user' },
+          turn, content: [{ type: 'text', text: prompt }] }
+        if (response) data.message = { toolCallId: callId, exitCode: response.exitCode, truncated: response.truncated,
+          content: [{ type: 'text', text: response.stdout }] }
+        for (const row of eventToRecords({ type, seq: ++seq, time: seq, data }, ctx)) ledger.append({ ...row, sid })
+        return
+      }
+      hook({ hook_event_name: event, session_id: sid, turn_id: turn,
+        prompt, tool_name: 'Bash', tool_use_id: callId, tool_input: { command }, tool_response: response })
+    }
+    emit('UserPromptSubmit')
+    const outputs = []
+    for (const value of [1, 0]) {
+      fs.writeFileSync(path.join(project, 'codec.mjs'), `export default ${value}\n`)
+      const call = `run-${value}`
+      emit('PreToolUse', call)
+      const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', file], { cwd: project, env, encoding: 'utf8' })
+      assert.equal(run.status, value, run.stderr)
+      const response = { exitCode: value, stdout: run.stdout, truncated: false }
+      outputs.push(ledger ? run.stdout : JSON.stringify(response))
+      emit('PostToolUse', call, response)
+    }
+    emit('PreToolUse', 'truncated')
+    emit('PostToolUse', 'truncated', { exitCode: 0, stdout: outputs[1], truncated: true })
+    ledger?.close?.()
+    const rows = fs.readFileSync(path.join(root, 'stream.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(rows.filter(row => row.type === 'tool/result').map(row => row.caseTest?.passed),
+      [false, true, undefined], adapter)
+    const source = caseSource(adapter, root, project, { singleProject: !!ledger })
+    for (const rebuild of [false, true]) {
+      assert.equal(runCaseSync(source, rebuild).state, 'ready')
+      const card = searchCases(source, { cue: 'codec' }).cards.find(item => item.status === 'verified')
+      assert.ok(verifyCase(source, card), adapter)
+      assert.deepEqual(card.evidence.slice(1).map(ref => readEvidence(source, ref).text), outputs)
+      fs.writeFileSync(path.join(project, file), tests + '\n')
+      assert.equal(verifyCase(source, card), false)
+      fs.writeFileSync(path.join(project, file), tests)
+    }
+    const followUp = '核对 `codec.test.mjs` 的 `codec preserves zero`'
+    const newSession = 'fresh'
+    let hint
+    if (ledger) {
+      const { apply } = await load('index.js')
+      const listeners = new Map(), contexts = new Map(), cleanup = []
+      const session = { id: newSession, header: { cwd: project }, deriveMessages: () => [] }
+      const agent = { session, ctx: { on() {}, tools: { register() {} }, systemPrompt: {
+        section() {}, context(provider) { contexts.set(provider.name, provider.text) },
+      } } }
+      apply({ on: (name, fn) => listeners.set(name, fn), effect: fn => cleanup.push(fn()), agents: { list: () => [agent] } })
+      try {
+        const message = { type: 'user/message', seq: 1,
+          data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: followUp }] } }
+        listeners.get('session/event')(session, message)
+        listeners.get('session/event')(session, message)
+        hint = contexts.get('memory-case')()
+        assert.equal(contexts.get('memory-case')(), '')
+      } finally {
+        for (const dispose of cleanup) dispose()
+        const index = await load('lib/memory-case-index.mjs')
+        index.closeCaseIndexCache()
+      }
+    } else {
+      const submit = () => hook({ hook_event_name: 'UserPromptSubmit', session_id: newSession, turn_id: 'next',
+        prompt: followUp, message_id: 'fresh-prompt' })
+      hint = JSON.parse(submit()).hookSpecificOutput.additionalContext
+      assert.doesNotMatch(submit(), /<memory-case>/)
+    }
+    assert.match(hint, /<memory-case>/, adapter)
+    assert.equal(readCaseRef(source, hint.match(/case:\S+/)[0]).text, outputs[1])
   }
 })

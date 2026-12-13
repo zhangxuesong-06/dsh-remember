@@ -24,6 +24,8 @@
     "lib/mem-recall.mjs",
     "lib/memory-cards.mjs",
     "lib/memory-case-index.mjs",
+    "lib/memory-case-source.mjs",
+    "lib/memory-regression.mjs",
     "lib/memory-case-prompt.mjs",
     "lib/memory-case-tools.mjs",
     "lib/memory-method-recall.mjs",

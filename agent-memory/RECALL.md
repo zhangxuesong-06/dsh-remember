@@ -37,7 +37,11 @@ DSH 和 WorkBuddy 的流里九成是 `tool/call` / `tool/result`。默认只收�
 
 ## 案例短条目试验
 
-五端在原事件落盘后，用共用规则生成工具观察、显式决定、约束、纠正和任务短条目。打开 `MEMORY_CASE_RECALL=manual` 后，轮次或工具收尾的后台同步会更新派生索引。查询直接读取已存条目。含 `case:` 的引用定位源行，支持 `--range start:end` 逐字回读，偏移为 UTF-16 零基且末端不计入。长证据默认返回前 12,000 个 UTF-16 码元以内的完整字符，并附下一段范围 `next` 和总长度 `total`。`observed` 表示已观察到的记录，`verified` 当前限于符合版本与退出码校验的 OpenCode 单项 Node TAP 回归。缺少真实轮次的用户原话可以保留为独立观察。
+五端在原事件落盘后，用共用规则生成工具观察、显式决定、约束、纠正和任务短条目。`MEMORY_CASE_RECALL=manual` 和 `auto` 在轮次或工具收尾时后台更新派生索引。查询直接读取已存条目。含 `case:` 的引用定位源行，支持 `--range start:end` 逐字回读，偏移为 UTF-16 零基且末端不计入。长证据默认返回前 12,000 个 UTF-16 码元以内的完整字符，并附下一段范围 `next` 和总长度 `total`。
+
+`observed` 保留实际观察。`verified` 要求同一项目、会话和轮次内，同一版本的测试先断言失败、后通过。提示和方法发布会重新核对当前测试文件、用户原话、失败输出和通过输出。两份输出必须可逐字回读且内容有别。
+
+OpenCode、DSH、WorkBuddy 和 ZCode 接入单项 Node TAP 识别。使用 `node --test --test-reporter=tap test/example.test.mjs`，在项目根执行，保留前后版本、结构化退出码和完整输出。测试文件的相对路径以工具执行时的工作目录为准。一个 Git 仓库内的多个子项目可以查到同一份历史，核验案例时还要匹配测试的执行目录。DSH 按工作区或身份线的账本及当前可信目录核验。DSH、WorkBuddy 和 ZCode 还依赖宿主提供调用编号、轮次和明确的 `truncated: false`。中断、退出码冲突、跳过或测试文件改动均保留为观察。Codex 的 `PostToolUse` 捕获工具结果，现有接线缺少执行前版本，可查证已有案例。
 
 | 宿主 | 查询和回读 |
 | --- | --- |
@@ -51,7 +55,9 @@ DSH 和 WorkBuddy 的流里九成是 `tool/call` / `tool/result`。默认只收�
 
 共享 CLI 的 `--source` 可指向显式登记的别名。`MEMORY_CASE_SOURCES` 接收 JSON，例如 `{"old":{"adapter":"opencode","root":"C:/isolated/ledger","project":"C:/isolated/previous","fromProject":"C:/isolated/current"}}`。在 `fromProject` 用 `recall "export_id" --cases --source old` 查询，并用 `show "<case 引用>" --source old` 回读。撤去别名即撤回后续访问。DSH 别名的 `root` 指单独的工作区或身份线账本。
 
-OpenCode 的 `auto` 是试验开关。插件只在当前项目根的任务开始或读到测试锚点后查找已验证案例。匹配要求测试路径、名称和当前测试文件版本一致。首次可能写入后跳过首次提示。同轮规范历史出现新的已完成压缩记录时，复核原证据后允许补发同一条。每次提示最多 512 UTF-8 字节，每轮合计最多 1,536 字节。
+五端 `auto` 可从用户任务中识别用反引号标出的测试相对路径和测试名，例如「检查 `codec.test.mjs` 的 `codec preserves zero`」。当前项目中唯一匹配的已验证案例才有资格提示。Codex 在用户提交时查找。DSH 在当前账本接纳原话前查找，发送上下文时复核身份线并送达一次。WorkBuddy 在带会话、轮次和目录的首条有效提交中合并提示，重复事件跳过。
+
+OpenCode 还会在当前项目根读到测试锚点后补查。首次可能写入后跳过首次提示。同轮规范历史出现新的已完成压缩记录时，复核原证据后允许补发同一条。每次提示最多 512 UTF-8 字节，每轮合计最多 1,536 字节。
 
 终端调用限于识别出的目录列举时，随后读测试仍可触发补查。未知命令、后台终端、带重定向的命令及可能写入的工具调用会关闭首次提示窗口。
 
@@ -90,7 +96,7 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 ### 开发中途跨项目回查试验
 
-仓库内的 `node agent-memory/method-recall.mjs recall "观察到的症状"` 查询显式登记的方法发布账本。`MEMORY_CASE_SOURCES` 的条目沿用 `adapter`、`root`、`project` 和 `fromProject`，另加 `"methods":true`。该标记用于已授权发布的独立账本，原项目账本沿用原有授权。默认最多返回三条、共 3,072 UTF-8 字节。
+仓库内的 `node agent-memory/method-recall.mjs recall "观察到的症状"` 查询显式登记的方法发布账本。`MEMORY_CASE_SOURCES` 的条目沿用 `adapter`、`root`、`project` 和 `fromProject`，另加 `"methods":true`。该标记用于已授权发布的独立账本，原项目账本沿用原有授权。检索先筛出方法发布记录，再按完整方法 ID、标题、线索和适用条件匹配。验证输出只用于回读。单个 ID 碎片或孤立的辅助词不足以触发回读。全部来源合计最多三条、共 3,072 UTF-8 字节。
 
 `node agent-memory/method-recall.mjs show <source> <case:ref>` 回读获授权的方法及当时发布的逐字验证结果，同时附原始证据引用 `origin`。撤回方法会停止推荐，旧发布引用仍可在授权范围回读。撤回来源授权会拒绝之后的回读。试验用程序生成记录后通过 `runCaseSync` 更新现有案例索引。发布样本见 `agent-memory/fixtures/method-transfer.mjs` 和 `agent-memory/method-recall.test.mjs`。该入口目前从源码执行，安装版仍分开验收。
 
@@ -98,7 +104,9 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 
 共享运行时的命令入口是 `node agent-memory/recall.mjs methods find --mechanism "<当前代码中的操作>"`，可加 `--symptom "<简单现象>"`。已有引用用 `methods show <source> <case:ref>`。发布与旧试验命令仍由 `method-recall.mjs` 提供。
 
-OpenCode 提供 `method.find({mechanism, symptom})` 和 `method.read({source, ref})`。DSH 与 ZCode 使用 `memory_method_find` 和 `memory_method_read`。配置 `MEMORY_CASE_SOURCES` 后宿主注册方法工具。Codex 与 WorkBuddy 通过各自安装包的 `methods find` 和 `methods show` 调用同一实现。DSH 命名身份线只接纳 `fromLine` 与当前线名一致的授权条目。模型用当前代码或测试中观察到的操作查询，可再补一句现象。
+OpenCode 提供 `method.find({mechanism, symptom})` 和 `method.read({source, ref})`。DSH 与 ZCode 使用 `memory_method_find` 和 `memory_method_read`。配置 `MEMORY_CASE_SOURCES` 后宿主注册方法工具。Codex 与 WorkBuddy 通过各自安装包的 `methods find` 和 `methods show` 调用同一实现。DSH 命名身份线只接纳 `fromLine` 与当前线名一致的授权条目。
+
+开发中遇到意外失败，修改前用中文概括观察到的操作对象和判断条件，保留关键原词或错误码。查询会保留完整标识符和版本号，也能将 `headers.retryAfter`、`retry_after` 拆成词以匹配 `Retry-After`。跨语言查找依赖输入和发布中有共同线索。回读证据后，重新检查当前实现是否满足适用条件、是否命中排除条件，再决定如何修复和验证。
 
 候选适配器可在显式来源授权中指定唯一的 `adapter` 和 `"format":"journal-v1"`。账本沿用共享只追加写入，`stream.jsonl` 保存正文和发布记录，`tools.jsonl` 保存工具证据。归档和恢复使用相同的 `--adapter <id> --format journal-v1` 参数。该格式已做合成登记、授权查找和脱离原账本恢复，宿主钩子与真实模型行为仍需按同一契约验收。
 
@@ -177,13 +185,15 @@ node agent-memory/recall.mjs show dsh:812
 
 ## 打分
 
-和 OpenCode 的 `recall` 保持一致：
+跨库原文检索的默认排序使用以下参数。
 
 ```text
 BM25(K1=1.25, B=0.72) × 新鲜加分 × 类别权重
 新鲜加分 = 1 + 0.5 × 0.5^(天数/3)
 覆盖率阈值 0.2
 ```
+
+如果只命中一条以 `?` 或 `？` 结尾的用户消息，跨库查询可在余下名额中补一条同轮回答。补查沿用现有倒排候选，要求来源、账本、工作区、会话和有效轮次一致，并且有且仅有一条助手消息命中查询词。回答保留自己的角色和原文引用。明确指定覆盖率、条数已满或只有相邻行号时跳过补查。
 
 `--rank long-text` 把 BM25 的长度归一化参数 `b` 从默认的 0.72 降到 0.45，减轻长记录的排序惩罚。搜索结果继续带完整原文引用。用 `--rank default` 可按默认参数查询。
 
@@ -209,7 +219,7 @@ node agent-memory/eval-recall.mjs --check
 
 评测用固定时钟和临时账本，从五个来源一起召回。题目给出改述问句和人工指定的原文引用。工具按引用核对完整正文、角色、会话和已有的轮次标识，再按目标在结果里的位置计算 Hit@3 和 MRR@8。排行与原文回读分开记录。没有可靠轮次标识的旧格式仍按明确的原文引用评分。
 
-`--json` 输出逐题的来源、排名、原文回读结果和候选记录。 `--check` 与 `fixtures/recall-baseline.json` 比较，题目变更、结果变动或原文回读异常时以退出码 1 报出题号。基线保留一条已知的改述漏召回题，便于比较后续改动。输入都来自 `fixtures/recall-cases.json`，真实库评测另行运行。
+`--json` 输出逐题的来源、排名、原文回读结果和候选记录。`--check` 与 `fixtures/recall-baseline.json` 比较，题目变更、结果变动或原文回读异常时以退出码 1 报出题号。`archive-paraphrase` 要求从第 0 轮的提问找到迟到的同轮回答。输入都来自 `fixtures/recall-cases.json`，真实库评测另行运行。
 
 ### 本机账本调参
 

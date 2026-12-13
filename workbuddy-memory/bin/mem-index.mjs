@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { segmentEpisodes, episodeAnnotation, episodeTraces } from './episode-segments.mjs'
 
 const require = createRequire(import.meta.url)
 let DatabaseSync
@@ -30,7 +31,7 @@ export function indexFresh(root, maxAge) {
 }
 
 function matchesStream(db, root) {
-  const row = db.prepare("SELECT value FROM meta WHERE key='bytes'").get()
+  const row = db.prepare("SELECT value FROM meta WHERE key='bytes' AND EXISTS (SELECT 1 FROM meta WHERE key='segments' AND value='2')").get()
   return Number(row?.value || -1) === fs.statSync(path.join(root, 'stream.jsonl')).size
 }
 
@@ -79,6 +80,14 @@ function writeMeta(db, entries) {
   for (const [key, value] of Object.entries(entries)) write.run(key, String(value))
 }
 
+function episodeWriter(db) {
+  const insert = db.prepare(`INSERT OR REPLACE INTO episodes
+    (id,from_line,to_line,start_ts,end_ts,turns,chars,sid,ws,title,salience,emotion,domain)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+  return e => insert.run(e.id, e.from, e.to, e.startTs, e.endTs, e.turns || 0, e.chars || 0,
+    e.sid || '', e.ws || '', e.title || '', e.salience || 0, e.emotion || 0, e.domain || '')
+}
+
 export function buildIndex(root, store, tokenize) {
   if (!databaseClass()) return { ok: false, reason: 'node:sqlite unavailable' }
   const db = open(root)
@@ -88,20 +97,15 @@ export function buildIndex(root, store, tokenize) {
     db.exec('DELETE FROM docs; DELETE FROM episodes; DELETE FROM meta')
     db.exec(`DROP TABLE IF EXISTS docs_fts; CREATE VIRTUAL TABLE docs_fts USING fts5(tokens, content='')`)
     const insertDoc = documentWriter(db, tokenize)
-    const insertEp = db.prepare(`INSERT INTO episodes
-      (id,from_line,to_line,start_ts,end_ts,turns,chars,sid,ws,title,salience,emotion,domain)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    const insertEp = episodeWriter(db)
     for (let i = 0; i < store.docs.length; i++) {
       const d = store.docs[i]
       if (!d) continue
-      insertDoc(i, d, store.episodeAt?.(i)?.id ?? 0)
+      insertDoc(i, d, store.episodeAt?.(i)?.id ?? null)
     }
-    for (const e of store.episodes || []) {
-      insertEp.run(e.id, e.from, e.to, e.startTs, e.endTs, e.turns || 0, e.chars || 0,
-        e.sid || '', e.ws || '', e.title || '', e.salience || 0, e.emotion || 0, e.domain || '')
-    }
+    for (const e of store.episodes || []) insertEp(e)
     const bytes = store.bytes
-    writeMeta(db, { lines: store.docs.length, bytes, builtAt: Date.now() })
+    writeMeta(db, { lines: store.docs.length, bytes, builtAt: Date.now(), segments: 2 })
     db.exec('COMMIT')
     return { ok: true, docs: store.docs.length, episodes: (store.episodes || []).length, bytes }
   } catch (error) {
@@ -110,7 +114,23 @@ export function buildIndex(root, store, tokenize) {
   } finally { db.close() }
 }
 
-export function appendIndex(root, row, tokenize) {
+// Only speech can extend an episode. Reuse the full builder's boundaries and
+// annotations on the last episode (at most 14 utterances) plus the new row.
+function appendSpeech(db, id) {
+  const last = db.prepare('SELECT id,from_line,to_line FROM episodes ORDER BY id DESC LIMIT 1').get()
+  const docs = db.prepare(`SELECT id,ts,who,ws,sid,text FROM docs
+    WHERE id>=? AND who IN ('he','me') ORDER BY id`).all(last?.from_line ?? id)
+  const segment = segmentEpisodes(docs, { includeWorkspace: true }).at(-1)
+  const from = docs[segment.from].id
+  const extend = last && from === last.from_line
+  const episodeId = extend ? last.id : (last?.id ?? -1) + 1
+  const annotation = episodeAnnotation(episodeTraces(docs, segment), segment, true)
+  episodeWriter(db)({ ...segment, ...annotation, id: episodeId, from, to: id })
+  db.prepare('UPDATE docs SET episode_id=? WHERE id BETWEEN ? AND ?')
+    .run(episodeId, extend ? last.to_line + 1 : id, id)
+}
+
+export function appendIndex(root, row, tokenize, line = JSON.stringify(row) + '\n') {
   if (!indexExists(root)) return false
   if (fs.existsSync(path.join(root, '.index-building'))) return false
   const db = open(root)
@@ -118,23 +138,15 @@ export function appendIndex(root, row, tokenize) {
   try {
     db.exec('BEGIN IMMEDIATE')
     const get = db.prepare('SELECT value FROM meta WHERE key=?')
+    if (get.get('segments')?.value !== '2') return false
     const lines = Number(get.get('lines')?.value || 0)
     const beforeBytes = Number(get.get('bytes')?.value || 0)
     const size = (() => { try { return fs.statSync(path.join(root, 'stream.jsonl')).size } catch { return 0 } })()
-    const lineBytes = Buffer.byteLength(JSON.stringify(row) + '\n')
+    const lineBytes = Buffer.byteLength(line)
     // 索引和流必须只差这一行；多行/少行说明索引已过期，交给重建，不在这里猜。
-    if (size - beforeBytes !== lineBytes && size - beforeBytes !== lineBytes + 1) return false
-    const last = db.prepare('SELECT id FROM episodes ORDER BY id DESC LIMIT 1').get()
-    const episodeId = last ? Number(last.id) : 0
-    documentWriter(db, tokenize)(lines, row, episodeId)
-    if (episodeId) {
-      if (row.who === 'he' || row.who === 'me') {
-        db.prepare('UPDATE episodes SET end_ts=?, turns=turns+1, chars=chars+? WHERE id=?')
-          .run(row.ts || 0, String(row.text || '').length, episodeId)
-      } else {
-        db.prepare('UPDATE episodes SET end_ts=? WHERE id=?').run(row.ts || 0, episodeId)
-      }
-    }
+    if (size - beforeBytes !== lineBytes) return false
+    documentWriter(db, tokenize)(lines, row, null)
+    if (row.who === 'he' || row.who === 'me') appendSpeech(db, lines)
     writeMeta(db, { lines: lines + 1, bytes: size })
     db.exec('COMMIT')
     return true
@@ -168,8 +180,8 @@ export function promptIndex(root, cue, tokenize, sid, arrivalLimit) {
     const match = ftsQuery(cue, tokenize)
     const rows = match ? db.prepare(`SELECT d.episode_id,bm25(docs_fts) AS rank
       FROM docs_fts JOIN docs d ON d.id=docs_fts.rowid
-      WHERE docs_fts MATCH ? ORDER BY rank LIMIT 80`).all(match) : []
-    const ids = [...new Set(rows.map(row => row.episode_id).filter(Boolean))]
+      WHERE docs_fts MATCH ? AND d.episode_id IS NOT NULL ORDER BY rank LIMIT 80`).all(match) : []
+    const ids = [...new Set(rows.map(row => row.episode_id))]
     const episodes = ids.length
       ? db.prepare(`SELECT * FROM episodes WHERE id IN (${ids.map(() => '?').join(',')})`).all(...ids).map(episode)
       : []

@@ -3,8 +3,8 @@
   "k": 8,
   "all": {
     "n": 7,
-    "hit3": 0.857,
-    "mrr": 0.69
+    "hit3": 1,
+    "mrr": 0.762
   },
   "bySource": {
     "opencode": {
@@ -24,8 +24,8 @@
     },
     "zcode": {
       "n": 2,
-      "hit3": 0.5,
-      "mrr": 0.5
+      "hit3": 1,
+      "mrr": 0.75
     },
     "codex": {
       "n": 1,
@@ -196,11 +196,18 @@
         "turn": 0,
         "text": "归档解开后，要用原引用回读原话。"
       },
-      "rank": null,
+      "rank": 2,
       "hits": [
         {
           "ref": "zcode:1",
           "who": "user",
+          "sid": "backup",
+          "turnID": null,
+          "turn": 0
+        },
+        {
+          "ref": "zcode:4",
+          "who": "assistant",
           "sid": "backup",
           "turnID": null,
           "turn": 0

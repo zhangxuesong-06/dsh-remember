@@ -18,6 +18,12 @@ export const rangeField = { type: 'string', description: '摘录的 UTF-16 start
 const SPEAKERS = { he: 'user', me: 'assistant', act: 'action', meta: 'meta' }
 export const speakerOf = (who) => Object.hasOwn(SPEAKERS, who) ? SPEAKERS[who] : who || ''
 
+export function turnKey(record) {
+  const turn = record.turnID ?? record.turn
+  if (!record.sid || !(typeof turn === 'string' && turn !== '' || Number.isSafeInteger(turn))) return null
+  return JSON.stringify([record.store, record.source, record.workspace ?? record.ws, record.sid, turn])
+}
+
 export function addPostings(postings, id, terms) {
   const frequencies = new Map()
   for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1)
@@ -75,6 +81,11 @@ function* windows(text, size, overlap) {
   }
 }
 
+function questionTurn(record) {
+  return record.kind === 'message' && record.who === 'user' && /[?？]\s*$/u.test(record.text)
+    ? turnKey(record) : null
+}
+
 export function createTextSearch(pool, { tokenize, passages, weight = () => 1, key }) {
   const windowsByIndex = passages ? pool.flatMap((record, parent) =>
     [...windows(record.text, PASSAGE_SIZE, PASSAGE_OVERLAP)]
@@ -101,18 +112,43 @@ export function createTextSearch(pool, { tokenize, passages, weight = () => 1, k
     const hitCount = new Map()
     const scores = lexicalScores(qterms, { postings: post, lengths: dl, count: N, average: avg, k1, b }, hitCount)
 
-    const scored = []
-    for (const [index, bm25] of scores) {
+    function rankHit(index, bm25, coverage) {
       const window = windowsByIndex?.[index]
       const parent = window?.parent ?? index
       const rec = pool[parent]
-      const coverage = hitCount.get(index) / qterms.length
-      if (coverage < minCoverage || exclude?.(rec)) continue
       const age = Math.max(0, (now - (rec.ts || now)) / DAY)
       const score = bm25 * halfLifeBoost(age, recencyBoost, halfLifeDays) * weight(rec) * coverage ** coveragePower
-      scored.push({ parent, window, score, coverage })
+      return { parent, window, score, coverage }
+    }
+    const scored = []
+    for (const [index, bm25] of scores) {
+      const coverage = hitCount.get(index) / qterms.length
+      const parent = windowsByIndex?.[index].parent ?? index
+      if (coverage < minCoverage || exclude?.(pool[parent])) continue
+      scored.push(rankHit(index, bm25, coverage))
     }
     scored.sort((left, right) => right.score - left.score)
+
+    // Only a lone question can bring back its unique, weaker matching reply.
+    // Reuse the same postings and retain the question's position.
+    const prompt = scored.length === 1 && pool[scored[0].parent]
+    const turn = prompt && n > 1 && rank.minCoverage === undefined && questionTurn(prompt)
+    if (turn) {
+      let reply
+      for (const [index, bm25] of scores) {
+        const parent = windowsByIndex?.[index].parent ?? index
+        const rec = pool[parent]
+        if (rec.sid !== prompt.sid || rec.who !== 'assistant' || rec.kind !== 'message'
+          || turnKey(rec) !== turn || exclude?.(rec)) continue
+        if (reply && reply.parent !== parent) {
+          reply = null
+          break
+        }
+        const hit = rankHit(index, bm25, hitCount.get(index) / qterms.length)
+        if (!reply || hit.score > reply.score) reply = hit
+      }
+      if (reply) scored.push(reply)
+    }
 
     const seen = new Set()
     const seenParents = new Set()
