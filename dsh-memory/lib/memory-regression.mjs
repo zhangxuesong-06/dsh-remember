@@ -3,8 +3,8 @@ import path from 'node:path'
 import { digest, mode, SAFE_PATH, TEST_NAME } from './memory-cards.mjs'
 
 export function tapPath(tool, input) {
-  if (!/^(?:[\w-]+[._])?(?:shell|bash|powershell)$/i.test(tool)) return null
-  const match = /^node(?:\.exe)? --test(?: --test-reporter=tap)? ([\w./-]+)$/.exec(input?.command || '')
+  if (!/^(?:[\w-]+[._])?(?:shell|bash|powershell|pwsh)$/i.test(tool) || input?.run_in_background) return null
+  const match = /^node(?:\.exe)? --test(?: --test-isolation=none)?(?: --test-reporter=tap)? ([\w./-]+)$/.exec(input?.command || '')
   return SAFE_PATH(match?.[1]) ? match[1] : null
 }
 
@@ -20,7 +20,9 @@ export function testLocation(tool, input, workspace, cwd) {
 }
 
 function invalidTerminal(meta, exitCode) {
-  return meta && (meta.truncated || meta.timeout || meta.killed || meta.signal || meta.cancelled ||
+  return meta && (meta.truncated || meta.stdoutTruncated || meta.stderrTruncated ||
+    meta.timeout || meta.timedOut || meta.killed || meta.signal || meta.cancelled ||
+    meta.interrupted || meta.aborted || meta.stopped ||
     meta.is_error || meta.isError || meta.error ||
     [meta.exit, meta.exitCode, meta.exit_code].some(code => code !== undefined && code !== exitCode) ||
     (meta.status !== undefined && meta.status !== 'completed'))

@@ -1,32 +1,17 @@
-import { appendFileSync, closeSync, openSync, statSync } from 'node:fs'
+import { appendFileSync, closeSync, openSync } from 'node:fs'
 import { createIntegrity } from './evidence.mjs'
+import { uniqueTempSuffix } from './config-files.mjs'
 import { LedgerBase } from './ledger-base.mjs'
 
 export class Ledger extends LedgerBase {
   constructor(dir, opts = {}) {
     super(dir, opts, createIntegrity)
-    this._postings = null
   }
 
   // ——— 打开 ———
   open({ readOnly = false } = {}) {
     this.readOnly = readOnly
     return this._open(readOnly)
-  }
-
-  _scanStream() {
-    this._eventKeys.clear()
-    this._postings = null
-    this._docLen = null
-    super._scanStream()
-  }
-
-  refresh() {
-    const stat = statSync(this.streamPath)
-    if (stat.size === this.bytes) return stat
-    if (this._fd !== null) { closeSync(this._fd); this._fd = null }
-    this._reindex(stat.size)
-    return stat
   }
 
   withAppendStream(run) {
@@ -60,7 +45,7 @@ export class Ledger extends LedgerBase {
 
   saveState() {
     if (this.readOnly) return
-    const tmp = this.statePath + '.tmp'
+    const tmp = this.statePath + uniqueTempSuffix()
     this._saveState(tmp)
   }
 }

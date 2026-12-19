@@ -15,8 +15,10 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { HOME, STREAM, diag, wsNameOf, wsOf } from '../lib/config.mjs'
 import { append } from '../lib/journal.mjs'
-import { assistantRecords, toolRecord } from '../lib/events.mjs'
-import { artifactPaths, putBlob, scan, snapshot } from '../lib/evidence.mjs'
+import { assistantRecords, testKey, toolRecord } from '../lib/events.mjs'
+import { artifactPaths, putBlob, readBlob, scan, snapshot } from '../lib/evidence.mjs'
+import { finishTest } from '../lib/memory-regression.mjs'
+import { takePending, putPending } from '../lib/pending.mjs'
 import { describeArtifact } from '../lib/artifact-files.mjs'
 import { clipToolText as clip, stringifyToolPayload as stringify, toolCallKey } from '../lib/evidence-files.mjs'
 import { parseSince } from '../lib/mem-recall.mjs'
@@ -36,9 +38,46 @@ async function openDb(file) {
 }
 
 function databaseFile(dbPath) {
-  const file = dbPath || process.env.ZCODE_DB || path.join(os.homedir(), '.zcode', 'cli', 'db', 'db.sqlite')
+  const profile = process.env.ZCODE_STORAGE_DIR || path.join(os.homedir(), '.zcode')
+  const file = dbPath || process.env.ZCODE_DB || path.join(profile, 'cli', 'db', 'db.sqlite')
   if (!fs.existsSync(file)) throw new Error('找不到 ZCode 数据库：' + file)
   return file
+}
+
+// Only a matching, completed Bash job may turn PostToolUseFailure into a
+// regression observation. The tool error and its blob remain independently readable.
+export async function completeTests(f, entries) {
+  const db = await openDb(databaseFile())
+  try {
+    const receipt = db.prepare(`SELECT u.output_bytes, p.data FROM tool_usage u
+      JOIN session s ON s.id=u.session_id JOIN part p ON p.session_id=s.id
+      WHERE u.session_id=? AND u.turn_id=? AND u.tool_call_id=? AND s.directory=? AND s.parent_id IS NULL
+        AND u.tool_name='Bash' AND u.status='completed' AND u.exit_code=1 AND u.truncated=0
+        AND u.cancelled_by_user=0 AND u.retry_count=0 AND u.output_bytes BETWEEN 1 AND 64012
+        AND json_valid(p.data) AND json_extract(p.data,'$.callID')=u.tool_call_id LIMIT 2`)
+    for (const entry of entries) {
+      const { key, callId, test, evidence, observedAt } = entry
+      if (entry.sid !== f.sid || test?.turn !== f.turn || !callId || key !== testKey(f, callId)) continue
+      const rows = receipt.all(f.sid, f.turn, callId, f.hookCwd)
+      if (rows.length !== 1) continue
+      const { type, tool, state } = JSON.parse(rows[0].data)
+      const size = state?.metadata?.serialization
+      if (type !== 'tool' || tool !== 'Bash' || state?.status !== 'completed' || state.metadata?.providerIsError !== true
+        || state.input?.command !== test.command || size?.truncated !== false || size.originalBytes !== size.returnedBytes
+        || size.returnedBytes !== rows[0].output_bytes || typeof state.output !== 'string' || !state.output.startsWith('Exit code 1\n')
+        || Buffer.byteLength(state.output) !== size.returnedBytes) continue
+      const raw = state.output + '\n' + stringify({ message: state.output, type: 'tool_execution_failed' })
+      try {
+        if (!readBlob(HOME, evidence.sha256).equals(Buffer.from(raw))) continue
+      } catch (error) { diag('失败输出核验失败：' + error.message); continue }
+      const caseTest = finishTest(test, { tool, input: state.input, cwd: f.hookCwd, turn: f.turn,
+        response: { exitCode: 1, truncated: false, stdout: state.output.slice('Exit code 1\n'.length) } })
+      if (!caseTest || !takePending(f.sid, key, entry)) continue
+      const row = toolRecord({ ...f, tool, ts: observedAt }, 'test/observation', test.command, callId, key,
+        { type: 'db.tool_usage', callId, exitCode: 1, truncated: false }, evidence, { caseTest, status: 'completed' })
+      try { append(row) } catch (error) { putPending(f.sid, key, entry); throw error }
+    }
+  } finally { db.close() }
 }
 
 function windowsOf(prompts) {

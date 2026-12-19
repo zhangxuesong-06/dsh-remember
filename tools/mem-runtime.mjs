@@ -8,7 +8,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { openJournal } from './mem-journal-write.mjs'
+import { openJournal, scanFile, sha256 } from './mem-journal-write.mjs'
 import { withMutableState } from './mem-journal-state.mjs'
 import { readBlob } from './mem-artifacts.mjs'
 import { facetsOf, parseScope, matchScope, expandQuery, buildMap, vocabFromAliases, suggestAlias } from './mem-facets.mjs'
@@ -33,7 +33,7 @@ export const ALIASES = path.join(ROOT, 'aliases.json')
 export const ASSOC = path.join(ROOT, 'assoc.json')
 export const TOOLS = path.join(ROOT, 'tools.jsonl')
 export const DIAG = path.join(ROOT, 'diag.log')
-export const journal = withMutableState(openJournal(ROOT))
+export const journal = withMutableState(openJournal(ROOT, extendCache))
 
 export function ensure() {
   fs.mkdirSync(ROOT, { recursive: true })
@@ -46,16 +46,28 @@ export function diag(msg) {
   } catch {}
 }
 
-const fileStamp = (file) => {
-  try { const s = fs.statSync(file); return `${s.size}:${s.mtimeMs}` } catch { return '' }
-}
+const fileStamp = s => s && `${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`
 const rowCache = new Map()
-function readRows(name) {
-  const stamp = fileStamp(path.join(ROOT, name))
+
+// Extend only the exact prefix just verified under the writer lock. Keep previous snapshots intact.
+function extendCache(name, old, next, tail, stat) {
   const cached = rowCache.get(name)
-  if (cached?.stamp === stamp) return cached.rows
-  const rows = journal.rows(name)
-  rowCache.set(name, { stamp, rows })
+  if (!cached || cached.hash !== old?.sha256 || cached.rows.length + cached.pending.length !== old.records) return
+  for (const line of tail.toString('utf8').trim().split('\n')) cached.pending.push(JSON.parse(line))
+  cached.stamp = fileStamp(stat)
+  cached.hash = next.sha256
+}
+
+function readRows(name) {
+  const file = path.join(ROOT, name)
+  const stamp = fileStamp(fs.statSync(file, { throwIfNoEntry: false }))
+  const cached = rowCache.get(name)
+  if (cached && cached.stamp === stamp) {
+    if (cached.pending.length) cached.rows = cached.rows.concat(cached.pending.splice(0))
+    return cached.rows
+  }
+  const { rows, bytes } = scanFile(file)
+  rowCache.set(name, { stamp, rows, hash: sha256(bytes), pending: [] })
   return rows
 }
 
@@ -82,9 +94,9 @@ function streamRow(rec) {
   }
 }
 
-export function append(rec) {
+export function append(rec, { lockTimeout } = {}) {
   const row = streamRow(rec)
-  return row && journal.append('stream.jsonl', row, { dedupeKey: row.eventKey })
+  return row && journal.append('stream.jsonl', row, { dedupeKey: row.eventKey, lockTimeout })
 }
 
 export function appendReplay(records) {
@@ -130,13 +142,13 @@ function buildPostingIndex(docs, cache = { post: new Map(), dl: [], total: 0, do
 
 function refreshPostingIndex(docs, cache) {
   if (!cache?.post || docs.length <= cache.docsLen) return buildPostingIndex(docs)
-  // 只接受“尾部追加”：旧前缀的 id 必须完全没变；否则重建。
+  // Restored ledgers can retain IDs but replace record text.
   for (let i = 0; i < cache.docsLen; i++) {
-    if (cache.docs[i]?.id !== docs[i]?.id) return buildPostingIndex(docs)
+    if (cache.docs[i].id !== docs[i].id || cache.docs[i].text !== docs[i].text) return buildPostingIndex(docs)
   }
   return buildPostingIndex(docs, cache)
 }
-let _docIndexCache = { stamp: '', post: null, dl: null, total: 0, docs: null, docsLen: 0 }
+let _docIndexCache
 
 const recordRef = (row) => row.seq ? `#${row.seq}` : row.id
 
@@ -190,11 +202,7 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
   let index
   if (ws || scope) index = buildPostingIndex(pool)
   else {
-    const stamp = fileStamp(STREAM)
-    if (_docIndexCache.stamp !== stamp || !_docIndexCache.post) {
-      _docIndexCache = refreshPostingIndex(docs, _docIndexCache)
-      _docIndexCache.stamp = stamp
-    }
+    if (_docIndexCache?.docs !== docs) _docIndexCache = refreshPostingIndex(docs, _docIndexCache)
     index = _docIndexCache
   }
   const { post, dl, total } = index
@@ -240,15 +248,16 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
     return terms.size ? [{ words, terms }] : []
   })
   const effectiveCoverage = (id) => {
-    if (!aliasGroups.length) return coverage(id)
-    const doc = String(pool[id].text).toLowerCase()
-    const present = new Set(qterms.filter((t) => post.get(t)?.some((v, i) => i % 2 === 0 && v === id)))
+    if (!aliasGroups.length || hitCount.get(id) === qterms.length) return coverage(id)
+    const raw = String(pool[id].text)
+    const doc = raw.toLowerCase()
+    const present = new Set(tok(raw))
     for (const { words, terms } of aliasGroups) {
       if (words.some(word => doc.includes(word))) {
         for (const term of qterms) if (terms.has(term)) present.add(term)
       }
     }
-    return qterms.length ? present.size / qterms.length : 0
+    return qterms.length ? qterms.filter(t => present.has(t)).length / qterms.length : 0
   }
 
   const minCoverage = rankCfg.minCoverage
@@ -260,7 +269,7 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
     const coverage = effectiveCoverage(id)
     if (!(coverage >= minCoverage)) continue
     const doc = pool[id]
-    scored.push({ ...doc, score: raw * recency(doc.ts, now, rankCfg.recency) * kindWeight(doc), coverage: +coverage.toFixed(2) })
+    scored.push({ doc, score: raw * recency(doc.ts, now, rankCfg.recency) * kindWeight(doc), coverage })
   }
   scored.sort((a, b) => b.score - a.score)
 
@@ -272,14 +281,15 @@ export function recall(query, { n = 5, ws = null, scope = null, now = Date.now()
     if (text.length >= 80) return `t:${r.who || ''}|${r.sid || ''}|${text.slice(0, 120)}`
     return null
   }
-  const seen = new Set()
-  const out = scored.filter((r) => {
-    const key = dedupeKey(r)
-    if (!key) return true
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  }).slice(0, n)
+  const seen = new Set(), selected = []
+  for (const { doc, score, coverage } of scored) {
+    if (selected.length === n) break
+    const key = dedupeKey(doc)
+    if (key && seen.has(key)) continue
+    if (key) seen.add(key)
+    selected.push({ ...doc, score, coverage: +coverage.toFixed(2) })
+  }
+  const out = selected.slice(0, n)
   if (scopeNote) out.note = scopeNote
   if (hit.length) out.aliasHit = hit
   if (assocHit.hit.length) out.assocHit = assocHit.hit

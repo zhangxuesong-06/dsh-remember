@@ -75,23 +75,24 @@ const NARRATION = /^(让我|我把|我先|我将|我这就|我马上|我准备|�
 // 所以：证据留在库里（随时能 trace 到），锚只放判断和语气，不放坐标。
 const LOCATOR = /(?:行\s?\d{2,}|第\s*\d+\s*行|\d+\s*[–—-]\s*\d+\s*行|session-[0-9a-f]{8}|会话\s*[0-9a-f]{8}|[A-Za-z]:[\\/])/
 
-function selfScore(text) {
-  const t = String(text || '')
-  if (!t) return -99
+function selfScore(t) {
   let s = 0
   if (t.length >= 16 && t.length <= 400) s += 1
   if (/[我咱]/.test(t)) s += 1.5
   if (/你/.test(t)) s += 0.8
   if (/[！？…]/.test(t)) s += 0.6
   // 英文字符占比过高：多半是给工具看的旁白，不是说话
-  const ascii = (t.match(/[A-Za-z]/g) || []).length
-  if (ascii / Math.max(1, t.length) > 0.25) s -= 4
-  if (NARRATION.test(t)) s -= 2.5
+  let ascii = 0
+  for (let i = 0; i < t.length && ascii <= t.length / 4; i++) {
+    const code = t.charCodeAt(i)
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) ascii++
+  }
+  if (ascii > t.length / 4) s -= 4
   if (t.length < 12) s -= 3
   // 表格 / 小标题：那是汇报，不是口气
   if (/\|.*\||^#|^>/.test(t)) s -= 2
   const markdown = (t.match(/[|#*`]/g) || []).length
-  if (markdown / Math.max(1, t.length) > 0.05) s -= 1.5
+  if (markdown / t.length > 0.05) s -= 1.5
   return s
 }
 

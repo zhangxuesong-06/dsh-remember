@@ -13,8 +13,11 @@ import { promisify } from 'node:util'
 import { caseSource, closeCaseIndexCache, readCaseRef, runCaseSync, searchCases } from '../dsh-memory/lib/memory-case-index.mjs'
 import { readBlob } from '../tools/mem-artifacts.mjs'
 import { createJournal, sha256 } from '../tools/mem-journal.mjs'
+import { buildPackage } from './tools/build-package.mjs'
 
 const executable = process.argv[2]
+const packaged = process.argv.at(-1) === '--package'
+if (packaged) process.argv.pop()
 const compact = process.argv[3] === '--compact'
 const ollama = process.argv[3] === '--ollama' ? process.argv[4] : null
 const steady = process.argv[3] === '--steady'
@@ -23,7 +26,7 @@ const fullTask = steady || process.argv[ollama ? 5 : 3] === '--full-task'
 const argCount = steady ? 5 : ollama ? (fullTask ? 6 : 5) : compact || fullTask ? 4 : 3
 if (!executable || !path.isAbsolute(executable) || process.argv.length !== argCount
   || (steady && (process.platform !== 'win32' || !Number.isInteger(repetitions) || repetitions < 2 || repetitions > 20))) {
-  console.error('Usage: node agent-memory/probe-opencode-cases.mjs <absolute opencode CLI path> [--compact | --full-task | --ollama <local model> [--full-task] | --steady <2–20, Windows>]')
+  console.error('Usage: node agent-memory/probe-opencode-cases.mjs <absolute opencode CLI path> [--compact | --full-task | --ollama <local model> [--full-task] | --steady <2–20, Windows>] [--package]')
   process.exit(2)
 }
 
@@ -35,7 +38,7 @@ mkdir('project')
 mkdir('ledger')
 const cwd = path.join(root, 'project')
 const ledger = path.join(root, 'ledger')
-const plugin = fileURLToPath(new URL('../plugin/self-memory/', import.meta.url))
+const plugin = packaged ? path.join(root, 'plugin/self-memory') : fileURLToPath(new URL('../plugin/self-memory/', import.meta.url))
 const testName = 'retries share export_id'
 const testPath = 'export.test.mjs'
 const policyPath = 'export-policy.json'
@@ -432,6 +435,7 @@ async function compareTasks() {
 
 let probeFailed = false
 try {
+  if (packaged) buildPackage('opencode', plugin)
   await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
   if (compact) {
     mkdir('project/probe-compact')

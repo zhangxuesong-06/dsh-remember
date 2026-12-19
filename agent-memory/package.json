@@ -16,6 +16,9 @@
   "bin": {
     "agent-memory": "./install.mjs"
   },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
   "scripts": {
     "test": "node test.mjs",
     "test:recall": "node --test recall.test.mjs",

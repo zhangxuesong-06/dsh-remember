@@ -209,7 +209,7 @@ try {
   if (withSuperpowers) buildSuperpowers()
   const memoryPackage = path.join(MARKET_ROOT, 'plugins', 'zcode-memory')
   log(`zcode-memory → ${memoryPackage}`)
-  if (!dry) buildPackage('zcode', memoryPackage)
+  if (!dry) buildPackage('zcode', memoryPackage, { fromRepo: process.argv.includes('--from-repo') })
   const requested = requestedPlugins()
   register(requested)
   install(requested)

@@ -4,20 +4,21 @@ import { quoteFields, rangeField } from './mem-recall.mjs'
 import { caseSource, readCaseRef } from './memory-case-source.mjs'
 import { caseRef, digest, mode, renderCards } from './memory-cards.mjs'
 import { nodeRuntime, runBackground } from './background.mjs'
-import { realpathSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
 const directoryList = /^(?:dir(?: \/[bs]){0,2}|ls(?: -[al]+)?|find \. -maxdepth \d+ -type f(?: *\| *head -\d+)?)$/
 const psList = /^Get-ChildItem(?: -(?:Force|Recurse|File))*(?: *\| *Select-Object(?: -(?:ExpandProperty|First \d+))? (?:(?:Mode|Length|(?:Full)?Name), *)*(?:Mode|Length|(?:Full)?Name))?(?: *\| *Format-Table -AutoSize)?$/i
 const listing = cmd => directoryList.test(cmd) || psList.test(cmd)
 
-export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL('./mem-maintenance.mjs', import.meta.url))) {
+export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL('./mem-maintenance.mjs', import.meta.url)), preloadedCases) {
   const ws = ctx.location?.directory || ''
   const cases = mode()
-  const caseTools = cases === 'off' ? null : await import('./memory-case-hint.mjs')
+  const caseTools = cases === 'off' ? null : preloadedCases || await import('./memory-case-hint.mjs')
   const source = caseTools && caseSource('opencode', core.ROOT, ws, { tailPolicy: caseTools.openCodeTailPolicy })
-  const atProjectRoot = source?.project && !ctx.location?.workspaceID && source.project === realpathSync.native(ws)
+  const atProjectRoot = source?.project && !ctx.location?.workspaceID && source.project === source.testRoot
   const auto = cases === 'auto' && atProjectRoot
+  const methods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
+    ? await import('./memory-method-tools.mjs') : null
   const shellEvents = !!(atProjectRoot && ctx.event?.subscribe)
   const capture = createCapture(core, ws, { caseTools: atProjectRoot ? caseTools : null, shellEvents })
   let timer, worker, syncRequested = false, closed = false
@@ -127,6 +128,10 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
           turn.compactPending = false
         }
       }
+    }
+    if (methods && cases === 'auto' && !s.caseTurn?.delivered) {
+      const guide = methods.methodGuide({ cwd: ws }, 'method.find')
+      if (guide) injectBlock(e, guide, { systemFallback: false })
     }
     const hasMemoryTools = !e.tools || Object.keys(e.tools).some(k =>
       /(^|[._])mem([._]|$)/.test(k) || /^(execute|code|run|tool)$/i.test(k))
@@ -240,7 +245,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
       replayed = true
     } catch (error) { core.diag('重放失败：' + error.message) }
   }
-  await registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections)
+  await registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections, methods)
   core.diag(`plugin v2 载入 · ws=${ws}`)
   return async () => {
     closed = true
@@ -251,11 +256,9 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
   }
 }
 
-async function registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections) {
-  const addMethods = process.env.MEMORY_CASE_SOURCES !== undefined && ws && !ctx.location?.workspaceID
-    ? (await import('./memory-method-tools.mjs')).addOpenCodeMethods : null
+async function registerMemoryTools(ctx, core, ws, source, caseTools, resolveAlias, ensureProjections, methods) {
   await ctx.tool.transform((editor) => {
-    addMethods?.(editor, (_name, input, execute) => JSON.stringify(execute(input, { cwd: ws })))
+    methods?.addOpenCodeMethods(editor, (_name, input, execute) => JSON.stringify(execute(input, { cwd: ws })))
     editor.namespace({ name: 'mem', description: '本地长期记忆：查原话、任务、产物和执行证据' })
     const add = (name, description, properties, required, execute) => editor.add({
       name, description, options: { namespace: 'mem', codemode: true },

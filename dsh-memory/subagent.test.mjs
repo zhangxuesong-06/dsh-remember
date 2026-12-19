@@ -16,6 +16,37 @@ after(() => fs.rmSync(root, { recursive: true, force: true }))
 
 const CWD = 'D:\\ws'
 
+test('历史回填分批落盘，其他实例能在读取后续历史时写入', async () => {
+  const { backfill } = await import('./lib/backfill.mjs')
+  const { Ledger } = await import('./lib/store.mjs')
+  const dir = path.join(root, 'interleaved')
+  const history = new Ledger(dir).open()
+  const live = new Ledger(dir).open()
+  function* events() {
+    for (let seq = 1; seq <= 301; seq++) {
+      if (seq === 300) {
+        assert.equal(fs.existsSync(path.join(dir, '.journal-lock')), false)
+        assert.ok(live.rows().length > 0)
+        live.append({ sid: 'live', who: 'he', text: '实时消息', eventKey: 'live-1' })
+      }
+      yield { type: 'user/message', seq, time: 1000 + seq, data: { content: `历史消息 ${seq}`, source: { kind: 'user' } } }
+    }
+  }
+  try {
+    const result = history.withAppendStream(writer => backfill(history, CWD, {}, null, {
+      sessions: [{ id: 'history', header: {}, events: events() }], skip: new Set(), reconcile: true, writer,
+    }))
+    assert.equal(result.added, 301)
+    const rows = history.rows()
+    assert.equal(rows.length, 302)
+    assert.equal(rows.filter(row => row.text === '实时消息').length, 1)
+    assert.equal(history.verify().status, 'OK')
+  } finally {
+    live.close()
+    history.close()
+  }
+})
+
 test('isSubagent 认深度和 origin', () => {
   assert.equal(isSubagent({ delegationDepth: 1 }), true)
   assert.equal(isSubagent({ origin: 'subagent' }), true)

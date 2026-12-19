@@ -18,13 +18,14 @@ const STOP = new Set([
   '那里', '为什', '么样', '对的', '好的', '嗯嗯', '哈哈',
 ])
 
-export function tokenize(text) {
+export function tokenize(text, accept) {
   const out = []
   if (!text) return out
   const s = String(text).normalize('NFKC').toLowerCase()
+  if (typeof accept === 'function' && !accept(s)) return out
 
-  for (const m of s.matchAll(ASCII_RE)) {
-    const w = normTerm(m[0])
+  for (const word of s.match(ASCII_RE) || []) {
+    const w = normTerm(word)
     if (w.length >= 2 || /\d/.test(w)) out.push(w)
   }
 

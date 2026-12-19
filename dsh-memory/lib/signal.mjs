@@ -67,6 +67,7 @@ export function domainOf(text, workBuddy = false) {
 }
 
 // 一段对话的「分量」：他在说话、我在回话、情绪、承诺、有没有动手
+const SALIENT = new RegExp([...EMOTION_WORDS, ...COMMIT_WORDS, '[!！?？]'].join('|'))
 export function episodeSalience(traces, workBuddy = false) {
   let emo = 0
   let com = 0
@@ -74,6 +75,7 @@ export function episodeSalience(traces, workBuddy = false) {
   for (const t of traces) {
     if (t.who === 'he' || t.who === 'me') {
       n += 1
+      if (!SALIENT.test(t.text)) continue
       emo += emotionScore(t.text, workBuddy) * (t.who === 'he' ? 1.2 : 0.8)
       com += commitScore(t.text)
     }

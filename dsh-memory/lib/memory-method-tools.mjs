@@ -1,4 +1,7 @@
 import { findPublishedMethods, readPublishedMethod } from './memory-method-recall.mjs'
+import { objectToolSchema } from './mem-recall.mjs'
+export { objectToolSchema }
+export { methodGuide } from './memory-method-recall.mjs'
 
 const field = { type: 'string', maxLength: 256 }
 export const methodTools = [
@@ -7,13 +10,6 @@ export const methodTools = [
   { name: 'read', description: '逐字回读已授权方法的证据及出处。',
     properties: { source: field, ref: field }, required: ['source', 'ref'], execute: readPublishedMethod },
 ]
-
-export function objectToolSchema(properties = {}, required, additionalProperties) {
-  const schema = { type: 'object', properties }
-  if (required) schema.required = required
-  if (additionalProperties !== undefined) schema.additionalProperties = additionalProperties
-  return schema
-}
 
 export function addOpenCodeMethods(editor, run) {
   editor.namespace({ name: 'method', description: '已授权的验证方法。' })

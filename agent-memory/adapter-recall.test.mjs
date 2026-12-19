@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { buildPackage } from './tools/build-package.mjs'
 import { createJournal } from '../tools/mem-journal.mjs'
 import { createMethodRecord } from './method-recall.mjs'
@@ -19,6 +20,105 @@ function run(args, env, input) {
   const result = spawnSync(process.execPath, args, { cwd: repo, env, input, encoding: 'utf8', windowsHide: true })
   assert.equal(result.status, 0, result.stderr || result.stdout)
   return result.stdout
+}
+
+test('五端多进程同时写各自账本，独立事件全部落盘，同一来源只记一次', context =>
+  checkConcurrentWriters(context, { shared: false }))
+
+test('五端多进程共写同一账本，来源去重、序号和检查点一致', context =>
+  checkConcurrentWriters(context, { shared: true }))
+
+async function checkConcurrentWriters(context, { shared }) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-concurrent-'))
+  context.after(() => fs.rmSync(base, { recursive: true, force: true }))
+  const entries = {
+    opencode: ['--input-type=module', '-e', `
+      import * as core from './tools/mem-core.mjs'
+      import { createCapture } from './tools/mem-capture.mjs'
+      createCapture(core, process.cwd()).user('session-opencode', process.argv[1], process.argv[1])
+    `],
+    codex: ['codex-memory/hook.mjs'],
+    dsh: ['--input-type=module', '-e', `
+      import { Ledger } from './dsh-memory/lib/store.mjs'
+      const ledger = new Ledger(process.env.DSH_MEMORY_HOME).open()
+      ledger.append({ who: 'he', sid: 'session-dsh', text: process.argv[1], eventKey: process.argv[1] })
+      ledger.close()
+    `],
+    workbuddy: ['workbuddy-memory/bin/mem.mjs', 'hook'],
+    zcode: ['zcode-memory/bin/hook.mjs'],
+  }
+  const execute = promisify(execFile)
+  const slowAppend = 'data:text/javascript,' + encodeURIComponent(`
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    for (const method of ['openSync', 'appendFileSync']) {
+      const original = fs[method]
+      fs[method] = (file, ...args) => {
+        if (String(file).endsWith('stream.jsonl') && (method === 'appendFileSync' || String(args[0]).startsWith('a')))
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
+        return original(file, ...args)
+      }
+    }
+    syncBuiltinESMExports()
+  `)
+  const writers = []
+  const expectedByDir = new Map()
+  for (const [adapter, entry] of Object.entries(entries)) {
+    const dir = path.join(base, shared ? 'shared' : adapter)
+    if (!expectedByDir.has(dir)) {
+      fs.mkdirSync(dir)
+      fs.writeFileSync(path.join(dir, 'config.json'), '{"enabled":true,"exclude":[],"workspaces":[]}')
+      expectedByDir.set(dir, new Set())
+    }
+    const env = { ...process.env, AGENT_MEMORY_HOME: base, OPENCODE_MEM_HOME: dir, CODEX_MEMORY_HOME: dir,
+      DSH_MEMORY_HOME: dir, WORKBUDDY_MEM_HOME: dir, ZCODE_MEM_HOME: dir, MEMORY_CASE_RECALL: 'off',
+      MEMORY_DISABLE_MAINTENANCE: '1', WORKBUDDY_DISABLE_MAINTENANCE: '1', ZCODE_DISABLE_MAINTENANCE: '1' }
+    for (const id of ['shared', 'shared', 'first', 'second']) {
+      const text = `${adapter}-${id}`
+      expectedByDir.get(dir).add(text)
+      const script = entry[0] === '--input-type=module'
+      const args = ['--import', slowAppend, ...entry]
+      if (script) args.push(text)
+      const writer = execute(process.execPath, args, { cwd: repo, env, windowsHide: true })
+      writer.child.stdin.end(script ? undefined : JSON.stringify({ hook_event_name: 'UserPromptSubmit',
+        cwd: dir, session_id: `session-${adapter}`, message_id: id, turn_id: id, turnId: id, prompt: text }))
+      writers.push(writer)
+    }
+  }
+  for (const result of await Promise.allSettled(writers)) if (result.status === 'rejected') throw result.reason
+  for (const [dir, expected] of expectedByDir) {
+    const journal = createJournal(dir)
+    const rows = journal.rows('stream.jsonl')
+    const prompts = rows.filter(row => row.type !== 'session/title')
+    assert.deepEqual(prompts.map(row => row.text).sort(), [...expected].sort())
+    const numbered = prompts.filter(row => ['session-opencode', 'session-codex'].includes(row.sid))
+    assert.deepEqual(numbered.map(row => row.seq), numbered.map((row, index) => index + 1))
+    assert.equal(new Set(rows.map(row => row.eventKey)).size, rows.length, dir)
+    assert.equal(journal.verify().status, 'OK', dir)
+    const checkpoint = JSON.parse(fs.readFileSync(path.join(dir, 'integrity.json'), 'utf8'))
+    assert.equal(checkpoint.files['stream.jsonl'].records, rows.length, dir)
+    assert.deepEqual(fs.readdirSync(dir).filter(name => name.startsWith('.journal-lock')), [])
+  }
+}
+
+for (const [adapter, entry] of [['workbuddy', ['workbuddy-memory/bin/mem.mjs', 'hook']], ['zcode', ['zcode-memory/bin/hook.mjs']]]) {
+  test(`${adapter} 独立钩子不拼接残行，完成上一行后同一事件可以重试`, t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hook-tail-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const env = { ...process.env, WORKBUDDY_MEM_HOME: dir, ZCODE_MEM_HOME: dir, MEMORY_CASE_RECALL: 'off',
+      WORKBUDDY_DISABLE_MAINTENANCE: '1', ZCODE_DISABLE_MAINTENANCE: '1' }
+    fs.writeFileSync(path.join(dir, 'config.json'), '{"enabled":true,"exclude":[],"workspaces":[]}')
+    const file = path.join(dir, 'stream.jsonl')
+    const part = '{"text":"未写完'
+    const input = JSON.stringify({ hook_event_name: 'UserPromptSubmit', cwd: dir, session_id: 's', message_id: 'm', turnId: '1', prompt: query })
+    fs.writeFileSync(file, part)
+    run(entry, env, input)
+    assert.equal(fs.readFileSync(file, 'utf8'), part)
+    fs.appendFileSync(file, '"}\n')
+    run(entry, env, input)
+    const rows = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse)
+    assert.deepEqual(rows.filter(row => row.type === 'user/message').map(row => row.text), [query])
+  })
 }
 
 function exercise(recall, wholeRecall, read, primaryRef) {

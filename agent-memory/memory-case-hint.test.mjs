@@ -119,6 +119,20 @@ test('OpenCode Read 从同项目的文件 URI 和正文提取测试线索', t =>
   assert.deepEqual(cue(local, { tool: 'grep' }), [])
   assert.deepEqual(cue(pathToFileURL(outside).href), [])
   assert.deepEqual(cue('not a file URL'), [])
+  // OpenCode 2.5 returns a text slice. The filesystem path remains on the call.
+  const fromText = (path, extra = {}, result = {}, status = 'completed') => testCue({
+    tool: 'read', status, input: { path, ...extra }, result: {
+      output: { type: 'text', offset: 1, content }, metadata: { truncated: false }, ...result,
+    },
+  }, project)
+  assert.deepEqual(fromText(file), cue(local))
+  assert.deepEqual(fromText(inside), cue(local))
+  assert.deepEqual(fromText(outside), [])
+  assert.deepEqual(fromText(file, { workdir: root }), [])
+  assert.deepEqual(fromText(file, {}, { metadata: { truncated: true } }), [])
+  assert.deepEqual(fromText(file, {}, {}, 'failed'), [])
+  assert.deepEqual(fromText(undefined, {}, { content: 'Read file ' + file + '\n' + content }), [])
+  assert.deepEqual(fromText(file, {}, { output: { type: 'file', uri: pathToFileURL(outside).href, content } }), [])
 })
 
 test('历史文本转义且预算包含资料边界', () => {

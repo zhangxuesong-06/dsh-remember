@@ -96,6 +96,11 @@ export function mapRow(source, row, stream, offset, hash, bytes) {
   const ref = { scope: scopeAt(source, project, stream, offset + bytes), stream, id,
     field: 'text', coverage: row.coverage === 'sample' || row.completion === 'preview' ? 'sample' : 'full', hash, offset, bytes }
   const event = { project, sid, turn: turn == null ? null : String(turn), id, ref, ts: Number(row.ts) || 0 }
+  if (type === 'test/observation' && ['workbuddy', 'zcode', 'codex'].includes(source.adapter) && row.status === 'completed'
+    && row.caseTest && row.evidence?.sha256 && !row.error) {
+    Object.assign(ref, { field: 'blob', sha256: row.evidence.sha256 })
+    return { ...event, kind: 'test', data: row.caseTest }
+  }
   if (stream === 'tools' || type === 'tool/call' || type === 'tool/result') {
     const phase = row.phase || row.status
     const kind = phase === 'call' || type === 'tool/call' ? 'call' : 'result'

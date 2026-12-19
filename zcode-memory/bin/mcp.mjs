@@ -3,30 +3,25 @@
 // 为什么检索不放在钩子里：钩子一次一进程，每次都要把整条流重新建索引；
 // 这里常驻一个进程，每次调用前只按字节偏移把新追加的行读进来（syncTail）。
 import { createInterface } from 'node:readline'
-import { writeSync } from 'node:fs'
+import { fstatSync, writeSync } from 'node:fs'
 import { HOME, loadCfg, inScope, wsNameOf, wsOf } from '../lib/config.mjs'
-import { Ledger } from '../lib/store.mjs'
-import { recallBlock, ledgerQuotes, traceBlock } from '../lib/assemble.mjs'
-import { quoteFields, rangeField, serializeRange } from '../lib/mem-recall.mjs'
-import { mark } from '../lib/journal.mjs'
-import { readBlob } from '../lib/evidence.mjs'
-import { caseSource } from '../lib/memory-case-index.mjs'
-import { caseRead, refreshCaseResult } from '../lib/memory-case-tools.mjs'
-import { methodTools, objectToolSchema } from '../lib/memory-method-tools.mjs'
+import { objectToolSchema, quoteFields, rangeField, serializeRange } from '../lib/mem-recall.mjs'
 
 const VERSION = '0.1.0'
 const PROTOCOL = '2024-11-05'
 
 let ledger = null
-const cwd = () => process.env.ZCODE_PROJECT_DIR || process.cwd()
-const currentCaseSource = () => caseSource('zcode', HOME, cwd())
-const methods = new Map(process.env.MEMORY_CASE_SOURCES === undefined ? [] : methodTools.map(tool => ['memory_method_' + tool.name, tool]))
-function db() {
-  if (!ledger) ledger = new Ledger(HOME).open()
-  else ledger.syncTail()
-  return ledger
+let readers
+function loadReaders() {
+  readers ??= Promise.all([
+    import('../lib/store.mjs'), import('../lib/assemble.mjs'), import('../lib/journal.mjs'), import('../lib/evidence.mjs'),
+  ])
+  return readers
 }
 
+const cwd = () => process.env.ZCODE_PROJECT_DIR || process.cwd()
+const methodTools = process.env.MEMORY_CASE_SOURCES === undefined ? [] : (await import('../lib/memory-method-tools.mjs')).methodTools
+const methods = new Map(methodTools.map(tool => ['memory_method_' + tool.name, tool]))
 function toolSchema({ name, description, properties, required, additionalProperties }) {
   return { name, description, inputSchema: objectToolSchema(properties, required, additionalProperties) }
 }
@@ -86,13 +81,31 @@ function text(value, isError = false) {
 }
 
 async function callTool(name, args = {}) {
+  // Keep initialization and tool discovery free of the ledger and rendering
+  // modules. Check authorization after loading, immediately before use.
+  const method = methods.get(name)
+  const query = name === 'recall' || name === 'trace' ? String(args.query || '').trim() : ''
+  const caseQuery = name === 'recall' && query && args.cases === true
+  const caseReadback = name === 'memory_read' && typeof args.id === 'string' && /^(?:case:|[a-f0-9]{32}:[st]:)/.test(args.id)
+  const cases = caseQuery || caseReadback ? await import('../lib/memory-case-tools.mjs') : null
+  const modules = method || cases ? null : await loadReaders()
   const cfg = loadCfg()
   if (!cfg.enabled || !inScope(cfg, cwd())) return text(JSON.stringify({ state: 'denied' }))
-  const method = methods.get(name)
   if (method) return text(JSON.stringify(method.execute(args, { cwd: cwd() })))
+  if (cases) {
+    const source = cases.caseSource('zcode', HOME, cwd())
+    if (caseQuery) return text(await cases.refreshCaseResult(source, query))
+    const ref = args.id.startsWith('case:') ? args.id : 'case:' + args.id
+    return text(cases.caseRead(source, ref, args.range))
+  }
+
+  const [{ Ledger }, { recallBlock, ledgerQuotes, traceBlock }, { mark }, { readBlob }] = modules
+  function db() {
+    if (!ledger) ledger = new Ledger(HOME).open()
+    else ledger.syncTail()
+    return ledger
+  }
   if (name === 'recall') {
-    const query = String(args.query || '').trim()
-    if (query && args.cases === true) return text(await refreshCaseResult(currentCaseSource(), query))
     if (!query && args.episode === undefined) return text('recall 需要 query 或 episode。', true)
     if (query && !Number.isInteger(args.episode) && !args.full && (args.passage || args.compact)) {
       return text(ledgerQuotes(db(), query, { passages: args.passage, recency: cfg.recency }))
@@ -106,7 +119,6 @@ async function callTool(name, args = {}) {
     return text(out || '没找到。换个你当时会用的词再试，或者用 trace 核对原话。')
   }
   if (name === 'trace') {
-    const query = String(args.query || '').trim()
     if (!query) return text('trace 需要 query。', true)
     const out = traceBlock(db(), query, { maxExamples: Number(args.max) || 3 })
     return text(out || '库里没有这句话。')
@@ -131,10 +143,6 @@ async function callTool(name, args = {}) {
     return text(lines.join('\n'))
   }
   if (name === 'memory_read') {
-    if (typeof args.id === 'string' && /^(?:case:|[a-f0-9]{32}:[st]:)/.test(args.id)) {
-      const ref = args.id.startsWith('case:') ? args.id : 'case:' + args.id
-      return text(caseRead(currentCaseSource(), ref, args.range))
-    }
     const id = String(args.id || '').trim()
     if (/^\d+$/.test(id)) {
       const rec = db().fullRecord(Number(id))
@@ -149,7 +157,10 @@ async function callTool(name, args = {}) {
   return text('未知工具：' + name, true)
 }
 
+let fresh = true
 async function handle(msg) {
+  const first = fresh
+  fresh = false
   const { id, method, params } = msg || {}
   const reply = (result) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')
   const fail = (code, message) => writeSync(1, JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }) + '\n')
@@ -175,7 +186,16 @@ async function handle(msg) {
     }
     if (method === 'resources/list') return reply({ resources: [] })
     if (method === 'prompts/list') return reply({ prompts: [] })
-    return fail(-32601, 'Method not found: ' + method)
+    // Windows ZCode 在独立进程探测，stderr 指向 NUL。正式连接和其他客户端继续服务。
+    let probe = false
+    if (first && method === 'server/discover' && id === 'server-discover-probe-1' &&
+        process.platform === 'win32' && process.env.ZCODE_PLUGIN_ROOT &&
+        params?._meta?.['io.modelcontextprotocol/clientInfo']?.name === 'zcode' &&
+        params._meta['io.modelcontextprotocol/protocolVersion'] === '2026-07-28') {
+      try { probe = !process.stderr.isTTY && fstatSync(2).isCharacterDevice() } catch {}
+    }
+    fail(-32601, 'Method not found: ' + method)
+    if (probe) process.exit(0) // fail 已用 writeSync 完成回复
   } catch (e) {
     return fail(-32603, String(e && e.message))
   }

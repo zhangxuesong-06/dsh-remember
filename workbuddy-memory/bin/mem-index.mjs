@@ -20,14 +20,8 @@ export function indexExists(root) {
 }
 
 export function indexFresh(root, maxAge) {
-  if (!indexExists(root)) return false
-  const db = open(root, true)
-  if (!db) return false
-  try {
-    db.exec('BEGIN')
-    return matchesStream(db, root)
-      && Date.now() - Number(db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()?.value) < maxAge
-  } catch { return false } finally { db.close() }
+  return indexTransaction(root, null, 'read', db => matchesStream(db, root)
+    && Date.now() - Number(db.prepare("SELECT value FROM meta WHERE key='builtAt'").get()?.value) < maxAge) ?? false
 }
 
 function matchesStream(db, root) {
@@ -35,14 +29,19 @@ function matchesStream(db, root) {
   return Number(row?.value || -1) === fs.statSync(path.join(root, 'stream.jsonl')).size
 }
 
-function open(root, readOnly = false) {
+function open(root, purpose) {
   const Database = databaseClass()
   if (!Database) return null
   let db
   try {
-    db = new Database(INDEX(root), { readOnly })
+    db = new Database(INDEX(root), { readOnly: purpose === 'read' })
+    // A busy derived index can be rebuilt after Stop. Never wait for a
+    // background writer or run schema migrations in a synchronous hook.
+    if (purpose !== 'build') {
+      db.exec('PRAGMA busy_timeout=0')
+      return db
+    }
     db.exec('PRAGMA busy_timeout=3000')
-    if (readOnly) return db
     db.exec('PRAGMA journal_mode=WAL')
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -50,7 +49,6 @@ function open(root, readOnly = false) {
         id INTEGER PRIMARY KEY, ts INTEGER, who TEXT, ws TEXT, sid TEXT,
         type TEXT, tool TEXT, episode_id INTEGER, text TEXT
       );
-      CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(tokens, content='');
       CREATE TABLE IF NOT EXISTS episodes (
         id INTEGER PRIMARY KEY, from_line INTEGER, to_line INTEGER,
         start_ts INTEGER, end_ts INTEGER, turns INTEGER, chars INTEGER,
@@ -90,7 +88,7 @@ function episodeWriter(db) {
 
 export function buildIndex(root, store, tokenize) {
   if (!databaseClass()) return { ok: false, reason: 'node:sqlite unavailable' }
-  const db = open(root)
+  const db = open(root, 'build')
   if (!db) return { ok: false, reason: 'index open failed' }
   try {
     db.exec('BEGIN')
@@ -130,27 +128,49 @@ function appendSpeech(db, id) {
     .run(episodeId, extend ? last.to_line + 1 : id, id)
 }
 
-export function appendIndex(root, row, tokenize, line = JSON.stringify(row) + '\n') {
-  if (!indexExists(root)) return false
-  if (fs.existsSync(path.join(root, '.index-building'))) return false
-  const db = open(root)
-  if (!db) return false
+export function openPromptIndex(root) {
+  return indexExists(root) ? open(root, 'append') : null
+}
+
+// Share the connection, never the transaction. End the read snapshot before
+// writing the ledger and release the write lock even when the index is stale.
+function indexTransaction(root, connection, purpose, query) {
+  const write = purpose === 'append'
+  const fallback = write ? false : null
+  if (!indexExists(root)) return fallback
+  const db = connection ?? open(root, purpose)
+  if (!db) return fallback
+  let active = false
   try {
-    db.exec('BEGIN IMMEDIATE')
+    db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN')
+    active = true
+    const result = query(db)
+    db.exec(result ? 'COMMIT' : 'ROLLBACK')
+    return result
+  } catch {
+    if (active) try { db.exec('ROLLBACK') } catch {}
+    return fallback
+  } finally {
+    if (!connection) db.close()
+  }
+}
+
+export function appendIndex(root, row, tokenize, line = JSON.stringify(row) + '\n', connection) {
+  if (fs.existsSync(path.join(root, '.index-building'))) return false
+  return indexTransaction(root, connection, 'append', db => {
     const get = db.prepare('SELECT value FROM meta WHERE key=?')
     if (get.get('segments')?.value !== '2') return false
     const lines = Number(get.get('lines')?.value || 0)
     const beforeBytes = Number(get.get('bytes')?.value || 0)
-    const size = (() => { try { return fs.statSync(path.join(root, 'stream.jsonl')).size } catch { return 0 } })()
+    const size = fs.statSync(path.join(root, 'stream.jsonl')).size
     const lineBytes = Buffer.byteLength(line)
     // 索引和流必须只差这一行；多行/少行说明索引已过期，交给重建，不在这里猜。
     if (size - beforeBytes !== lineBytes) return false
     documentWriter(db, tokenize)(lines, row, null)
     if (row.who === 'he' || row.who === 'me') appendSpeech(db, lines)
     writeMeta(db, { lines: lines + 1, bytes: size })
-    db.exec('COMMIT')
     return true
-  } catch { return false } finally { db.close() }
+  })
 }
 
 function ftsQuery(cue, tokenize) {
@@ -167,12 +187,8 @@ function episode(row) {
   }
 }
 
-export function promptIndex(root, cue, tokenize, sid, arrivalLimit) {
-  if (!indexExists(root)) return null
-  const db = open(root, true)
-  if (!db) return null
-  try {
-    db.exec('BEGIN')
+export function promptIndex(root, cue, tokenize, sid, arrivalLimit, connection) {
+  return indexTransaction(root, connection, 'read', db => {
     if (!matchesStream(db, root)) return null
     const opening = sid && !db.prepare("SELECT 1 FROM docs WHERE sid=? AND who='he' LIMIT 1").get(sid)
     const recent = db.prepare('SELECT * FROM episodes ORDER BY end_ts DESC, id LIMIT ?')
@@ -187,10 +203,9 @@ export function promptIndex(root, cue, tokenize, sid, arrivalLimit) {
       : []
     let arrival = null
     if (opening) {
-      const says = db.prepare("SELECT COUNT(*) AS n FROM docs WHERE who IN ('he','me')").get().n
-      const span = db.prepare('SELECT COUNT(*) AS n, MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get()
-      arrival = { episodes: recent, says, episodeCount: span.n, firstTs: span.first, lastTs: span.last }
+      const span = db.prepare('SELECT COUNT(*) AS n, SUM(turns) AS says, MIN(start_ts) AS first, MAX(end_ts) AS last FROM episodes').get()
+      arrival = { episodes: recent, says: span.says || 0, episodeCount: span.n, firstTs: span.first, lastTs: span.last }
     }
     return { rows, episodes, recent: recent.slice(0, 2), arrival }
-  } catch { return null } finally { db.close() }
+  })
 }

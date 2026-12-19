@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { artifactPaths as collectPaths, putBlob, sha256 } from './artifact-files.mjs'
-import { checkedAppend, checkRecordHashes, checkpointEntry, inspectJournal, readCheckpoint, reportIntegrity, scanJournal, withOwnerLock, writeCheckpoint } from './mem-journal-files.mjs'
+import { checkedAppend, checkRecordHashes, checkpointEntry, inspectJournal, readCheckpoint, reportIntegrity, scanJournal, withJournalLock, withOwnerLock, writeCheckpoint } from './mem-journal-files.mjs'
 export { putBlob, readBlob, sha256, snapshot, verifyBlobs } from './artifact-files.mjs'
 
 export const atomicWrite = (file, value) => writeCheckpoint(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2))
@@ -88,21 +88,29 @@ export function createPendingStore(root, file, writeText, onError, { legacy = fa
 
 export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], { acceptEmpty = true } = {}) {
   const checkpoint = path.join(root, 'integrity.json')
+  let writing = false
+  function locked(run) {
+    if (writing) return run()
+    return withJournalLock(root, () => {
+      writing = true
+      try { return run() } finally { writing = false }
+    })
+  }
   const read = () => readCheckpoint(checkpoint)
   const inspect = (name, saved) => inspectJournal(path.join(root, name), saved)
   const verify = () => reportIntegrity(names, read, inspect)
   const accept = (state, name, record = false, line) => {
     const previous = state.files[name]
-    if (typeof line === 'string' && /^[^\n]+\n$/.test(line)) {
+    if (typeof line === 'string' && line.endsWith('\n') && !/(?:^|\n)\s*\n/.test(line)) {
       const digest = checkedAppend(path.join(root, name), previous, { line })
       if (digest) {
-        const row = JSON.parse(line)
-        if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error(`Invalid record in ${name}`)
+        const rows = line.slice(0, -1).split('\n').map(JSON.parse)
+        if (rows.some(row => !row || typeof row !== 'object' || Array.isArray(row))) throw new Error(`Invalid record in ${name}`)
         const problems = []
-        checkRecordHashes([row], problems)
+        checkRecordHashes(rows, problems)
         if (problems.length) throw new Error(`Integrity failure in ${name}: ${problems[0].reason}`)
         state.files[name] = checkpointEntry(previous, previous.bytes + Buffer.byteLength(line),
-          digest.digest('hex'), previous.records + 1, { textChecked: true })
+          digest.digest('hex'), previous.records + rows.length, { textChecked: true })
         return
       }
     }
@@ -115,20 +123,20 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
       state.files[name] = checkpointEntry(previous, data.bytes.length, sha256(data.bytes), data.rows.length, { textChecked: true })
     }
   }
-  const sync = () => {
+  const sync = () => locked(() => {
     const state = read()
     for (const name of names) accept(state, name)
     atomicWrite(checkpoint, state)
     return verify()
-  }
+  })
   // 每次追加后调用：把当前字节接纳为新基线。失败时不吞掉——调用方记日志。
-  const record = (name, appendedLine) => {
+  const record = (name, appendedLine) => locked(() => {
     if (!names.includes(name)) throw new Error('Unknown integrity file')
     const state = read()
     accept(state, name, true, appendedLine)
     atomicWrite(checkpoint, state)
-  }
-  return { root, names, verify, sync, record }
+  })
+  return { root, names, verify, sync, record, locked }
 }
 
 export function artifactPaths(tool, input, directory, extended = false) {

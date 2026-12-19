@@ -16,8 +16,8 @@ export function putPending(sid, callId, value) {
   return store.put(pendingKey(sid, callId), value)
 }
 
-export function takePending(sid, callId) {
+export function takePending(sid, callId, expected) {
   const key = pendingKey(sid, callId)
-  const entry = store.get(key)
+  const entry = expected ?? store.get(key)
   return entry && store.take(key, entry)
 }

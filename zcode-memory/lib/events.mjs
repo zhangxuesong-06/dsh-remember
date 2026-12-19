@@ -8,6 +8,7 @@ import { clipToolText as clip, stringifyToolPayload as stringify, toolCallKey, t
 import { artifactRecords, snapshotVersions } from './artifact-files.mjs'
 import { putPending, takePending } from './pending.mjs'
 import { isAbsolute } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { beginTest, finishTest } from './memory-regression.mjs'
 
 const pick = (p, ...names) => {
@@ -110,6 +111,15 @@ export function preToolRecords(f, cfg) {
     `tool:${f.sid || ''}:${callId}:call`, { type: 'hook.pre_tool', callId }, evidence)]
 }
 
+function bashResponse(f) {
+  const r = f.response
+  if (f.tool !== 'Bash' || !r || (r.stdoutTruncated === undefined && r.stderrTruncated === undefined)) return r
+  if (r.status !== 'completed' || r.exitCode !== 0 || r.interrupted !== false || r.timedOut !== false
+    || r.cancelled !== false || r.stdoutTruncated !== false || r.stderrTruncated !== false || r.truncated
+    || r.stderr !== '' || r.stderrBytes !== 0 || typeof r.stdout !== 'string' || Buffer.byteLength(r.stdout) !== r.stdoutBytes) return
+  return { ...r, truncated: false }
+}
+
 export function postToolRecords(f, cfg) {
   if (!f.tool) return []
   const callId = toolCallKey(f.tool, f.input, f.callId)
@@ -125,7 +135,8 @@ export function postToolRecords(f, cfg) {
   const evidence = body && tryPutEvidence(HOME, body)
 
   const files = snapshotVersions(HOME, paths, before, { positional: true, maxBytes: cfg.maxBlobBytes })
-  const test = evidence && !f.isInterrupt && !f.error && finishTest(pending?.test, { ...f, cwd: f.hookCwd })
+  const test = pending?.test && evidence && !f.isInterrupt && !f.error &&
+    finishTest(pending.test, { ...f, cwd: f.hookCwd, response: bashResponse(f) })
 
   const text = body.length > 400 ? `我处理了 ${f.tool}：结果已存为证据` : `我处理了 ${f.tool}：${clip(body, 400)}`
   const records = [toolRecord(f, 'tool/result', text, callId, `tool:${f.sid || ''}:${callId}:result`,
@@ -137,14 +148,24 @@ export function postToolRecords(f, cfg) {
   return records
 }
 
+export const testKey = (f, callId) => 'test:' + sha256(JSON.stringify([f.sid, f.turn, callId]))
+
 export function failToolRecords(f) {
   if (!f.tool) return []
   const callId = toolCallKey(f.tool, f.input, f.callId)
   // 把 pending 收掉：失败不会产生产物，但文件可能已经被半写。
-  takePending(f.sid, callId)
+  const pending = takePending(f.sid, callId)
   const detail = [f.error, f.errorDetails ? stringify(f.errorDetails) : ''].filter(Boolean).join('\n')
   const text = `Error: ${clip(detail || '工具调用失败', 400)}${f.isInterrupt ? '（被中断）' : ''}`
   const evidence = detail && tryPutEvidence(HOME, detail)
+  // The host commits its structured exit and truncation fields after this hook.
+  // Bind the failure receipt to the test version at both ends of the command.
+  if (pending?.test && evidence && f.tool === 'Bash' && !f.isInterrupt && f.errorDetails?.type === 'tool_execution_failed'
+    && f.errorDetails.message === f.error && /^Exit code 1\nTAP version 13\n/.test(f.error)
+    && isDeepStrictEqual(pending.test, beginTest({ ...f, cwd: f.hookCwd }))) {
+    const key = testKey(f, callId)
+    putPending(f.sid, key, { key, sid: f.sid, callId, test: pending.test, evidence, observedAt: f.ts })
+  }
   return [toolRecord(f, 'tool/result', text, callId, `tool:${f.sid || ''}:${callId}:result`,
     { type: 'hook.post_tool_failure', callId }, evidence, { status: 'error' })]
 }

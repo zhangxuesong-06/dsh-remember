@@ -3,29 +3,30 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { checkedAppend, checkpointEntry, inspectJournal, readCheckpoint as readJournalCheckpoint, scanJournal, sha256, withOwnerLock, writeCheckpoint, writeDurably } from './mem-journal-files.mjs'
+import { checkedAppend, checkpointEntry, inspectJournal, readCheckpoint as readJournalCheckpoint, scanJournal, sha256, stamp, withJournalLock, writeCheckpoint, writeDurably } from './mem-journal-files.mjs'
 
-export { sha256 }
-export function stamp(stat) {
-  return { identity: `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`, mtime: stat.mtimeMs, ctime: stat.ctimeMs }
-}
+export { sha256, stamp }
 export const FILES = ['stream.jsonl', 'tools.jsonl', 'episodes.jsonl', 'marks.jsonl']
 
 export const scanFile = file => scanJournal(file, true)
 const appendSeal = ({ sha256: hash, records, maxSeq }) => sha256(JSON.stringify([hash, records, maxSeq]))
+export const maxSequence = rows => rows.reduce((max, row) => Math.max(max, Number(row.seq) || 0), 0)
 
-export function openJournal(root) {
+export function checkedCheckpoint(previous, bytes, hash, records, metadata) {
+  const next = checkpointEntry(previous, bytes, hash, records, { ...metadata, textChecked: true })
+  next.appendSeal = appendSeal(next)
+  return next
+}
+
+export function openJournal(root, onAppend) {
   const checkpoint = path.join(root, 'integrity.json')
   const readCheckpoint = () => readJournalCheckpoint(checkpoint)
   const atomicWrite = (file, value) => writeCheckpoint(file, JSON.stringify(value, null, 2))
-  const locked = (fn, timeout = 8000) => withOwnerLock(root, '.journal-lock', {
-    timeout, interval: 10, cleanup: 'owner',
-    busy: 'Memory journal is busy; use unlock only after its writer has stopped',
-  }, fn)
+  const locked = (fn, timeout) => withJournalLock(root, fn, timeout)
   // Extend the digest already computed for the validated prefix when appending.
   const inspect = (name, saved, forAppend = false) =>
     inspectJournal(path.join(root, name), saved, { includePartialLine: true, forAppend })
-  function writeChecked(name, prepare, shortcut) {
+  function writeChecked(name, prepare, shortcut, lockTimeout) {
     if (!FILES.includes(name)) throw new Error('Unknown journal')
     locked(() => {
       const state = readCheckpoint()
@@ -53,7 +54,7 @@ export function openJournal(root) {
       prepare(history, (value, dedupeKey) => {
         const row = { ...value, id: value.id || randomUUID(), ts: value.ts ?? Date.now() }
         if (name === 'stream.jsonl') {
-          seq ??= history.reduce((max, r) => Math.max(max, Number(r.seq) || 0), 0)
+          seq ??= maxSequence(history)
           row.seq = ++seq
         }
         if (dedupeKey) row.eventKey = dedupeKey
@@ -70,23 +71,24 @@ export function openJournal(root) {
       }
       const stat = writeDurably(file, tail, 'a', true)
       const hash = digest.update(tail).digest('hex')
-      const next = checkpointEntry(state.files[name], size + tail.length, hash, records + rows.length, {
+      state.files[name] = checkedCheckpoint(state.files[name], size + tail.length, hash, records + rows.length, {
         ...(name === 'tools.jsonl' ? { previousSha256: state.files[name].sha256 } : {}),
-        ...stamp(stat), textChecked: true, maxSeq: seq,
+        ...stamp(stat), maxSeq: seq,
       })
-      next.appendSeal = appendSeal(next)
-      state.files[name] = next
       atomicWrite(checkpoint, state)
-    })
+      onAppend?.(name, old, state.files[name], tail, stat)
+    }, lockTimeout)
   }
-  function append(name, value, { dedupeKey = null, beforeAppend } = {}) {
+  // A scoped callback only needs prior rows when its exact string key could
+  // occur in the verified prefix. Unscoped callbacks always see all rows.
+  function append(name, value, { dedupeKey = null, beforeAppend, historyKey, lockTimeout } = {}) {
     let saved
     writeChecked(name, (rows, add) => {
       if (dedupeKey) saved = rows.find(row => row.eventKey === dedupeKey)
       if (saved) return
       beforeAppend?.(rows)
       saved = add(value, dedupeKey)
-    }, beforeAppend ? undefined : { dedupeKey })
+    }, beforeAppend && !historyKey ? undefined : { dedupeKey, historyKey }, lockTimeout)
     return saved
   }
   return { root, checkpoint, readCheckpoint, atomicWrite, locked, inspect, append, writeChecked,

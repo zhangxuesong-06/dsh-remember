@@ -12,33 +12,45 @@ export const episodeLimits = {
 export function segmentEpisodes(docs, {
   from = 0, meetingGapMs = episodeLimits.meetingGapMs, minTurnsPerEpisode = episodeLimits.minTurnsPerEpisode,
   maxTurnsPerEpisode = episodeLimits.maxTurnsPerEpisode, maxCharsPerEpisode = episodeLimits.maxCharsPerEpisode,
-  splitWorkspace = false, includeWorkspace = false,
+  splitWorkspace = false, includeWorkspace = false, reopening = false,
 }) {
   const segments = []
   let current = null
   let prevTs = 0
+  let prevUserText
   let prevUserToks = null
-  for (let i = from; i < docs.length; i++) {
+  for (let i = reopening ? 0 : from; i < docs.length; i++) {
     const doc = docs[i]
     if (!doc || (doc.who !== 'he' && doc.who !== 'me')) continue
 
+    const isUser = doc.who === 'he'
     const newMeeting = prevTs > 0 && doc.ts - prevTs > meetingGapMs
+    // 回补可能倒序。已封段只恢复最高时间戳和上一次用户发言。
+    prevTs = Math.max(prevTs, doc.ts)
+    if (i < from) {
+      if (isUser && doc.text.length >= 2) prevUserText = doc.text
+      continue
+    }
     const newSession = current?.sid && doc.sid && current.sid !== doc.sid
     const newWorkspace = splitWorkspace && current?.ws && doc.ws && current.ws !== doc.ws
-    const isUser = doc.who === 'he'
-    const tokens = isUser && doc.text.length >= 2 ? new Set(tokenize(doc.text)) : null
-    let drift = false
-    if (tokens && doc.text.length >= 8 && prevUserToks && current?.turns >= minTurnsPerEpisode) {
-      let overlap = 0
-      for (const token of tokens) if (prevUserToks.has(token)) overlap++
-      drift = overlap / Math.max(1, Math.min(tokens.size, prevUserToks.size)) < 0.05
-    }
-    if (tokens) prevUserToks = tokens
-
-    if (!current || newSession || newWorkspace || newMeeting || drift
+    let split = !current || newSession || newWorkspace || newMeeting
       || (isUser && current.turns >= 3 && isClosing(doc.text))
       || (isUser && current.turns >= minTurnsPerEpisode && isTransition(doc.text))
-      || current.turns >= maxTurnsPerEpisode || current.chars + doc.text.length > maxCharsPerEpisode) {
+      || current.turns >= maxTurnsPerEpisode || current.chars + doc.text.length > maxCharsPerEpisode
+    // Only compare vocabulary when topic drift could change the boundary.
+    if (isUser && doc.text.length >= 2) {
+      let tokens
+      if (!split && doc.text.length >= 8 && prevUserText && current.turns >= minTurnsPerEpisode) {
+        prevUserToks ??= new Set(tokenize(prevUserText))
+        tokens = new Set(tokenize(doc.text))
+        let overlap = 0
+        for (const token of tokens) if (prevUserToks.has(token)) overlap++
+        split = overlap / Math.max(1, Math.min(tokens.size, prevUserToks.size)) < 0.05
+      }
+      prevUserText = doc.text
+      prevUserToks = tokens
+    }
+    if (split) {
       current = { from: i, to: i, startTs: doc.ts, endTs: doc.ts, turns: 0, chars: 0, sid: doc.sid || null }
       if (includeWorkspace) current.ws = doc.ws || null
       if (splitWorkspace) current.wsName = doc.wsName || null
@@ -54,8 +66,6 @@ export function segmentEpisodes(docs, {
     current.endTs = doc.ts
     current.turns++
     current.chars += doc.text.length
-    // 回补旧记录可能让时间戳倒序，继续以最大时间戳判定间隔。
-    prevTs = Math.max(prevTs, doc.ts)
   }
   return segments
 }

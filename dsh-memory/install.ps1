@@ -5,7 +5,8 @@
   # profile 由 pnpm 管理时，用来把 dsh-memory 登记成 profile 的本地依赖。
   # 留空则依次尝试 DSH_PNPM_ENTRY、DSH 自带的 pnpm、PATH 里的 pnpm。
   [string]$PnpmEntry = '',
-  [switch]$DryRun
+  [switch]$DryRun,
+  [switch]$FromRepo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -65,7 +66,8 @@ Write-Host "已备份 profile -> $backup"
 
 # 2) 按 package.json 的发布清单组装插件
 $build = Join-Path $src '..\agent-memory\tools\build-package.mjs'
-node $build dsh $dest
+if ($FromRepo) { node $build dsh $dest --from-repo }
+else { node $build dsh $dest }
 if ($LASTEXITCODE -ne 0) { throw "打包失败（node exit $LASTEXITCODE）" }
 Write-Host "插件已复制。"
 

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { Ledger } from './lib/store.mjs'
 import { eventToRecords } from './lib/capture.mjs'
 import { readBlob } from './lib/evidence.mjs'
-import { search } from './lib/retrieve.mjs'
+import { priming, search } from './lib/retrieve.mjs'
 
 const base = process.platform === 'win32' ? path.join(process.env.LOCALAPPDATA, 'Temp/opencode') : os.tmpdir()
 fs.mkdirSync(base, { recursive: true })
@@ -20,6 +20,77 @@ const check = (name, cond, extra = '') => {
 const fresh = () => new Ledger(path.join(root, 'case-' + (++n))).open()
 
 try {
+  // The Windows host publishes the exit code on the job, not the message.
+  {
+    const previous = process.env.MEMORY_CASE_RECALL
+    process.env.MEMORY_CASE_RECALL = 'manual'
+    const cwd = fs.realpathSync.native(root)
+    const command = 'node --test --test-isolation=none --test-reporter=tap check.test.mjs'
+    const file = path.join(cwd, 'check.test.mjs')
+    const tap = "TAP version 13\nnot ok 1 - verify job\n  code: 'ERR_ASSERTION'\n1..1\n# tests 1\n# pass 0\n# fail 1\n# skipped 0\n# todo 0\n"
+    function capture(change) {
+      fs.writeFileSync(file, 'original')
+      const job = { id: 'j', owner: 's', kind: 'pwsh', label: command, status: 'completed',
+        detail: 'exit code: 1', output: { total: Buffer.byteLength(tap), earliest: 0 } }
+      const output = { chunks: [{ at: 0, channel: 'stdout', text: tap }], next: job.output.total, lossy: false }
+      const jobs = { get: () => job, readAt: () => output }
+      const ctx = { sid: 's', cwd, root, pending: new Map(), jobs }
+      const emit = (type, data) => eventToRecords({ type, data }, ctx)
+      const settled = { ...job, jobId: job.id, toolCall: { callId: 'c', rootCallId: 'c' }, cause: 'producer', producerReported: true }
+      const message = { toolCallId: 'c', isError: false, source: { kind: 'tool', callId: 'c' },
+        content: [{ type: 'text', text: tap + '[exit code: 1]' }] }
+      emit('tool/call', { name: 'pwsh', arguments: { command }, callId: 'c', turn: 1 })
+      change?.({ job, output, message, settled })
+      emit('job/settled', settled)
+      const [row] = emit('tool/result', { message, turn: 1, meta: { cwd } })
+      assert.ok(row.evidence)
+      return row
+    }
+    const row = capture()
+    assert.equal(row.caseTest?.passed, false)
+    assert.equal(readBlob(root, row.evidence.sha256).toString(), tap + '[exit code: 1]')
+    for (const change of [
+      ({ job }) => { job.owner = 'other' },
+      ({ settled }) => { settled.toolCall.callId = 'other' },
+      ({ output }) => { output.lossy = true },
+      ({ output }) => { output.next-- },
+      ({ output }) => { output.chunks[0].channel = 'stderr' },
+      ({ job }) => { job.detail = 'exit code: 0' },
+      ({ message }) => { message.content[0].text += '\n[stopped]' },
+      ({ message }) => { message.truncated = true },
+      ({ message }) => { message.truncated = null },
+      ({ message }) => { message.timedOut = true },
+      ({ message }) => { message.interrupted = true },
+      ({ message }) => { message.metadata = { stdoutTruncated: true } },
+      ({ output }) => { output.chunks = undefined },
+      ({ settled }) => { delete settled.toolCall },
+      () => fs.writeFileSync(file, 'changed'),
+    ]) assert.equal(capture(change).caseTest, undefined)
+    if (previous === undefined) delete process.env.MEMORY_CASE_RECALL
+    else process.env.MEMORY_CASE_RECALL = previous
+  }
+  // Cold priming and the full lexical index must agree on scores and order.
+  {
+    const l = fresh()
+    const texts = ['ＦＯＯ v2.4.1 跨项目 跨项目 ＣＨＥＣＫ中文', 'foo 2.4.1 checked', '跨项目 foobar v2.4.1rc',
+      'foo later check.check', 'recent check_1']
+    for (const [i, text] of texts.entries()) l.append({ sid: 's' + i, ts: i + 1, who: 'he', text })
+    l.append({ who: 'act', text: 'foo', ts: 6 })
+    l.seal()
+    const compare = (store, cue) => priming(store, cue, { now: 86400000, maxDf: 3 })
+    const many = Array.from({ length: 33 }, (_, i) => 't' + i).join(' ')
+    for (const cue of ['foo 跨项目', 'v2.4.1', 'foo', '跨项目', 'ＦＯＯ 2.4.1', 'check', '2.4.1',
+      'foo'.repeat(30000) + ' 跨项目', '中文 check ' + many]) {
+      const cold = new Ledger(l.dir).open()
+      const first = compare(cold, cue)
+      assert.equal(cold._postings, null)
+      assert.equal(first.length > 0, cue !== 'foo')
+      assert.deepEqual(compare(cold, cue), first)
+      assert.ok(cold._postings.size)
+      cold.close()
+    }
+    l.close()
+  }
   // Mount and append can use the ledger before the lexical index is needed.
   {
     const seed = fresh()

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createCapture } from '../mem-capture.mjs'
+import { openJournal } from '../mem-journal-write.mjs'
 import { snapshot, readBlob, artifactPaths } from '../mem-artifacts.mjs'
 import { injectBackground } from '../mem-context.mjs'
 import { setupMemory } from '../mem-plugin.mjs'
@@ -62,12 +63,110 @@ test('跨进程检查点能跳过旧行解析，仍校验旧字节、最大编�
   assert.throws(() => append('pending'), /Uncheckpointed tail/)
 })
 
+test('OpenCode 追加后复用已核对的历史，外部追加不能丢，返回值保持落盘形态', () => {
+  const first = core.append({ text: '旧行', sid: 'past', eventKey: 'old' })
+  const before = core.readAll()
+  const prefix = JSON.stringify(first)
+  const parse = JSON.parse
+  let reparsed = false
+  try {
+    JSON.parse = (line, ...args) => {
+      if (line === prefix) reparsed = true
+      return parse(line, ...args)
+    }
+    const next = core.append({ text: '新行', source: { tag: 'new', unused: undefined } })
+    next.source.tag = 'changed'
+    assert.deepEqual(core.readAll()[1].source, { tag: 'new' })
+  } finally { JSON.parse = parse }
+  assert.equal(reparsed, false)
+  assert.equal(before.length, 1)
+  core.journal.append('stream.jsonl', { text: '另一个写入者' })
+  core.append({ text: '最后一行' })
+  assert.deepEqual(core.readAll().map(r => r.text), ['旧行', '新行', '另一个写入者', '最后一行'])
+})
+
+test('OpenCode 切换账本时同 ID 不同正文不能沿用旧索引', () => {
+  fs.writeFileSync(core.STREAM, '{"id":"same","text":"quartz"}\n')
+  assert.equal(core.recall('quartz').length, 1)
+  fs.writeFileSync(core.STREAM, '{"id":"same","text":"pluto"}\n{"text":"other"}\n')
+  assert.equal(core.recall('quartz').length, 0)
+  assert.equal(core.recall('pluto')[0]?.id, 'same')
+})
+
 test('旧账本转义过的事件键仍只写一次', () => {
   fs.writeFileSync(core.STREAM, '{"eventKey":"\\u0061bc","seq":9,"text":"legacy"}\n')
   core.journal.append('stream.jsonl', { text: 'next' })
   const result = core.journal.append('stream.jsonl', { text: 'duplicate' }, { dedupeKey: 'abc' })
   assert.equal(result.seq, 9)
   assert.equal(core.readAll().length, 2)
+})
+
+test('工具彩色输出和 Windows 路径不触发全文解析，跨块转义键仍查重', context => {
+  const first = JSON.stringify({ text: 'C:\\users\\logs \x1b[32mOK\x1b[0m' })
+  const head = first + '\n{"eventKey":"'
+  fs.writeFileSync(core.STREAM, head.padStart(256 * 1024 - 3) + '\\u0062","text":"old"}\n')
+  const append = dedupeKey => core.journal.append('stream.jsonl', { text: 'new' }, { dedupeKey })
+  append('enroll')
+  assert.equal(append('b').text, 'old')
+  fs.writeFileSync(core.TOOLS, first + '\n')
+  core.journal.append('tools.jsonl', { text: 'enroll' })
+  const parse = JSON.parse
+  context.mock.method(JSON, 'parse', (line, ...args) => {
+    assert.notEqual(line, first)
+    return parse(line, ...args)
+  })
+  core.journal.append('tools.jsonl', { text: 'new' }, { dedupeKey: 'new' })
+})
+
+test('同步后的首条用户消息按字节验账，重投、恢复旧会话及助手去重仍有效', context => {
+  const first = createCapture(core, root)
+  first.user('prior', 'u1', 'earlier')
+  first.assistant('prior', 'a1', 0, 'first answer')
+  first.user('prior', 'u2', 'later')
+  assert.equal(core.journal.sync().status, 'OK')
+  const capture = createCapture(core, root)
+  const read = fs.readFileSync
+  const observer = context.mock.method(fs, 'readFileSync', (file, ...args) => {
+    assert.notEqual(file, core.STREAM, '首条消息不应先构造整本历史')
+    return read(file, ...args)
+  })
+  const row = capture.user('fresh', 'u3', 'now')
+  assert.equal(capture.user('fresh', 'u3', 'now').id, row.id)
+  observer.mock.restore()
+  assert.equal(capture.latestTurn('fresh'), 'u3')
+  assert.equal(capture.latestTurn('prior'), 'u2')
+  capture.user('prior', 'u1', 'earlier')
+  assert.equal(capture.latestTurn('prior'), 'u2')
+  capture.assistant('prior', 'a1', 1, 'first answer')
+  assert.equal(core.readAll().length, 4)
+})
+
+test('重新收到超出事件缓存的旧消息时，后续工具仍归属最新一轮', () => {
+  const first = createCapture(core, root)
+  const old = first.user('s', 'early', 'earlier')
+  core.appendReplay(Array.from({ length: 5000 }, (_, i) => ({ who: 'system', eventKey: `item:${i}`, text: 'entry' })))
+  first.user('s', 'latest', 'current')
+  const resumed = createCapture(core, root)
+  assert.equal(resumed.latestTurn('s'), 'latest')
+  assert.equal(resumed.user('s', 'early', 'earlier').id, old.id)
+  assert.equal(resumed.latestTurn('s'), 'latest')
+})
+
+test('仅依赖当前轮的追加在新轮跳过历史解析，匹配或转义时检查原记录', () => {
+  const append = (turnID, check) => core.journal.append('stream.jsonl', { text: 'cue', turnID }, {
+    dedupeKey: 'event-' + turnID, historyKey: turnID, beforeAppend: check,
+  })
+  fs.writeFileSync(core.TOOLS, '{"text":"legacy","turnID":"\\u006fbserved"}\n')
+  core.journal.append('tools.jsonl', { text: 'later' })
+  core.journal.append('tools.jsonl', { text: 'tool' }, {
+    historyKey: 'observed', beforeAppend: rows => assert.equal(rows[0].turnID, 'observed'),
+  })
+  append('earlier')
+  append('brand-new', rows => assert.equal(rows.length, 0))
+  append('earlier', () => assert.fail('duplicate event'))
+  core.journal.append('stream.jsonl', { text: 'revised' }, {
+    dedupeKey: 'revision', historyKey: 'earlier', beforeAppend: rows => assert.equal(rows.length, 2),
+  })
 })
 
 test('同一消息的 observed/final 同文只留一条；recall 视图去重', () => {
@@ -289,6 +388,27 @@ test('老账本接纳只建立当前基线，不冒充历史校验；compact 禁
   assert.equal(core.verify().noHash, 1)
   assert.deepEqual(fs.readFileSync(core.STREAM), bytes)
   assert.throws(() => core.compact({ apply: true }), /只追加/)
+})
+
+test('不支持硬链接时仍逐字保存快照，竞争中已有的损坏证据不能覆盖', t => {
+  const file = path.join(root, 'binary')
+  const bytes = Buffer.from([0, 13, 10, 255])
+  fs.writeFileSync(file, bytes)
+  let competing
+  t.mock.method(fs, 'linkSync', (_, target) => {
+    if (competing) fs.writeFileSync(target, 'original')
+    throw Object.assign(new Error('links unavailable'), { code: 'EPERM' })
+  })
+  const saved = snapshot(root, file)
+  assert.equal(saved.state, 'saved')
+  assert.deepEqual(readBlob(root, saved.sha256), bytes)
+  competing = true
+  fs.writeFileSync(file, 'another')
+  assert.match(snapshot(root, file).error, /corrupt/)
+  const blobs = path.join(root, 'blobs')
+  const other = fs.readdirSync(blobs).filter(name => name !== saved.sha256)
+  assert.equal(other.length, 1)
+  assert.equal(fs.readFileSync(path.join(blobs, other[0]), 'utf8'), 'original')
 })
 
 test('丢失或损坏的文件版本可检测，大文件快照明确标记跳过', () => {
@@ -654,6 +774,26 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
   } finally { await offCleanup() }
 })
 
+test('写锁登记失败后立即释放，权限拒绝与等待超时可区分', t => {
+  const lock = path.join(root, '.journal-lock')
+  const write = fs.writeFileSync
+  const mock = t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    if (file !== path.join(lock, 'owner.json')) return write(file, ...args)
+    write(file, '')
+    throw Object.assign(new Error('access denied'), { code: 'EPERM' })
+  })
+  assert.throws(() => core.append({ text: 'denied' }), { code: 'EPERM' })
+  mock.mock.restore()
+  assert.equal(fs.existsSync(lock), false)
+  const journal = openJournal(root)
+  journal.locked(() => {
+    assert.throws(() => journal.locked(() => assert.fail(), 5), { code: 'ELOCKED' })
+    assert.equal(JSON.parse(fs.readFileSync(path.join(lock, 'owner.json'))).pid, process.pid)
+  })
+  assert.equal(core.append({ text: 'retry' }).seq, 1)
+  assert.equal(core.verify().status, 'OK')
+})
+
 test('拒绝解锁活进程；非法可变状态不会被空对象覆盖', () => {
   const lock = path.join(root, '.journal-lock')
   fs.mkdirSync(lock)
@@ -664,6 +804,25 @@ test('拒绝解锁活进程；非法可变状态不会被空对象覆盖', () =>
   fs.writeFileSync(core.ALIASES, '{broken')
   assert.throws(() => core.addAlias('a', 'b'))
   assert.equal(fs.readFileSync(core.ALIASES, 'utf8'), '{broken')
+})
+
+test('检查旧进程时写锁已交接，等待者不能删除新进程的锁', context => {
+  const lock = path.join(root, '.journal-lock')
+  const owner = path.join(lock, 'owner.json')
+  const previous = 999999
+  fs.mkdirSync(lock)
+  fs.writeFileSync(owner, JSON.stringify({ pid: previous }))
+  const probe = process.kill
+  context.mock.method(process, 'kill', (pid, signal) => {
+    if (pid !== previous) return probe(pid, signal)
+    fs.unlinkSync(owner)
+    fs.rmdirSync(lock)
+    fs.mkdirSync(lock)
+    fs.writeFileSync(owner, JSON.stringify({ pid: process.pid }))
+    throw Object.assign(new Error('writer exited'), { code: 'ESRCH' })
+  })
+  assert.throws(() => openJournal(root).locked(() => assert.fail('并发进入写入区'), 20), { code: 'ELOCKED' })
+  assert.equal(JSON.parse(fs.readFileSync(owner)).pid, process.pid)
 })
 
 test('上下文压缩后仍能关联已有用户记录，派生记录不能冒充方案原因', () => {

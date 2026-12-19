@@ -48,7 +48,7 @@ function Invoke-DshPnpm {
   $modulesFile = Join-Path $ProfileDir 'node_modules\.modules.yaml'
   if (Test-Path -LiteralPath $modulesFile) {
     try {
-      $modules = Get-Content -LiteralPath $modulesFile -Raw | ConvertFrom-Json
+      $modules = Read-DshProfileManifest $modulesFile
       if ($modules.storeDir) { $pnpmArgs += @('--store-dir', [string]$modules.storeDir) }
     } catch {}
   }

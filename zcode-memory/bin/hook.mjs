@@ -8,9 +8,10 @@ import { readFileSync, statSync, writeSync } from 'node:fs'
 import { runBackground } from '../lib/background.mjs'
 import { fileURLToPath } from 'node:url'
 import { HOME, STREAM, diag, inScope, loadCfg } from '../lib/config.mjs'
-import { append } from '../lib/journal.mjs'
+import { appendBatch } from '../lib/journal.mjs'
 import { assistantRecords, failToolRecords, fields, postToolRecords, preToolRecords, titleRecord, userRecords } from '../lib/events.mjs'
 import { loadSession, saveSession } from '../lib/sessions.mjs'
+import { readPending } from '../lib/pending.mjs'
 
 const RULE = [
   '【先分清归属，再开口】',
@@ -34,19 +35,18 @@ function emit(eventName, extra) {
   } catch {}
 }
 
-async function openLedger(budget, options) {
+async function openLedger(budget) {
   try {
     const size = statSync(STREAM).size
     if (size > budget) return null
   } catch { return null }
   const { Ledger } = await import('../lib/store.mjs')
-  return new Ledger(HOME, options).open()
+  return new Ledger(HOME).open()
 }
 
-function appendAll(records) {
-  for (const rec of records || []) {
-    try { append(rec) } catch (e) { diag('append 失败：' + (e && e.message)) }
-  }
+function appendAll(records, cfg) {
+  try { appendBatch(records, cfg); return true }
+  catch (e) { diag('append 失败：' + (e && e.message)); return false }
 }
 
 // 维护子进程：校验、接纳基线、快照、保留。默认 12 小时一次，失败只写 diag。
@@ -61,13 +61,17 @@ function onSessionStart(f) {
 async function promptBlocks(f, cfg, state, text, hint) {
   const firstPrompt = !state.openingShown
   const blocks = firstPrompt ? [HINT, RULE] : []
+  if (firstPrompt && !hint && process.env.MEMORY_CASE_RECALL === 'auto' && process.env.MEMORY_CASE_SOURCES && f.hookCwd && f.sid) {
+    try { blocks.push((await import('../lib/memory-method-tools.mjs')).methodGuide({ cwd: f.hookCwd })) }
+    catch (e) { diag('方法指引失败：' + e.message) }
+  }
   if (hint) blocks.push(hint)
   const opening = firstPrompt && !state.titleWritten && !state.compacted
     && [cfg.arrival, cfg.anchor, cfg.facts].some(value => value !== false)
   const prime = !hint && cfg.perTurnPriming !== false && state.lastCue !== text
   let ledger
   try {
-    if (opening || prime) ledger = await openLedger(cfg.hookBudgetBytes, { arrivalOnly: !prime })
+    if (opening || prime) ledger = await openLedger(cfg.hookBudgetBytes)
     if (ledger) {
       const assemble = await import('../lib/assemble.mjs')
       if (opening) {
@@ -97,7 +101,7 @@ function firstCaseEvent(f, state) {
 }
 
 async function caseHint(f, state, text) {
-  if (!firstCaseEvent(f, state)) return null
+  if (!firstCaseEvent(f, state) || !text.includes('`')) return null
   try {
     const { promptCaseLookup } = await import('../lib/memory-case-prompt.mjs')
     if (typeof f.hookCwd !== 'string') return null
@@ -118,11 +122,10 @@ async function onUserPrompt(f, cfg) {
   const context = await promptBlocks(f, cfg, state, text, hint)
 
   if (cfg.capture !== false) {
-    appendAll(userRecords(f))
-    if (!state.titleWritten) {
-      const title = titleRecord(f)
-      if (title) { append(title); state.titleWritten = true }
-    }
+    const records = userRecords(f)
+    const title = !state.titleWritten && titleRecord(f)
+    if (title) records.push(title)
+    if (appendAll(records, cfg) && title) state.titleWritten = true
   }
 
   const saved = saveSession(f.sid, state)
@@ -175,18 +178,28 @@ async function main() {
         const state = loadSession(f.sid)
         if (firstCaseEvent(f, state)) saveSession(f.sid, state)
       }
-      if (cfg.capture !== false) appendAll(preToolRecords(f, cfg))
+      if (cfg.capture !== false) appendAll(preToolRecords(f, cfg), cfg)
       break
     }
     case 'PostToolUse':
     case 'PostToolUseFailure':
-      if (cfg.capture !== false) appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f))
+      if (cfg.capture !== false) appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f), cfg)
       break
     case 'Stop': {
       if (cfg.capture !== false) {
+        if (f.sid && f.turn && f.hookCwd && !f.isInterrupt && ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL)) {
+          const entries = Object.values(readPending()).filter(entry => entry?.sid === f.sid &&
+            entry.test?.turn === f.turn && entry.evidence && entry.key)
+          if (entries.length) {
+            try {
+              const { completeTests } = await import('../tools/backfill.mjs')
+              await completeTests(f, entries)
+            } catch (error) { diag('测试回执核验失败：' + error.message) }
+          }
+        }
         const recs = assistantRecords(f)
         if (!recs.length) diag(`stop 空正文：sid=${f.sid || '?'} turn=${f.turn || '?'}（可用 tools/backfill.mjs 回填）`)
-        appendAll(recs)
+        appendAll(recs, cfg)
         if (process.env.ZCODE_DISABLE_MAINTENANCE !== '1') {
           const script = fileURLToPath(new URL('../tools/maintenance.mjs', import.meta.url))
           runBackground(process.execPath, [script, '--due'], diag, '维护')

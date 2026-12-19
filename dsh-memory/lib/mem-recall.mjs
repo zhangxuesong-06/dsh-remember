@@ -15,6 +15,13 @@ export const quoteFields = {
 }
 export const rangeField = { type: 'string', description: '摘录的 UTF-16 start:end，原样回读。' }
 
+export function objectToolSchema(properties = {}, required, additionalProperties) {
+  const schema = { type: 'object', properties }
+  if (required) schema.required = required
+  if (additionalProperties !== undefined) schema.additionalProperties = additionalProperties
+  return schema
+}
+
 const SPEAKERS = { he: 'user', me: 'assistant', act: 'action', meta: 'meta' }
 export const speakerOf = (who) => Object.hasOwn(SPEAKERS, who) ? SPEAKERS[who] : who || ''
 
@@ -25,12 +32,13 @@ export function turnKey(record) {
 }
 
 export function addPostings(postings, id, terms) {
-  const frequencies = new Map()
-  for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1)
-  for (const [term, frequency] of frequencies) {
-    let posting = postings.get(term)
-    if (!posting) postings.set(term, posting = [])
-    posting.push(id, frequency)
+  // Documents arrive in line order. The last pair holds this document's
+  // frequency even when other words occur between repeats.
+  for (const term of terms) {
+    const posting = postings.get(term)
+    if (!posting) postings.set(term, [id, 1])
+    else if (posting[posting.length - 2] === id) posting[posting.length - 1]++
+    else posting.push(id, 1)
   }
   return terms.length
 }

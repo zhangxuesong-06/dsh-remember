@@ -33,8 +33,8 @@ export function verifyCase(source, card) {
       if (index === 0) return event.kind === 'request'
       // A relative test name belongs to the command's workspace, even in a monorepo.
       if (!source.singleProject && realpathSync.native(workspace) !== source.testRoot) return false
-      const test = event.data.test
-      return event.kind === 'result' && test?.passed === (index === 2) && test.sha === card.test.sha
+      const test = event.kind === 'test' ? event.data : event.kind === 'result' && event.data.test
+      return test?.passed === (index === 2) && test.sha === card.test.sha
         && test.path === card.test.path && test.name === card.test.name
     }))
     return proof.every(item => item.state === 'exact') && proof[1].text !== proof[2].text

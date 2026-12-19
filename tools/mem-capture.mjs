@@ -8,7 +8,8 @@ const fileOperation = (tool) => /(?:^|[._])(read|write|edit|patch|glob|grep|list
 
 export function createCapture(core, ws, { caseTools, shellEvents = false } = {}) {
   const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
-  let known
+  let known = new Map()
+  let historyLoaded = false
   const assistantSeen = new Map()
   const processedMessages = new Set()
   const lastUserBySid = new Map()
@@ -21,7 +22,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     return m.get(key)
   }
   function loadHistory(rows) {
-    if (known) return
+    if (historyLoaded) return
     const all = rows ?? readAll()
     known = new Map(all.filter(r => r.eventKey).slice(-5000).map(r => [r.eventKey, r]))
     for (const r of all) {
@@ -30,6 +31,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
         rememberAssistant(r.sid, r.messageID, r.text, r)
       }
     }
+    historyLoaded = true
   }
   // 工具事件很频繁；每次 before/after 都重读整个 tools.jsonl 会随库增长变慢。
   const toolByEvent = new Map()
@@ -62,12 +64,16 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     }
   }
   function rememberEvent(row) {
-    loadHistory()
+    // A fresh user message has a stable event key checked by the writer.
+    // Only assistant text matching and turn recovery require historical rows.
     if (known.has(row.eventKey)) return known.get(row.eventKey)
     const saved = append(row)
     if (saved) known.set(row.eventKey, saved)
     if (known.size > 5000) known.delete(known.keys().next().value)
-    if (saved && saved.who === 'user') lastUserBySid.set(saved.sid, saved)
+    // An evicted duplicate can come back from the journal on session resume.
+    if (saved?.who === 'user' && saved.seq > (lastUserBySid.get(saved.sid)?.seq ?? 0)) {
+      lastUserBySid.set(saved.sid, saved)
+    }
     return saved
   }
   function rememberTool(row) {

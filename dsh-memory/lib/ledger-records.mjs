@@ -1,50 +1,27 @@
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { sha256 } from './artifact-files.mjs'
-import { readBytes } from './mem-journal-files.mjs'
+import { scanJournal, tailLines, writeDurably } from './mem-journal-files.mjs'
 
 export const INDEX_CHARS = 1600
-
-// Decode only from a line boundary to preserve UTF-8 split across file reads.
-export function tailLines(file, limit, maxBytes = Infinity) {
-  const fd = openSync(file, 'r')
-  try {
-    let end = fstatSync(fd).size
-    const floor = Math.max(0, end - maxBytes)
-    let lines = 0, hasBytes = false
-    const chunks = []
-    scan: while (end > floor) {
-      const start = Math.max(floor, end - 64 * 1024)
-      const chunk = readBytes(fd, start, end - start)
-      let cursor = chunk.length
-      while (cursor > 0) {
-        const newline = chunk.lastIndexOf(10, cursor - 1)
-        hasBytes ||= cursor - newline > 1
-        if (newline < 0) break
-        if (hasBytes && ++lines === limit) {
-          chunks.push(chunk.subarray(newline + 1))
-          break scan
-        }
-        hasBytes = false
-        cursor = newline
-      }
-      chunks.push(chunk)
-      end = start
-    }
-    const text = Buffer.concat(chunks.reverse()).toString('utf8').split('\n')
-    if (floor && end === floor) text.shift()
-    return text.filter(Boolean)
-  } finally { closeSync(fd) }
-}
+export { tailLines }
+export const appendLedgerLine = (file, line) => writeDurably(file, line, 'a+')
 
 // Most hooks carry a unique event key. Parse only potential matches, including
 // alternate legal JSON encodings from older writers. A text hit alone is not an ID.
 export function tailHasEvent(file, eventKey, maxBytes) {
-  const quoted = JSON.stringify(eventKey)
-  for (const line of tailLines(file, 2000, maxBytes)) {
-    if (!line.includes(quoted) && !line.includes('\\u') && !line.includes('\\/')) continue
-    try { if (JSON.parse(line)?.eventKey === eventKey) return true } catch {}
+  return tailEventKeys(file, [eventKey], maxBytes).has(eventKey)
+}
+
+export function tailEventKeys(file, keys, maxBytes) {
+  const seen = new Set()
+  const quoted = keys.map(key => JSON.stringify(key))
+  for (const line of tailLines(file, 2000, maxBytes, quoted)) {
+    if (!quoted.some(key => line.includes(key)) && !line.includes('\\u') && !line.includes('\\/')) continue
+    try {
+      const key = JSON.parse(line)?.eventKey
+      if (keys.includes(key)) seen.add(key)
+    } catch {}
   }
-  return false
+  return seen
 }
 
 // Preserve physical record slots and byte offsets. An unfinished tail stays unread.
@@ -107,12 +84,5 @@ export function encodeMark(key, text, weight, workspace) {
 }
 
 export function readMarks(file) {
-  const marks = []
-  try {
-    for (const line of readFileSync(file, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-      try { marks.push(JSON.parse(line)) } catch {}
-    }
-  } catch {}
-  return marks
+  try { return scanJournal(file, true).rows } catch { return [] }
 }

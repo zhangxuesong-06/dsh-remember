@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { detectHarnesses, chooseHarness, HARNESSES } from './detect.mjs'
 import { ADAPTERS } from './adapters/index.mjs'
+import { buildPackage } from './tools/build-package.mjs'
 import { replaceText, timestampedBackup } from '../dsh-memory/lib/config-files.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -24,21 +25,29 @@ export function parseArgs(argv = process.argv.slice(2)) {
   const out = { harness: 'auto', workspace: '', profile: 'desktop', dryRun: false, json: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === '--harness') out.harness = argv[++i] || 'auto'
-    else if (a === '--workspace') out.workspace = argv[++i] || ''
-    else if (a === '--profile') out.profile = argv[++i] || 'desktop'
-    else if (a === '--dry-run') out.dryRun = true
+    if (['--harness', '--workspace', '--profile'].includes(a)) {
+      const value = argv[++i]
+      if (!value || value.startsWith('-')) throw new Error(a + ' 缺少参数值')
+      out[a.slice(2)] = value
+    } else if (a === '--dry-run') out.dryRun = true
+    else if (a === '--from-repo') out.fromRepo = true
     else if (a === '--json') out.json = true
     else if (a === '--help' || a === '-h') out.help = true
-    else out.unknown = [...(out.unknown || []), a]
+    else throw new Error('未知安装参数 ' + a)
   }
   return out
 }
 
-export function planInstall(harness, { home = os.homedir(), repoRoot = REPO, workspace = '', profile = 'desktop' } = {}) {
+export function planInstall(harness, { home = os.homedir(), repoRoot = REPO, workspace = '', profile = 'desktop', fromRepo = false } = {}) {
   const adapter = ADAPTERS[harness.id]
   if (!adapter) throw new Error('未知 harness: ' + harness.id)
-  return adapter.plan({ home, repoRoot, workspace, profile })
+  const plan = adapter.plan({ home, repoRoot, workspace, profile, fromRepo })
+  if (fromRepo) {
+    plan.fromRepo = true
+    plan.note += ` 开发模式，运行时直接加载受信任的仓库 ${repoRoot}。修改代码会影响下一次加载。`
+    if (plan.command) plan.command.push(harness.id === 'dsh' ? '-FromRepo' : '--from-repo')
+  }
+  return plan
 }
 
 function updateOpencodeConfig(plan) {
@@ -50,11 +59,21 @@ function updateOpencodeConfig(plan) {
     throw new Error(file + ' 不是纯 JSON（可能是 JSONC）；请手动把 ' + plan.pluginPath + ' 加进 plugins。')
   }
   json.plugins = Array.isArray(json.plugins) ? json.plugins : []
-  const already = json.plugins.some((p) => String(p).replace(/\\/g, '/') === plan.pluginPath)
-  if (already) return { changed: false, file }
+  const refersTo = (plugin, dir) => typeof plugin === 'string' && path.isAbsolute(plugin) && !path.relative(dir, plugin)
+  if (plan.installed === plan.pluginPath) buildPackage('opencode', plan.installed)
+  else if (!plan.fromRepo && json.plugins.some(p => refersTo(p, plan.installed))) {
+    throw new Error('已有独立包。请先安装 agent-memory 的构建依赖再升级。')
+  }
+  const updated = []
+  for (const plugin of json.plugins) {
+    if (!refersTo(plugin, plan.adapter) && !refersTo(plugin, plan.installed)) updated.push(plugin)
+    else if (!updated.includes(plan.pluginPath)) updated.push(plan.pluginPath)
+  }
+  if (!updated.includes(plan.pluginPath)) updated.push(plan.pluginPath)
+  if (JSON.stringify(updated) === JSON.stringify(json.plugins)) return { changed: false, file }
   const backup = timestampedBackup(file)
   fs.copyFileSync(file, backup)
-  json.plugins.push(plan.pluginPath)
+  json.plugins = updated
   replaceText(file, JSON.stringify(json, null, 2), '.tmp')
   return { changed: true, file, backup }
 }
@@ -83,6 +102,7 @@ function printHelp() {
   --workspace <路径>                       DSH 首次安装时写入的工作区
   --profile desktop|web                    DSH 注册目标，默认 desktop
   --dry-run                                只打印计划，不写任何文件
+  --from-repo                              开发模式，直接加载本仓库代码
   --json                                   用 JSON 输出识别结果
 `)
 }
@@ -110,7 +130,7 @@ function main() {
     return
   }
 
-  const plan = planInstall(choice.harness, { workspace: args.workspace, profile: args.profile })
+  const plan = planInstall(choice.harness, args)
   console.log(`识别：${choice.harness.label}（${choice.harness.id}）`)
   console.log(`适配器：${plan.adapter}`)
   console.log(`动作：${plan.note}`)

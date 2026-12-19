@@ -81,6 +81,40 @@ function clip(s, n) {
 
 const saveEvidence = (root, text) => root ? tryPutEvidence(root, text, error => _log('证据写入失败：' + error.message)) : null
 
+// DSH removes a foreground job before tool/result. readAt leaves the model's
+// cursor alone. Accept only complete stdout tied to this exact tool call.
+function settledTest({ jobs, sid }, data, test) {
+  if (!jobs || data.owner !== sid || data.kind !== 'pwsh' || test.tool !== data.kind
+    || data.label !== test.command || data.toolCall.rootCallId !== data.toolCall.callId
+    || data.status !== 'completed' || data.producerReported !== true || data.cause !== 'producer'
+    || !/^exit code: [01]$/.test(data.detail)) return
+  const job = jobs.get(data.jobId, sid)
+  if (!job || job.id !== data.jobId || job.owner !== sid || job.kind !== data.kind || job.label !== data.label
+    || job.status !== data.status || job.detail !== data.detail || job.output?.earliest !== 0
+    || job.output.spillPaths?.length || !(job.output.total > 0 && job.output.total <= 64000)) return
+  const output = jobs.readAt(job.id, 0, sid)
+  if (output?.lossy !== false || output.next !== job.output.total || !Array.isArray(output.chunks)) return
+  let bytes = 0, stdout = ''
+  for (const chunk of output.chunks) {
+    if (chunk?.at !== bytes || chunk.channel !== 'stdout' || typeof chunk.text !== 'string') return
+    bytes += Buffer.byteLength(chunk.text)
+    stdout += chunk.text
+  }
+  if (bytes === output.next) return { jobId: job.id, exitCode: Number(data.detail.at(-1)), stdout }
+}
+
+function testResponse(pending, message, data, cwd, output) {
+  if (pending.name !== 'pwsh') return { ...message, content: output, stdout: output }
+  const receipt = pending.receipt
+  if (!receipt || data.meta?.cwd !== cwd || message.isError !== false
+    || (message.truncated !== undefined && message.truncated !== false)
+    || message.source?.kind !== 'tool' || message.source.callId !== message.toolCallId
+    || (message.exitCode !== undefined && message.exitCode !== receipt.exitCode)) return
+  const { stdout, exitCode } = receipt
+  const rendered = exitCode ? stdout + (stdout.endsWith('\n') ? '' : '\n') + '[exit code: 1]' : stdout
+  if (rendered === output) return { ...message, stdout, exitCode, truncated: false }
+}
+
 // 一个会话事件 → 0..n 条记忆记录。账本按 eventKey 对实时事件和回填统一去重。
 export function eventToRecords(event, ctx) {
   if (!event || !event.type) return []
@@ -157,9 +191,13 @@ export function eventToRecords(event, ctx) {
       if (text && isNoise(text)) return []
       const body = images ? `${text ? text + ' ' : ''}[图×${images}]` : text
       if (!body) return []
+      // Only inherit the turn for the exact user input claimed by the desktop.
+      const opening = ctx?.opening
+      const turn = data.turn ?? (opening && opening.cwd === ctx.cwd && opening.seq < event.seq
+        && opening.id && opening.id === data.id && opening.rpcId === data.source.rpcId ? opening.turn : null)
       return [{
-        who: 'he', ts, text: fullText(body), turn: data.turn ?? null, type: event.type,
-        messageID: (data.message && data.message.id) || data.messageID || null,
+        who: 'he', ts, text: fullText(body), turn, type: event.type,
+        messageID: (data.message && data.message.id) || data.messageID || data.id || null,
         eventKey: baseKey, source: sourceOf('user/message'),
       }]
     }
@@ -202,6 +240,13 @@ export function eventToRecords(event, ctx) {
       }]
     }
 
+    case 'job/settled': {
+      const callId = data.toolCall?.callId
+      const pending = callId && ctx?.pending?.get(pendingKey(ctx.sid, callId))
+      if (pending?.test) pending.receipt = 'receipt' in pending ? null : settledTest(ctx, data, pending.test)
+      return []
+    }
+
     // 工具结果：**只看它「查到了什么」**，不看它「写了什么」。
     // 文件内容不进检索（随时能重读，而且会把流撑成垃圾场），
     // 但搜索/命令/网页这类结果里，往往就是「我上次查到的东西」——那得留。
@@ -220,7 +265,7 @@ export function eventToRecords(event, ctx) {
       const output = msg.content?.length === 1 && msg.content[0]?.type === 'text' ? msg.content[0].text : null
       const test = pending?.test && typeof output === 'string' && finishTest(pending.test, {
         tool, input: data.input, turn: data.turn, cwd: ctx.cwd,
-        response: { ...msg, content: output, stdout: output },
+        response: testResponse(pending, msg, data, ctx.cwd, output),
       })
       const evidence = saveEvidence(ctx?.root, test ? output : text || '')
       const body = text || '(无输出)'
@@ -233,7 +278,9 @@ export function eventToRecords(event, ctx) {
         who: 'act', ts, text: summary, tool, turn: data.turn ?? null, type: event.type,
         callId, status: msg.isError ? 'error' : 'completed', evidence, files,
         ...(test && evidence && !msg.isError && { caseTest: test }),
-        eventKey: baseKey, source: sourceOf('tool/result'),
+        eventKey: baseKey, source: { ...sourceOf('tool/result'), ...(test && pending.receipt && {
+          jobId: pending.receipt.jobId, exitCode: pending.receipt.exitCode, truncated: false,
+        }) },
       }
       return [result, ...artifactRecords(result, {
         fields: { ts, turn: data.turn ?? null },

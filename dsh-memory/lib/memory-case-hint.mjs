@@ -48,7 +48,7 @@ export function testCue(event, project) {
   const identify = (file, text, fromRead = false) => {
     if (typeof file !== 'string' || !file || typeof text !== 'string') return
     try {
-      const absolute = fromRead ? fileURLToPath(file) : path.resolve(project, file)
+      const absolute = fromRead && output.type === 'file' ? fileURLToPath(file) : path.resolve(project, file)
       const relative = path.relative(project, realpathSync.native(absolute)).split(path.sep).join('/')
       for (const match of text.slice(0, fromRead ? 8192 : 512).matchAll(/^\s*(?:test|it)\((['"])([^'"\r\n]+)\1/gm)) {
         if (!fromRead && match.index) break
@@ -65,6 +65,8 @@ export function testCue(event, project) {
     }
   } else if (project && output?.type === 'file' && tool === 'read') {
     identify(output.uri, output.content, true)
+  } else if (project && output?.type === 'text' && tool === 'read' && !event.input?.workdir && !output.uri) {
+    identify(event.input?.path, output.content, true)
   } else {
     const text = typeof event.result === 'string' ? event.result : content
     if (typeof text !== 'string') return []

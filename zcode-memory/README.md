@@ -1,10 +1,8 @@
 # zcode-memory
 
-给 ZCode 用的长期记忆插件。不是「记得去记」的那种——钩子自动把原话、工具调用与证据写进共享库，
-需要回想时才调工具。
+给 ZCode 用的长期记忆插件。钩子自动保存原话、工具调用与证据，需要回想时再调工具。
 
-数据落在 `~/.agent-memory/zcode/`，与 OpenCode、DSH、WorkBuddy 共用同一个库；
-跨库查询见 `agent-memory/recall.mjs`。
+优先使用 `ZCODE_MEM_HOME`，其次使用已有的 `~/.agent-memory/zcode/`，否则沿用 `~/.zcode/memory/`。五端分别维护自己的账本，授权跨库查询见 [回查说明](../agent-memory/RECALL.md)。
 
 从仓库根运行 `node agent-memory/install.mjs --harness zcode` 安装。制作独立发布目录时，运行 `node agent-memory/tools/build-package.mjs zcode <输出目录>`，由打包器写入共用运行模块。
 
@@ -15,11 +13,13 @@
 | 部分 | 作用 |
 |---|---|
 | `hooks/hooks.json` | 挂 6 个事件：SessionStart、UserPromptSubmit、PreToolUse、PostToolUse、PostToolUseFailure、Stop |
-| `bin/hook.mjs` | 每次事件起一个进程，只做解析 + 追加 + 注入；任何异常都 exit 0，绝不阻塞会话 |
+| `bin/hook.mjs` | 按事件启动进程，解析、记录证据并生成有界提示 |
 | `bin/mcp.mjs` | 常驻 stdio MCP，暴露 `recall` / `trace` / `remember` / `memory_stats` / `memory_read` |
 | `lib/*.mjs` | 内核：只增不改的流、切段、BM25 检索、身份锚/唤醒/到达/事实块、证据 blob |
 | `tools/maintenance.mjs` | 校验、接纳基线、快照、保留 14 份、无引用 blob 清理、体积报告 |
 | `bin/cli.mjs` | 人工核对：stats / health / maint / verify / show / recall / trace / replay / sync |
+
+Windows 版 ZCode 可能先启一个独立进程发送 `server/discover`，再另开正式连接。插件只在首条消息、客户端、协议版本、探测编号和标准错误流都匹配时，回复 `-32601` 后结束探测进程。正式连接照常处理 `initialize` 和工具调用。配置 `MEMORY_CASE_SOURCES` 后还会注册方法查询和回读工具，实际访问受来源授权限制。
 
 ## 写入什么
 

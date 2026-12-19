@@ -293,8 +293,8 @@ function casesCLI([command, ...args]) {
   if (pos < 0) return caseCommand(() => caseSource('codex', codexRoot(), process.cwd()), command, args)
   const alias = args[pos + 1]
   const config = caseRegistry()
-  const entry = Object.hasOwn(config, alias) && config[alias]
-  const source = entry?.methods !== true && resolveCaseAlias(entry, process.cwd())
+  const entry = alias && Object.hasOwn(config, alias) && config[alias]
+  const source = entry && (entry.methods === undefined || entry.methods === false) && resolveCaseAlias(entry, process.cwd())
   if (!source) return JSON.stringify({ state: 'denied' })
   args.splice(pos, 2)
   return caseCommand(() => source, command, args)

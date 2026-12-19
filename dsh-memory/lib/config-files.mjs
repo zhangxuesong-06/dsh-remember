@@ -69,8 +69,9 @@ export function createConfigFiles(root, defaults, { tmpSuffix, badConfig, backup
     try { parsed = JSON.parse(raw) } catch {}
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       if (!authorization && raw !== lastGood) {
-        lastGood = raw
-        try { write(backup, raw) } catch {}
+        // Hook processes start with an empty cache. Avoid replacing the same backup on every event.
+        if (lastGood === null) try { lastGood = readFileSync(backup, 'utf8') } catch {}
+        if (raw !== lastGood) try { write(backup, raw); lastGood = raw } catch {}
       }
       return { ...defaults, ...parsed }
     }

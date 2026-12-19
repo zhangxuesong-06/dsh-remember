@@ -19,9 +19,86 @@ function fixture(t) {
 
 function run(binary, args, env) {
   const result = spawnSync(binary, args, { cwd: repo, env, encoding: 'utf8', windowsHide: true })
-  assert.equal(result.status, 0, result.error?.message || result.stderr || result.stdout)
+  assert.equal(result.status, 0, result.error?.message || result.stdout + result.stderr)
   return result.stdout
 }
+
+test('五端显式 --from-repo 直连仓库，常规重装恢复独立入口', async t => {
+  const { dir, env } = fixture(t)
+  const { planInstall, parseArgs } = await import('./install.mjs')
+  const { buildMarketplace } = await import('../codex-memory/install.mjs')
+  const { buildPackage } = await import('./tools/build-package.mjs')
+  const args = parseArgs(['--from-repo'])
+  assert.equal(args.fromRepo, true)
+  assert.throws(() => parseArgs(['--workspace', '--dry-run']), /--workspace/)
+  const plan = id => planInstall({ id }, { home: dir, ...args })
+  for (const id of ['workbuddy', 'zcode', 'dsh', 'codex']) {
+    assert.equal(plan(id).command.at(-1), id === 'dsh' ? '-FromRepo' : '--from-repo')
+  }
+  const oc = plan('opencode')
+  fs.mkdirSync(path.dirname(oc.config), { recursive: true })
+  fs.writeFileSync(oc.config, JSON.stringify({ plugins: [oc.installed, 'other'] }))
+  const install = ['agent-memory/install.mjs', '--harness', 'opencode', '--from-repo']
+  const preview = run(process.execPath, [...install, '--dry-run'], env)
+  assert.match(preview, /开发模式/)
+  assert.doesNotMatch(preview, /构建独立包/)
+  assert.deepEqual(json(oc.config).plugins, [oc.installed, 'other'])
+  const typo = spawnSync(process.execPath, [...install, '--dry-ru'], { cwd: repo, env, encoding: 'utf8', windowsHide: true })
+  assert.notEqual(typo.status, 0)
+  assert.match(typo.stderr, /--dry-ru/)
+  assert.deepEqual(json(oc.config).plugins, [oc.installed, 'other'])
+  run(process.execPath, install, env)
+  assert.deepEqual(json(oc.config).plugins, [oc.adapter.replaceAll('\\', '/'), 'other'])
+  const url = file => pathToFileURL(path.join(repo, file)).href
+  for (const fromRepo of [true, false]) {
+    const check = (target, file) => assert.equal(fs.readFileSync(target, 'utf8').includes(url(file)), fromRepo, file)
+    const co = path.join(buildMarketplace(path.join(dir, 'marketplace'), { fromRepo }), 'plugins/codex-memory')
+    for (const file of ['codex-memory/hook.mjs', 'agent-memory/recall.mjs']) check(path.join(co, file), file)
+    const recall = path.join(co, 'agent-memory/recall.mjs')
+    assert.equal(JSON.parse(run(process.execPath, [recall, 'methods', 'show', 'unauthorized', 'ref'],
+      { ...env, MEMORY_CASE_RECALL: 'auto', MEMORY_CASE_SOURCES: '{}' })).state, 'denied')
+    if (fromRepo) {
+      const ledger = path.join(dir, 'synthetic ledger')
+      fs.mkdirSync(ledger)
+      const row = { id: 1, kind: 'decision', text: 'wavelamp', ws: repo }
+      fs.writeFileSync(path.join(ledger, 'stream.jsonl'), JSON.stringify(row) + '\n')
+      const settings = { ...env, CODEX_MEMORY_HOME: ledger, MEMORY_CASE_RECALL: 'manual' }
+      run(process.execPath, [path.join(co, 'dsh-memory/lib/memory-case-index.mjs'), '--sync', 'codex', ledger], settings)
+      const result = JSON.parse(run(process.execPath, [recall, 'recall', 'wavelamp', '--cases'], settings))
+      assert.equal(result.cards.length, 1)
+    }
+    for (const [id, files] of [['dsh', ['index.js', 'cli.mjs']], ['zcode', ['bin/hook.mjs', 'bin/mcp.mjs', 'bin/cli.mjs']]]) {
+      const root = path.join(dir, id)
+      buildPackage(id, root, { fromRepo })
+      for (const file of files) check(path.join(root, file), id + '-memory/' + file)
+      if (id === 'dsh' && fromRepo) {
+        const loaded = await import(pathToFileURL(path.join(root, 'index.js')).href)
+        assert.equal(loaded.apply, (await import('../dsh-memory/index.js')).apply)
+      }
+    }
+    run(process.execPath, ['workbuddy-memory/install.mjs', ...(fromRepo ? ['--from-repo'] : [])], env)
+    check(path.join(dir, '.workbuddy/skills/self-memory/bin/mem.mjs'), 'workbuddy-memory/bin/mem.mjs')
+    const worker = path.join(dir, '.workbuddy/skills/self-memory/bin/memory-case-index.mjs.main.mjs')
+    assert.equal(fs.existsSync(worker), fromRepo)
+  }
+})
+
+test('直引在新进程中跟随已登记的文件，工作目录中的同名文件不生效', async t => {
+  const { dir, env } = fixture(t)
+  const { copyPackageFiles } = await import('./tools/build-package.mjs')
+  const checkout = path.join(dir, '合成仓库 #1')
+  const installed = path.join(dir, 'installed')
+  const entry = path.join(installed, 'recall.mjs')
+  fs.mkdirSync(checkout)
+  fs.writeFileSync(path.join(dir, 'recall.mjs'), 'throw Error("unexpected cwd")')
+  const source = path.join(checkout, 'recall.mjs')
+  fs.writeFileSync(source, 'console.log("before")')
+  copyPackageFiles(installed, checkout, ['recall.mjs'], { fromRepo: true })
+  const read = () => spawnSync(process.execPath, [entry], { cwd: dir, env, encoding: 'utf8', windowsHide: true }).stdout.trim()
+  assert.equal(read(), 'before')
+  fs.writeFileSync(source, 'console.log("after")')
+  assert.equal(read(), 'after')
+})
 
 test('DSH 适配器识别桌面接线缺失，并修复 DSH_HOME 下选定的 profile', { skip: process.platform !== 'win32' }, (t) => {
   const { dir, env } = fixture(t)
@@ -46,8 +123,12 @@ test('DSH 适配器识别桌面接线缺失，并修复 DSH_HOME 下选定的 pr
   assert.equal(before.installed, true)
   assert.deepEqual(before.profiles.map(({ id, registered, packageAvailable }) => [id, registered, packageAvailable]),
     [['desktop', false, true], ['web', true, true]])
+  const pointsToRepo = () => fs.readFileSync(path.join(installed, 'index.js'), 'utf8')
+    .includes(pathToFileURL(path.join(repo, 'dsh-memory/index.js')).href)
+  run(process.execPath, [...install, '--from-repo'], testEnv)
+  assert.equal(pointsToRepo(), true)
   run(process.execPath, install, testEnv)
-  run(process.execPath, install, testEnv)
+  assert.equal(pointsToRepo(), false)
   assert.deepEqual(json(desktop), {
     dependencies: { other: '1.0.0' }, dsh: { profile: { bundles: ['existing', 'dsh-memory'] } },
   })
@@ -143,6 +224,47 @@ test('OpenCode 从源码运行维护，运行时缓存只保存宿主模块', (t
   assert.ok(!active.cacheFiles.includes('memory-case-hint.mjs'))
 })
 
+test('OpenCode 独立安装替换源码登记，版本化模块能执行后台索引和维护', {
+  skip: !fs.existsSync(new URL('./node_modules/esbuild', import.meta.url)),
+}, t => {
+  const { dir, env } = fixture(t)
+  const config = path.join(dir, '.config', 'opencode')
+  const file = path.join(config, 'opencode.json')
+  const installed = path.join(dir, '.config', 'agent-memory', 'plugin', 'self-memory')
+  const ledger = path.join(dir, 'ledger')
+  fs.mkdirSync(config, { recursive: true })
+  fs.mkdirSync(ledger)
+  const source = path.join(repo, 'plugin', 'self-memory')
+  fs.writeFileSync(file, JSON.stringify({ plugins: ['other', source, source + path.sep, installed] }))
+  const install = ['agent-memory/install.mjs', '--harness', 'opencode']
+  run(process.execPath, [...install, '--dry-run'], env)
+  assert.equal(fs.existsSync(installed), false)
+  for (let i = 0; i < 2; i++) run(process.execPath, install, env)
+  assert.deepEqual(json(file).plugins, ['other', installed.replaceAll('\\', '/')])
+  const files = fs.readdirSync(installed)
+  const worker = path.join(installed, files.find(name => /^runtime-.*\.mjs$/.test(name)))
+  assert.equal(files.length, 3)
+  const row = JSON.stringify({ id: 'one', kind: 'decision', text: '合成回读', ws: dir }) + '\n'
+  fs.writeFileSync(path.join(ledger, 'stream.jsonl'), row)
+  run(process.execPath, [worker, '--sync', 'opencode', ledger], env)
+  assert.ok(fs.readdirSync(ledger).some(name => name.endsWith('.sqlite')))
+  run(process.execPath, [worker, '--root', ledger, '--due', '--replay-projections'], env)
+  assert.ok(json(path.join(ledger, 'maintenance.json')).snapshot)
+  assert.equal(fs.readFileSync(path.join(ledger, 'stream.jsonl'), 'utf8'), row)
+  // The host can inspect the entry well before setup. Keep load errors until then.
+  fs.renameSync(worker, worker + '.missing')
+  run(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { registerHooks } from 'node:module'
+    registerHooks({resolve: (name, ctx, next) => name === '@opencode/plugin'
+      ? { url: 'data:text/javascript,export const Plugin={define:value=>value}', shortCircuit: true }
+      : next(name, ctx)})
+    const { default: plugin } = await import(${JSON.stringify(pathToFileURL(path.join(installed, 'index.js')).href)})
+    await new Promise(resolve => setImmediate(resolve))
+    await assert.rejects(plugin.setup({}), { code: 'ERR_MODULE_NOT_FOUND' })
+  `], { ...env, OPENCODE_MEM_HOME: ledger })
+})
+
 test('Windows DSH 安装复用发布清单，升级移除开发文件并保留现有配置', { skip: process.platform !== 'win32' }, async (t) => {
   const { dir, env } = fixture(t)
   const dsh = path.join(dir, '.dsh')
@@ -185,7 +307,9 @@ test('DSH 桌面通过 pnpm 登记依赖、幂等升级并在卸载时同步移�
   fs.writeFileSync(manifest, JSON.stringify({ name: 'dsh-profile-desktop', private: true,
     dsh: { profile: { bundles: ['existing'] } } }))
   fs.writeFileSync(path.join(desktop, 'pnpm-workspace.yaml'), 'packages:\n  - .\nnodeLinker: hoisted\nautoInstallPeers: false\n')
-  const testEnv = { ...env, DSH_PNPM_ENTRY: process.env.DSH_TEST_PNPM_ENTRY, PNPM_HOME: path.join(dir, 'pnpm') }
+  const pnpm = path.join(dir, '临时 pnpm')
+  const testEnv = { ...env, DSH_PNPM_ENTRY: process.env.DSH_TEST_PNPM_ENTRY, PNPM_HOME: pnpm,
+    LOCALAPPDATA: dir, APPDATA: dir, npm_config_store_dir: path.join(pnpm, 'store') }
   const install = ['agent-memory/install.mjs', '--harness', 'dsh', '--profile', 'desktop']
   run(process.execPath, install, testEnv)
   assert.equal(json(manifest).dependencies?.['dsh-memory'], 'link:../node_modules/dsh-memory')
@@ -211,6 +335,51 @@ test('DSH 桌面通过 pnpm 登记依赖、幂等升级并在卸载时同步移�
   assert.equal(fs.existsSync(linked), false)
   assert.equal(fs.existsSync(shared), false)
   assert.doesNotMatch(fs.readFileSync(lock, 'utf8'), /dsh-memory:/)
+})
+
+test('WorkBuddy 只更新 Magpie 的 self-memory，保留链接并拒绝其他技能', t => {
+  const { dir, env } = fixture(t)
+  const link = path.join(dir, '.workbuddy/skills/self-memory')
+  const skills = path.join(dir, '.config/magpie/library/skills')
+  const target = path.join(skills, 'self-memory')
+  const other = path.join(skills, 'other')
+  for (const folder of [path.dirname(link), target, other]) fs.mkdirSync(folder, { recursive: true })
+  const args = ['workbuddy-memory/install.mjs', '--from-repo']
+  fs.symlinkSync(target, link, 'junction')
+  run(process.execPath, args, { ...env, WORKBUDDY_SKILL_DIR: other })
+  assert.ok(fs.lstatSync(link).isSymbolicLink())
+  assert.ok(fs.existsSync(path.join(target, 'bin/mem.mjs')))
+  fs.unlinkSync(link)
+  fs.symlinkSync(other, link, 'junction')
+  const blocked = spawnSync(process.execPath, args, { cwd: repo, env, encoding: 'utf8', windowsHide: true })
+  assert.match(blocked.stderr, /非预期的 self-memory/)
+  assert.deepEqual(fs.readdirSync(other), [])
+})
+
+test('WorkBuddy 升级保留自定义文件，安装中途失败仍能使用旧版', t => {
+  const { dir, env } = fixture(t)
+  const bin = path.join(dir, '.workbuddy/skills/self-memory/bin')
+  const prior = path.join(bin, 'artifact-files.mjs')
+  const conflict = path.join(bin, 'mem.mjs')
+  const args = ['workbuddy-memory/install.mjs']
+  fs.mkdirSync(conflict, { recursive: true })
+  fs.writeFileSync(prior, 'previous')
+  const failed = spawnSync(process.execPath, args, { cwd: repo, env, windowsHide: true })
+  assert.notEqual(failed.status, 0)
+  assert.equal(fs.readFileSync(prior, 'utf8'), 'previous')
+  fs.rmdirSync(conflict)
+  fs.writeFileSync(path.join(bin, 'custom'), 'keep')
+  run(process.execPath, args, env)
+  assert.notEqual(fs.readFileSync(prior, 'utf8'), 'previous')
+  assert.equal(fs.readFileSync(path.join(bin, 'custom'), 'utf8'), 'keep')
+  const worker = path.join(bin, 'memory-case-index.mjs.main.mjs')
+  const installed = fs.readFileSync(conflict)
+  fs.writeFileSync(worker, 'custom worker')
+  const blocked = spawnSync(process.execPath, [...args, '--from-repo'], { cwd: repo, env, encoding: 'utf8', windowsHide: true })
+  assert.notEqual(blocked.status, 0)
+  assert.match(blocked.stderr, /已有自定义文件/)
+  assert.equal(fs.readFileSync(worker, 'utf8'), 'custom worker')
+  assert.deepEqual(fs.readFileSync(conflict), installed)
 })
 
 test('独立包构建保护已经存在的无关目录', (t) => {

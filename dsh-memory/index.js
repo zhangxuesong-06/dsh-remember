@@ -36,7 +36,7 @@ import { caseSource, startCaseSync } from './lib/memory-case-index.mjs'
 import { promptCaseLookup } from './lib/memory-case-prompt.mjs'
 import { caseRead, refreshCaseResult } from './lib/memory-case-tools.mjs'
 import { methodTools, objectToolSchema } from './lib/memory-method-tools.mjs'
-import { caseRegistry } from './lib/memory-method-recall.mjs'
+import { caseRegistry, methodGuide } from './lib/memory-method-recall.mjs'
 import { pageText, quoteFields, rangeField, serializeRange } from './lib/mem-recall.mjs'
 import {
   loadCfg, workspaceDir, workspaceLine, personalWorkspace, sameWorkspace, diag, SESSIONS_DIR, CFG_PATH,
@@ -85,6 +85,9 @@ const textOutput = {
 const ext = (run, fallback, log) => {
   try { return run() } catch (error) { if (log) diag(log + error?.message); return fallback }
 }
+const caseLookup = (text, root, cwd, sid, turn) => promptCaseLookup(text, {
+  adapter: 'dsh', root, cwd, sid, turn, read: '用 memory_read 回读',
+})
 
 // 归属规则。放在系统提示区，不是每轮 context——
 // 它是**恒定的**文本，前缀缓存不受影响；而它要治的那个时刻（「这是不是我说过」）
@@ -142,7 +145,7 @@ export function apply(ctx) {
   const pendingTools = new Map() // 每本账按会话和调用编号配对
   const mounted = new Set()
   const historyBySid = new Map()
-  const caseHints = new Map()
+  const openingTurns = new Map()
   const held = new Set()      // 多线文件夹里没登记的会话（只喊一次）
   const settleTimers = new Map()
   const compactNotes = new Map() // sid -> { tokens, from, to, at, delivered }
@@ -178,16 +181,29 @@ export function apply(ctx) {
 
   function settleSoon(l, sid) {
     const key = l.dir
-    if (settleTimers.has(key)) return
-    const t = setTimeout(() => {
-      settleTimers.delete(key)
-      ext(() => historyBySid.get(sid)?.(), undefined, 'settle 回填失败：')
-      ext(() => { l.seal(); l.saveState() }, undefined, 'settle 出错：')
-      startMaintenance()
-      startCaseSync('dsh', key)
-    }, 2500)
-    if (t && typeof t.unref === 'function') t.unref()
-    settleTimers.set(key, t)
+    let pending = settleTimers.get(key)
+    if (!pending) {
+      pending = { sessions: new Set() }
+      pending.timer = setTimeout(() => {
+        settleTimers.delete(key)
+        for (const id of pending.sessions) ext(() => historyBySid.get(id)?.(), undefined, 'settle 回填失败：')
+        ext(() => l.seal(true), undefined, 'settle 出错：')
+        startMaintenance()
+        if (pending.bytes !== l.bytes || pending.worker?.exitCode !== 0) startCaseSync('dsh', key)
+      }, 2500)
+      pending.timer.unref?.()
+      settleTimers.set(key, pending)
+    }
+    if (!sid) return
+    pending.sessions.add(sid)
+    // 下一会话可能先于延迟维护到来。复用中的进程只负责它启动时已有的字节。
+    if (process.env.MEMORY_CASE_RECALL === 'auto' && pending.bytes !== l.bytes) {
+      const worker = startCaseSync('dsh', key)
+      if (worker && worker !== pending.worker) {
+        pending.worker = worker
+        pending.bytes = l.bytes
+      }
+    }
   }
 
   // ——— ① 自动记录：不用模型操心 ———
@@ -204,8 +220,18 @@ export function apply(ctx) {
         if (line === undefined) return
         if (line === false) { holdNotice(sid, cwd); return }
         const type = event?.type
-        if (type === 'turn/end' || type === 'tool/call') caseHints.delete(sid)
-        if (type === 'turn/start') turnStamp.set(sid, (turnStamp.get(sid) || 0) + 1)
+        if (type === 'job/settled' && !child && event.data?.kind === 'pwsh') {
+          const pending = pendingTools.get(workspaceDir(line.cwd, line.name))
+          if (pending?.size) eventToRecords(event, { sid, pending, jobs: ctx.get?.('jobs') })
+          return
+        }
+        if (['turn/start', 'turn/end', 'tool/call', 'assistant/message'].includes(type)) openingTurns.delete(sid)
+        if (type === 'turn/start') {
+          turnStamp.set(sid, (turnStamp.get(sid) || 0) + 1)
+          if (!child && mounted.has(sid) && event.data?.turn != null) {
+            openingTurns.set(sid, { turn: event.data.turn, seq: event.seq, cwd })
+          }
+        }
         if (type === 'turn/end') {
           const existing = ledgers.get(workspaceDir(line.cwd, line.name))
           if (existing) settleSoon(existing, sid)
@@ -216,19 +242,21 @@ export function apply(ctx) {
           const seq = event.seq
           if (type === 'user/message' && !l.episodes.length && (cfg.anchor || cfg.arrival)) historyBySid.get(sid)?.(event)
           if (typeof seq === 'number' && l.seenSeq(sid, seq)) return
-          if (type === 'user/message') caseHints.delete(sid)
+          const opening = openingTurns.get(sid)
+          const user = type === 'user/message' && event.data?.source?.kind === 'user'
+          if (user) openingTurns.delete(sid)
           // 群消息按身份线去重。子代理只记任务和工具证据。
-          const recs = eventToRecords(event, { sid, line: line.name, root: l.dir, cwd, pending: pendingFor(l) })
+          const recs = eventToRecords(event, { sid, line: line.name, root: l.dir, cwd, pending: pendingFor(l), opening })
           const use = child ? filterSubagentRecords(recs, { sid, header, seenTask: subagentTasks }) : recs
           for (const r of use) {
             let hint
-            if (!child && mounted.has(sid) && process.env.MEMORY_CASE_RECALL === 'auto'
-              && r.source?.type === 'user/message' && r.turn != null) {
-              hint = ext(() => promptCaseLookup(r.text, { adapter: 'dsh', root: l.dir, cwd, sid,
-                turn: r.turn, read: '用 memory_read 回读' })?.(), null, '案例查找失败：')
+            // 兼容先存 user/message、再组装上下文的宿主。
+            if (user && !opening?.id && r.turn != null && !child && mounted.has(sid)
+              && process.env.MEMORY_CASE_RECALL === 'auto') {
+              hint = ext(() => caseLookup(r.text, l.dir, cwd, sid, r.turn)?.(), null, '案例查找失败：')
             }
             const saved = l.append({ ...r, sid })
-            if (saved !== -1 && hint) caseHints.set(sid, { hint, dir: l.dir })
+            if (saved !== -1 && hint) openingTurns.set(sid, { hint, dir: l.dir })
           }
           if (typeof seq === 'number') l.noteSeq(sid, seq)
           if (type === 'session/title') settleSoon(l)
@@ -323,13 +351,32 @@ export function apply(ctx) {
       },
     })
     const context = provider => push(() => agent.ctx.systemPrompt.context(authorizedPrompt(provider)))
+    // 桌面端在持久化 user/message 前已组装首请求。只认本轮实际接收的一条用户输入。
+    push(() => agent.ctx.on('agent/inbox/claimed', payload => ext(() => {
+      const { message, turn } = payload
+      const opening = openingTurns.get(sid)
+      if (opening?.turn == null || message?.source?.kind !== 'user') return
+      const { id, source: { rpcId } } = message
+      if (turn !== opening.turn || opening.cwd !== cwd || !id || !rpcId
+        || (opening.id && (opening.id !== id || opening.rpcId !== rpcId))) {
+        openingTurns.delete(sid)
+        return
+      }
+      if (opening.id) return
+      opening.id = id
+      opening.rpcId = rpcId
+      if (process.env.MEMORY_CASE_RECALL === 'auto') {
+        opening.lookup = caseLookup(textOfMessage(message), workspaceDir(line.cwd, line.name), cwd, sid, turn)
+      }
+    }, undefined, '接收轮次失败：')))
     if (process.env.MEMORY_CASE_RECALL === 'auto') context({
       name: 'memory-case', order: ORDER_PRIME - 1,
       text: () => {
-        const saved = caseHints.get(sid)
-        caseHints.delete(sid)
-        return saved && process.env.MEMORY_CASE_RECALL === 'auto' && saved.dir === workspaceDir(line.cwd, line.name)
-          ? saved.hint : ''
+        const opening = openingTurns.get(sid)
+        if (opening?.hint) openingTurns.delete(sid)
+        if (process.env.MEMORY_CASE_RECALL !== 'auto') return ''
+        if (opening?.lookup) return ext(opening.lookup, '', '案例查找失败：') || ''
+        return opening?.hint && opening.dir === workspaceDir(line.cwd, line.name) ? opening.hint : ''
       },
     })
 
@@ -561,13 +608,17 @@ export function apply(ctx) {
     const hasMethodSources = Object.hasOwn(cfg, 'methodSources')
       ? Object.keys(localMethodSources(cfg)).length > 0 : process.env.MEMORY_CASE_SOURCES !== undefined
     if (hasMethodSources) {
+      const authorizedMethods = () => sameWorkspace(session.header?.cwd, cwd) && methodContext(cwd, sid, line.name)
+      if (process.env.MEMORY_CASE_RECALL === 'auto') push(() => agent.ctx.systemPrompt.section({
+        name: 'memory-method', order: ORDER_RULE + 1, text: () => methodGuide(authorizedMethods()),
+      }))
       for (const { name, description, properties, required, execute } of methodTools) {
         push(() => agent.ctx.tools.register({
           name: 'memory_method_' + name, description,
           parameters: nativeParameters(properties, required),
           output: textOutput,
           async execute(input) {
-            const context = sameWorkspace(session.header?.cwd, cwd) && methodContext(cwd, sid, line.name)
+            const context = authorizedMethods()
             const result = context ? execute(input, context) : { state: 'denied' }
             return { text: JSON.stringify(result) }
           },
@@ -577,7 +628,7 @@ export function apply(ctx) {
 
     ext(() => ctx.effect(() => () => {
       historyBySid.delete(sid)
-      caseHints.delete(sid)
+      openingTurns.delete(sid)
       for (const off of offs) ext(off)
     }), undefined, '挂 disposer 失败：')
 
@@ -614,9 +665,11 @@ export function apply(ctx) {
   ext(() => ctx.effect(() => () => {
     clearInterval(timer)
     personal.close()
-    for (const t of settleTimers.values()) clearTimeout(t)
+    for (const { timer } of settleTimers.values()) clearTimeout(timer)
     settleTimers.clear()
-    for (const l of ledgers.values()) ext(() => { l.seal(); l.saveState(); l.close() })
+    for (const l of ledgers.values()) ext(() => {
+      try { l.seal(true) } finally { l.close() }
+    })
     ledgers.clear()
   }))
 

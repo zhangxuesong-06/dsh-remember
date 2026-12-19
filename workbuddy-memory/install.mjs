@@ -4,39 +4,54 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { caseReaders, copyPackageFiles } from '../agent-memory/tools/build-package.mjs'
+import { caseReaders, copyPackageFiles, replacePackage } from '../agent-memory/tools/build-package.mjs'
 import { replaceText, timestampedBackup } from '../dsh-memory/lib/config-files.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const home = os.homedir()
-const skillDir = path.join(home, '.workbuddy', 'skills', 'self-memory')
+const defaultSkillDir = path.join(home, '.workbuddy', 'skills', 'self-memory')
+const linked = fs.lstatSync(defaultSkillDir, { throwIfNoEntry: false })
+const skillDir = linked?.isSymbolicLink() ? fs.realpathSync.native(defaultSkillDir) : defaultSkillDir
+if (linked?.isSymbolicLink()) {
+  const expected = path.join(fs.realpathSync.native(home), '.config', 'magpie', 'library', 'skills', 'self-memory')
+  if (path.relative(expected, skillDir)) throw new Error('非预期的 self-memory 链接目标 ' + skillDir)
+}
 const binDir = path.join(skillDir, 'bin')
 const settingsPath = path.join(home, '.workbuddy', 'settings.json')
 
-copyPackageFiles(skillDir, here, [
+const files = [
   ['../tools/mem-artifacts.mjs', 'bin/artifact-files.mjs'],
   ['../tools/mem-journal-files.mjs', 'bin/mem-journal-files.mjs'],
   ...[...caseReaders, 'evidence-files', 'mem-recall', 'cli-read', 'episode-segments', 'ledger-records',
     'maintenance-files', 'memory-regression', 'memory-text', 'retrieve', 'signal']
     .map(name => [`../dsh-memory/lib/${name}.mjs`, `bin/${name}.mjs`]),
   'bin/mem-evidence.mjs', 'bin/mem-maintenance.mjs', 'bin/mem-index.mjs', 'bin/mem.mjs', 'SKILL.md',
-], to => console.log('复制 ' + to))
+]
 
-if (!fs.existsSync(settingsPath)) {
+const original = fs.existsSync(settingsPath) ? fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '') : null
+const settings = JSON.parse(original ?? '{}')
+if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('settings.json 必须是对象')
+
+replacePackage(skillDir, staging => {
+  const worker = path.join(binDir, 'memory-case-index.mjs.main.mjs')
+  copyPackageFiles(staging, here, files, { fromRepo: process.argv.includes('--from-repo') })
+  if (fs.existsSync(skillDir)) fs.cpSync(skillDir, staging, {
+    recursive: true, force: false, verbatimSymlinks: true,
+    filter(file) {
+      const old = fs.lstatSync(file)
+      if (file === worker && old.isFile() && fs.readFileSync(file, 'utf8').startsWith('// agent-memory --from-repo\n')) return false
+      const next = fs.lstatSync(path.join(staging, path.relative(skillDir, file)), { throwIfNoEntry: false })
+      if (!next || (next.isDirectory() && old.isDirectory())) return true
+      if (next.isFile() && old.isFile() && file !== worker) return false
+      throw new Error('已有自定义文件或目录，无法替换 ' + file)
+    },
+  })
+})
+console.log('已安装 ' + skillDir)
+if (original === null) {
   console.log('找不到 ' + settingsPath + '；脚本已装好，但 hook 需要手动挂。')
   process.exit(0)
 }
-
-const original = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '')
-let settings
-try { settings = JSON.parse(original) } catch (error) {
-  console.error('settings.json 不是合法 JSON，未改动：' + error.message)
-  process.exit(1)
-}
-
-const backup = timestampedBackup(settingsPath)
-fs.writeFileSync(backup, original, 'utf8')
-console.log('备份 ' + backup)
 
 settings.hooks = settings.hooks && typeof settings.hooks === 'object' ? settings.hooks : {}
 const command = 'node "' + path.join(binDir, 'mem.mjs').replace(/\\/g, '/') + '" hook 2>/dev/null || true'
@@ -58,16 +73,18 @@ function upsert(event, { matcher = null, timeout = 10 } = {}) {
 // 轻工具（Read/Grep/Glob…）的全文在运行时按策略截断，不会把大文件塞进证据库。
 const TOOLS = 'Bash|Write|Edit|MultiEdit|NotebookEdit|PowerShell|Read|Grep|Glob|Task|Agent|WebFetch|WebSearch'
 
-const registered = []
 upsert('SessionStart', { matcher: '^compact$' })
 upsert('UserPromptSubmit')
 upsert('PreToolUse', { matcher: TOOLS })
 upsert('PostToolUse', { matcher: TOOLS, timeout: 20 })
 upsert('Stop')
 upsert('SubagentStop', { timeout: 20 })
-registered.push('SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Stop', 'SubagentStop')
-
-replaceText(settingsPath, JSON.stringify(settings, null, 2), '.tmp')
-console.log('已注册 hook：' + registered.join(', '))
+const next = JSON.stringify(settings, null, 2)
+if (next !== original) {
+  const backup = timestampedBackup(settingsPath)
+  fs.copyFileSync(settingsPath, backup)
+  console.log('备份 ' + backup)
+  replaceText(settingsPath, next)
+}
 console.log('捕获工具：' + TOOLS)
 console.log('重开一次 WorkBuddy 让新 hook 生效。')

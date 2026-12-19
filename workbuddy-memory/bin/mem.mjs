@@ -22,10 +22,12 @@
 //   node mem.mjs hook                     ← 给 hook 用，stdin 吃 JSON
 // 参数：--ws <工作区子串>  --limit n  --full
 
-import { readFileSync, appendFileSync, existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
-import { isAbsolute, join, dirname, resolve } from 'node:path'
+import { readFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, statSync, writeFileSync, unlinkSync } from 'node:fs'
+import { basename, isAbsolute, join, dirname, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { isDeepStrictEqual } from 'node:util'
 
 const argv = process.argv.slice(2)
 if (argv[0] === 'methods') {
@@ -34,6 +36,7 @@ if (argv[0] === 'methods') {
   process.exit(0)
 }
 const canonicalHook = argv.length === 1 && argv[0] === 'hook'
+const casesEnabled = ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL)
 let hookInput
 if (canonicalHook) {
   try { hookInput = JSON.parse(readStdin()) } catch {}
@@ -45,12 +48,12 @@ const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memor
   import('./ledger-records.mjs'), import('./mem-index.mjs'), import('./mem-recall.mjs'),
   import('./tokenize.mjs'), import('./memory-text.mjs'), import('./background.mjs'),
   canonicalHook && ['PreToolUse', 'PostToolUse'].includes(hookInput?.hook_event_name)
-    && ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL) ? import('./memory-regression.mjs') : null,
+    && casesEnabled ? import('./memory-regression.mjs') : null,
 ])
 const { atomicWrite, createIntegrity, readBlob, snapshot, artifactPaths, sha256, verifyBlobs, resolveRoot } = evidence
 const { collectContent, createPendingStore, pendingKey, stringifyToolPayload, toolCallKey, tryPutEvidence } = evidenceFiles
 const { artifactRecords, snapshotVersions } = artifacts
-const { eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks: readLedgerMarks, speechWindow, tailHasEvent, tailLines } = records
+const { appendLedgerLine, eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks: readLedgerMarks, speechWindow, tailHasEvent, tailLines } = records
 const { buildIndex, appendIndex, promptIndex, indexFresh } = index
 const { addPostings, recallFlags } = recall
 const { tokenize } = tokens
@@ -127,7 +130,7 @@ function wsOf(cwd) {
 
 // ————————————————————— 写：只追加 —————————————————————
 
-function append(cwd, rec) {
+function append(cwd, rec, indexDb) {
   if (!cfg.enabled) return -1
   if (rec.who === 'act' && !cfg.captureTools) return -1
   let text = String(rec.text || '')
@@ -137,8 +140,15 @@ function append(cwd, rec) {
     const cap = Number(cfg.capChars[rec.who]) || 6000
     if (cap > 0 && text.length > cap) text = text.slice(0, cap) + '…（截断）'
   }
-  try { mkdirSync(ROOT, { recursive: true }) } catch {}
+  try {
+    return integrity.locked(() => appendOnce(cwd, rec, text, indexDb))
+  } catch (error) {
+    diag('写流失败：' + error.message)
+    return -1
+  }
+}
 
+function appendOnce(cwd, rec, text, indexDb) {
   // 来源事件 ID 优先：同一事件重放多少次都只落一条。
   if (rec.eventKey) {
     try { if (tailHasEvent(STREAM, rec.eventKey)) return -1 } catch {}
@@ -163,44 +173,40 @@ function append(cwd, rec) {
   const out = encodeRecord(rec, text, {
     workBuddy: { ws: rec.ws || wsOf(cwd), ...(isAbsolute(cwd) && { workspace: cwd }) },
   })
-  try {
-    const line = JSON.stringify(out) + '\n'
-    appendFileSync(STREAM, line, 'utf8')
-    try { integrity.record('stream.jsonl', line) } catch (e) { diag('检查点更新失败：' + e.message) }
-    try { appendIndex(ROOT, out, tokenize, line) } catch (e) { diag('索引追加失败：' + e.message) }
-    return 0
-  } catch (e) {
-    diag('写流失败：' + e.message)
-    return -1
-  }
+  const line = JSON.stringify(out) + '\n'
+  appendLedgerLine(STREAM, line)
+  try { integrity.record('stream.jsonl', line) } catch (error) { diag('检查点更新失败：' + error.message) }
+  try { appendIndex(ROOT, out, tokenize, line, indexDb) } catch (error) { diag('索引追加失败：' + error.message) }
+  return 0
 }
 
 const readMarks = () => readLedgerMarks(MARKS)
 
 function remember(cwd, text, key) {
-  try { mkdirSync(ROOT, { recursive: true }) } catch {}
   const body = String(text || '')
   const rec = encodeMark(key, body, undefined, wsOf(cwd))
   const line = JSON.stringify(rec) + '\n'
-  appendFileSync(MARKS, line, 'utf8')
-  try { integrity.record('marks.jsonl', line) } catch (e) { diag('检查点更新失败：' + e.message) }
+  integrity.locked(() => {
+    appendLedgerLine(MARKS, line)
+    try { integrity.record('marks.jsonl', line) } catch (error) { diag('检查点更新失败：' + error.message) }
+  })
   return rec
 }
 
 // ————————————————————— 读流、切段 —————————————————————
 
-async function openStore({ quotesOnly = false, withTerms = !quotesOnly } = {}) {
+async function openStore({ quotesOnly = false, withTerms = !quotesOnly, withRecords = false } = {}) {
   let bytes
   try { bytes = readFileSync(STREAM) } catch { return null }
 
   const docs = []
   const records = []
-  const postings = new Map()
+  const postings = withTerms ? new Map() : null
   const docLen = []
   let totalLen = 0
 
   const completeBytes = eachLedgerLine(bytes, (rec, i) => {
-    if (!quotesOnly) records.push(rec || null)
+    if (withRecords) records.push(rec || null)
     if (!rec) {
       docs.push(null)
       if (withTerms) { docLen[i] = 1; totalLen++ }
@@ -239,24 +245,15 @@ async function openStore({ quotesOnly = false, withTerms = !quotesOnly } = {}) {
   return store
 }
 
-// 派生索引版预激活：FTS 只负责找候选，episode 元数据从 SQLite 读；
-// 索引缺失/出错返回 null，调用方回退到原来的全量 prime。
-function primeFromIndex({ rows, episodes, recent }, recencyOf, opts = {}) {
+// FTS 按 rank 升序返回，每段第一条就是该段最高分。
+function indexedGroups({ rows, episodes }) {
   const byId = new Map(episodes.map(e => [e.id, e]))
-  const recentIds = new Set(recent.map(e => e.id))
-  const freshCut = Date.now() - (opts.freshMin || 20) * 60 * 1000
   const groups = new Map()
   for (const r of rows) {
     const ep = byId.get(r.episode_id)
-    if (!ep) continue
-    if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
-    if (opts.excludeSid && ep.sid === opts.excludeSid) continue
-    const ageDays = Math.max(0, (Date.now() - ep.endTs) / 86400000)
-    const score = (-Number(r.rank || 0)) * recencyOf(ageDays, ep.salience, ep.emotion, recency) * (1 + (ep.salience || 0))
-    const g = groups.get(ep.id)
-    if (!g || score > g.score) groups.set(ep.id, { ep, score })
+    if (ep && !groups.has(ep.id)) groups.set(ep.id, { ep, score: -r.rank })
   }
-  return [...groups.values()].sort((a, b) => b.score - a.score).slice(0, opts.max || cfg.primeMax)
+  return groups.values()
 }
 
 // ————————————————————— 排版 —————————————————————
@@ -500,7 +497,16 @@ function recordToolResult(p, cwd, sid) {
     source: { type: 'hook.post_tool', callId },
   }
   const saved = append(cwd, result)
-  if (saved === 0 && entry) pending.take(key, entry)
+  const completed = saved === 0 && entry && pending.take(key, entry)
+  if (completed?.test && !test && evidence && name === 'Bash' && !agent && nativeTurn(p)
+    && !p.error && !p.is_error && response?.stdout_bytes > 0 && response.stdout === undefined && response.content === undefined) {
+    // Native Bash only reports counts here. Pin the test version again at exit,
+    // before later edits can restore the original bytes.
+    const after = tests?.beginTest({ tool: name, input: args, cwd: p.cwd, sid, turn: p.turn_id, callId })
+    if (isDeepStrictEqual(after, completed.test)) {
+      pending.put(evidenceKey(sid, callId, p.turn_id), { sid, callId, test: after, receipt: evidence.sha256 })
+    }
+  }
 
   // 子智能体回来：结果全文存证据，附耗时与成败
   if (isAgentTool(name)) {
@@ -516,6 +522,66 @@ function recordToolResult(p, cwd, sid) {
     })
   }
   if (saved === 0) projectArtifacts(cwd, result)
+}
+
+const evidenceKey = (sid, callId, turn) => sha256(JSON.stringify([sid, callId, turn]))
+const nativeTurn = p => p.turn_id && p.turn_id === p.generation_id && !p.agent_id && !p.subagent_id
+  && (!p.agent_type || AGENT_TYPE_NOISE.test(p.agent_type))
+
+function transcriptResponse(result, receipt) {
+  const text = result.output?.text
+  const raw = result.providerData.toolResult?.rawResponse
+  if (!raw || result.providerData.toolResult.content !== text || typeof text !== 'string'
+    || sha256(JSON.stringify(raw)) !== receipt || raw.interrupted !== false || raw.sandboxDenied !== false
+    || raw.truncated || raw.signal !== null || raw.stderr_bytes !== 0 || raw.stdoutBytesTruncated !== 0 || raw.stderrBytesTruncated !== 0) return
+  const match = /^Stdout: ([\s\S]*)\nStderr: \(empty\)\nExit Code: ([01])\nSignal: \(none\)$/.exec(text)
+  if (!match || raw.exitCode !== Number(match[2]) || raw.stdout_bytes !== Buffer.byteLength(match[1])) return
+  if (raw.exitCode === 1) {
+    if (raw.is_error !== true || !raw.error || !text.startsWith(raw.error) || raw.tool_error_code !== '8002') return
+  } else if (raw.is_error || raw.error || raw.tool_error_code !== '0') return
+  // A normal exit 1 is a completed test run. Keep the original error receipt intact.
+  return { ...raw, is_error: false, error: null, truncated: false, stdout: match[1] }
+}
+
+// WorkBuddy writes the complete Bash output to its transcript after PostToolUse.
+// Only this session's pending tests need the bounded tail, never a startup hook.
+async function completeTests(p, sid) {
+  const turn = p.turn_id
+  if (!casesEnabled || !cfg.captureTools || !sid || !nativeTurn(p)
+    || !p.transcript_path || !p.cwd || p.is_truncation_recovery) return
+  const waiting = new Map()
+  for (const [key, entry] of Object.entries(pending.read())) {
+    if (entry?.receipt && entry.sid === sid && entry.test?.turn === turn && key === evidenceKey(sid, entry.callId, turn)) {
+      waiting.set(entry.callId, { key, entry, rows: [] })
+    }
+  }
+  if (!waiting.size) return
+  const config = process.env.WORKBUDDY_CONFIG_DIR || process.env.CODEBUDDY_CONFIG_DIR || join(homedir(), '.workbuddy')
+  const file = realpathSync.native(p.transcript_path)
+  if (basename(file) !== sid + '.jsonl' || dirname(dirname(file)) !== join(realpathSync.native(config), 'projects')) return
+  for (const line of tailLines(file, 200, 1024 * 1024)) {
+    let row
+    try { row = JSON.parse(line) } catch { continue }
+    if (row?.sessionId === sid && row.providerData?.conversationRequestId === turn) waiting.get(row.callId)?.rows.push(row)
+  }
+  const { finishTest } = await import('./memory-regression.mjs')
+  for (const [callId, { key, entry, rows }] of waiting) {
+    const [call, result] = rows
+    if (rows.length !== 2 || call.type !== 'function_call' || !call.id || result.type !== 'function_call_result'
+      || result.parentId !== call.id || result.status !== 'completed' || result.output?.type !== 'text'
+      || rows.some(row => row.name !== 'Bash' || row.cwd !== p.cwd)) continue
+    let input
+    try { input = JSON.parse(call.arguments) } catch { continue }
+    if (input?.command !== entry.test.command) continue
+    const response = transcriptResponse(result, entry.receipt)
+    const caseTest = finishTest(entry.test, { tool: call.name, input, cwd: p.cwd, turn, response })
+    const evidence = caseTest && saveEvidence(result.output.text)
+    if (!evidence || !pending.take(key, entry)) continue
+    const saved = append(p.cwd, { who: 'act', sid, turnID: turn, callId, tool: call.name, ts: entry.ts,
+      type: 'test/observation', status: 'completed', caseTest, evidence, text: entry.test.command,
+      eventKey: `test:${key}`, source: { type: 'hook.stop', callId, receipt: entry.receipt } })
+    if (saved !== 0) pending.put(key, entry)
+  }
 }
 
 function projectArtifacts(cwd, result, existingKeys = null) {
@@ -557,13 +623,32 @@ function assistantText(payload, fallback) {
   return payload.transcript_path ? tailTranscript(payload.transcript_path) : ''
 }
 
-function recordSpeech(cwd, sid, text, { turn_id: turnID }, role, messageID) {
+function recordSpeech(cwd, sid, text, { turn_id: turnID, generation_id }, role, messageID, indexDb) {
   const user = role === 'user'
+  const key = messageID || (turnID && turnID === generation_id && `generation:${turnID}:${sha256(text)}`)
   return append(cwd, {
     who: user ? 'he' : 'me', sid, text, type: `${role}/message`, messageID, turnID,
-    eventKey: messageID ? `${role}:${sid || ''}:${messageID}` : null,
+    eventKey: key ? `${role}:${sid || ''}:${key}` : null,
     source: { type: user ? 'hook.user_prompt' : 'hook.stop', messageID },
-  })
+  }, indexDb)
+}
+
+async function promptBlock(prompt, sid, indexDb) {
+  const indexed = promptIndex(ROOT, prompt, tokenize, sid, cfg.arrivalEpisodes, indexDb)
+  const store = indexed ? null : await openStore({ withTerms: false })
+  let opening = indexed?.arrival
+  if (opening) opening.marks = readMarks()
+  if (!indexed && sid && !store?.docs.some(row => row?.sid === sid && row.who === 'he')) {
+    opening = store || { episodes: [], marks: readMarks() }
+  }
+  let hits = []
+  if (indexed?.rows.length || store) {
+    const { priming, rankPriming } = await import('./retrieve.mjs')
+    const opts = { max: cfg.primeMax, excludeSid: sid, recency, maxDf: cfg.primeMaxDf, freshMin: cfg.primeFreshMin }
+    hits = indexed ? rankPriming(indexedGroups(indexed), indexed.recent, { ...opts, freshMin: opts.freshMin || 20 })
+      : priming(store, prompt, opts)
+  }
+  return { opening: !!opening, block: [opening && arriveBlock(opening), primeBlock(hits)].filter(Boolean).join('\n\n') }
 }
 
 async function runHook(p) {
@@ -574,6 +659,7 @@ async function runHook(p) {
   if (!cfg.captureTools && ['PreToolUse', 'PostToolUse', 'SubagentStop'].includes(ev)) return
   const cwd = p.cwd || process.env.CODEBUDDY_PROJECT_DIR || process.cwd()
   const sid = p.session_id || null
+  if (typeof p.generation_id === 'string' && p.generation_id.trim()) p.turn_id ??= p.generation_id
 
   if (ev === 'SessionStart') {
     sessionStart(p)
@@ -585,32 +671,24 @@ async function runHook(p) {
     const prompt = original.trim()
     if (!prompt) return
     if (prompt.startsWith('/') && prompt.length < 40) return
-    let block = ''
+    const indexDb = index.openPromptIndex(ROOT)
     try {
-      const { priming, recencyOf } = await import('./retrieve.mjs')
-      const indexed = promptIndex(ROOT, prompt, tokenize, sid, cfg.arrivalEpisodes)
-      const store = indexed ? null : await openStore()
-      let opening = indexed?.arrival
-      if (opening) opening.marks = readMarks()
-      if (!indexed && sid && !store?.docs.some(row => row?.sid === sid && row.who === 'he')) {
-        opening = store || { episodes: [], marks: readMarks() }
+      let block = '', opening
+      try { ({ block, opening } = await promptBlock(prompt, sid, indexDb)) } catch (error) { diag('醒来或预激活失败：' + error.message) }
+      let hint
+      if (process.env.MEMORY_CASE_RECALL === 'auto' && !p.is_internal_continuation && sid && p.turn_id != null && p.cwd) {
+        try {
+          hint = prompt.includes('`') && (await import('./memory-case-prompt.mjs')).promptCaseLookup(prompt, { adapter: 'workbuddy', root: ROOT, cwd, sid,
+            turn: p.turn_id, read: '用 mem.mjs show 回读' })?.()
+          if (!hint && opening && process.env.MEMORY_CASE_SOURCES) {
+            hint = (await import('./memory-method-recall.mjs')).methodGuide({ cwd }, new URL(import.meta.url))
+          }
+        } catch (error) { diag('案例查找失败：' + error.message) }
       }
-      const opts = { max: cfg.primeMax, excludeSid: sid, freshMin: cfg.primeFreshMin }
-      const hits = indexed ? primeFromIndex(indexed, recencyOf, opts)
-        : store ? priming(store, prompt, { ...opts, maxDf: cfg.primeMaxDf, recency }) : []
-      block = [opening && arriveBlock(opening), primeBlock(hits)].filter(Boolean).join('\n\n')
-    } catch (error) { diag('醒来或预激活失败：' + error.message) }
-    let hint
-    if (process.env.MEMORY_CASE_RECALL === 'auto' && sid && p.turn_id != null && p.cwd && prompt.includes('`')) {
-      try {
-        const { promptCaseLookup } = await import('./memory-case-prompt.mjs')
-        hint = promptCaseLookup(prompt, { adapter: 'workbuddy', root: ROOT, cwd, sid,
-          turn: p.turn_id, read: '用 mem.mjs show 回读' })?.()
-      } catch (error) { diag('案例查找失败：' + error.message) }
-    }
-    const saved = recordSpeech(cwd, sid, original, p, 'user', p.message_id || p.prompt_id || null)
-    if (hint && saved === 0) block = [hint, block].filter(Boolean).join('\n\n')
-    if (block) writeOut({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } })
+      const saved = recordSpeech(cwd, sid, original, p, 'user', p.message_id || p.prompt_id || null, indexDb)
+      if (hint && saved === 0) block = [hint, block].filter(Boolean).join('\n\n')
+      if (block) writeOut({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: block } })
+    } finally { indexDb?.close() }
     return
   }
 
@@ -642,6 +720,7 @@ async function runHook(p) {
   }
 
   if (ev === 'Stop') {
+    try { await completeTests(p, sid) } catch (error) { diag('测试输出核验失败：' + error.message) }
     const text = assistantText(p)
     if (!text) return
     recordSpeech(cwd, sid, text, p, 'assistant', p.message_id || p.assistant_message_id || null)
@@ -736,6 +815,7 @@ if (cmd === 'remember') {
 }
 
 const store = await openStore({
+  withRecords: ['stats', 'health', 'verify', 'sync', 'replay', 'show'].includes(cmd),
   quotesOnly: quotesOnly && quoteFlags.passages,
   withTerms: cmd === 'stats' || cmd === 'prime' || (cmd === 'recall' && !(quotesOnly && quoteFlags.passages)),
 })

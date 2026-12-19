@@ -1,27 +1,9 @@
 // Content addressed local evidence. Blobs are never included in automatic context.
 import fs from 'node:fs'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
-import { sha256, writeDurably } from './mem-journal-files.mjs'
+import { putBlob, sha256 } from './mem-journal-files.mjs'
 
-export { sha256 }
-
-export function putBlob(root, value) {
-  const bytes = Buffer.isBuffer(value) ? value : Buffer.from(String(value), 'utf8')
-  const hash = sha256(bytes)
-  const directory = path.join(root, 'blobs')
-  fs.mkdirSync(directory, { recursive: true })
-  const file = path.join(directory, hash)
-  if (!fs.existsSync(file)) {
-    const tmp = path.join(directory, '.writing-' + randomUUID())
-    writeDurably(tmp, bytes, 'wx')
-    try {
-      try { fs.linkSync(tmp, file) } catch (error) { if (error.code !== 'EEXIST') throw error }
-    } finally { fs.rmSync(tmp, { force: true }) }
-  }
-  if (sha256(fs.readFileSync(file)) !== hash) throw new Error('Existing evidence blob is corrupt: ' + hash)
-  return { sha256: hash, bytes: bytes.length }
-}
+export { putBlob, sha256 }
 
 export function readBlob(root, hash) {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Invalid blob hash')

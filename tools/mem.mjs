@@ -52,8 +52,16 @@ const fmt = (d) => {
 if (cmd === 'add') {
   const { text, flags } = parseArgs(rest)
   if (!text) { console.error('要写点什么'); process.exit(2) }
-  const r = append({ who: 'assistant', kind: flags.kind || 'note', text, ws: flags.ws || '', sid: flags.sid || 'cli' })
-  console.log('+' + r.seq)
+  try {
+    const row = append({ who: 'assistant', kind: flags.kind || 'note', text, ws: flags.ws || '', sid: flags.sid || 'cli' },
+      { lockTimeout: 60000 })
+    console.log('+' + row.seq)
+  } catch (error) {
+    if (error.code === 'ELOCKED') console.error('等待记忆库写锁超过 60 秒，未追加记录。')
+    else if (['EPERM', 'EACCES'].includes(error.code)) console.error(`记忆库操作权限受限（${error.code}），请检查写入权限。`, error.message)
+    else throw error
+    process.exitCode = 1
+  }
 } else if (cmd === 'remember') {
   const { text, flags } = parseArgs(rest)
   if (!text) { console.error('要记什么'); process.exit(2) }

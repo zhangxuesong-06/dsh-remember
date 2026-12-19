@@ -53,6 +53,18 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
     const context = child
       ? { sid, root: ledger.dir, cwd, pending: new Map(), historical: true }
       : { sid }
+    const batch = []
+    const flush = () => {
+      if (!batch.length) return
+      ledger.integrity.locked(() => {
+        for (const record of batch) {
+          if (ledger.append({ ...record, sid }, { dedupe: false, deferIntegrity: reconcile, writer }) === -1) continue
+          if (child) subagentAdded += 1
+          else added += 1
+        }
+      })
+      batch.length = 0
+    }
     let lastSeq = null
     for (const event of events) {
       const key = eventKey(event)
@@ -66,15 +78,16 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
       const accepted = child ? filterSubagentRecords(records, { sid, header, seenTask }) : records
       for (const record of accepted) {
         if (legacyRecords.has(fingerprint(sid, record))) continue
-        if (ledger.append({ ...record, sid }, { dedupe: false, deferIntegrity: reconcile, writer }) === -1) continue
-        if (child) subagentAdded += 1
-        else added += 1
+        batch.push(record)
+        if (batch.length >= 128) flush()
       }
+      if (!reconcile) flush()
       if (key !== null) {
         if (reconcile) lastSeq = Math.max(lastSeq ?? key, key)
         else ledger.noteSeq(sid, key)
       }
     }
+    flush()
     if (lastSeq !== null) ledger.noteSeq(sid, lastSeq)
   }
   if (added || subagentAdded) {

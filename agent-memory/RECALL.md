@@ -41,7 +41,9 @@ DSH 和 WorkBuddy 的流里九成是 `tool/call` / `tool/result`。默认只收�
 
 `observed` 保留实际观察。`verified` 要求同一项目、会话和轮次内，同一版本的测试先断言失败、后通过。提示和方法发布会重新核对当前测试文件、用户原话、失败输出和通过输出。两份输出必须可逐字回读且内容有别。
 
-OpenCode、DSH、WorkBuddy 和 ZCode 接入单项 Node TAP 识别。使用 `node --test --test-reporter=tap test/example.test.mjs`，在项目根执行，保留前后版本、结构化退出码和完整输出。测试文件的相对路径以工具执行时的工作目录为准。一个 Git 仓库内的多个子项目可以查到同一份历史，核验案例时还要匹配测试的执行目录。DSH 按工作区或身份线的账本及当前可信目录核验。DSH、WorkBuddy 和 ZCode 还依赖宿主提供调用编号、轮次和明确的 `truncated: false`。中断、退出码冲突、跳过或测试文件改动均保留为观察。Codex 的 `PostToolUse` 捕获工具结果，现有接线缺少执行前版本，可查证已有案例。
+OpenCode、DSH、WorkBuddy 和 ZCode 支持单项 Node TAP 识别。使用 `node --test --test-reporter=tap test/example.test.mjs`，也可在 `--test` 后加 `--test-isolation=none`。测试文件的相对路径以工具执行时的工作目录为准。同一 Git 仓库内的多个子项目可以查到同一份历史，核验案例时还要匹配原执行目录。DSH 按工作区或身份线的账本及当前可信目录核验。中断、输出不完整、退出码冲突、跳过或测试文件改动均保留为观察。Codex 默认捕获工具结果并核验已有案例。可选的[测试取证安装](../codex-memory/README.md#可选的单项测试取证)会核对执行前后的版本和本轮宿主终态。
+
+每次测试都要核对调用编号、轮次、文件前后版本、退出码和完整输出。普通结果须明确 `truncated: false`。DSH 桌面端的 `pwsh` 用前台作业的完整标准输出核对工具结果。WorkBuddy 原生 Bash 的钩子只给字节数时，在 `Stop` 核对当前会话记录的末尾，最多读取 200 行和 1 MiB。ZCode 的 Bash 成功回执按两个输出流核对字节数和截断标志，失败回执在 `Stop` 读宿主库核对唯一的执行终态。后两端补齐证据时追加 `test/observation`，原工具结果仍可逐字回读。
 
 | 宿主 | 查询和回读 |
 | --- | --- |
@@ -55,7 +57,9 @@ OpenCode、DSH、WorkBuddy 和 ZCode 接入单项 Node TAP 识别。使用 `node
 
 共享 CLI 的 `--source` 可指向显式登记的别名。`MEMORY_CASE_SOURCES` 接收 JSON，例如 `{"old":{"adapter":"opencode","root":"C:/isolated/ledger","project":"C:/isolated/previous","fromProject":"C:/isolated/current"}}`。在 `fromProject` 用 `recall "export_id" --cases --source old` 查询，并用 `show "<case 引用>" --source old` 回读。撤去别名即撤回后续访问。DSH 别名的 `root` 指单独的工作区或身份线账本。
 
-五端 `auto` 可从用户任务中识别用反引号标出的测试相对路径和测试名，例如「检查 `codec.test.mjs` 的 `codec preserves zero`」。当前项目中唯一匹配的已验证案例才有资格提示。Codex 在用户提交时查找。DSH 在当前账本接纳原话前查找，发送上下文时复核身份线并送达一次。WorkBuddy 在带会话、轮次和目录的首条有效提交中合并提示，重复事件跳过。
+来源表必须是以别名为键的 JSON 对象。普通来源省略 `methods` 或使用布尔值 `false`。仅发布方法的来源使用布尔值 `true`。数组形式的来源表、缺失的别名和字符串 `"true"` 等非布尔配置均被拒绝。
+
+五端 `auto` 可从用户任务中识别用反引号标出的测试相对路径和测试名，例如「检查 `codec.test.mjs` 的 `codec preserves zero`」。当前项目中唯一匹配的已验证案例才有资格提示。Codex 在用户提交时查找。DSH 桌面端在 `agent/inbox/claimed` 确认本轮输入后准备查找，组装首请求时复核身份线和证据。原话入账时按消息和 RPC 编号匹配轮次。WorkBuddy 在带会话、轮次和目录的首条有效提交中合并提示，重复事件跳过。
 
 OpenCode 还会在当前项目根读到测试锚点后补查。首次可能写入后跳过首次提示。同轮规范历史出现新的已完成压缩记录时，复核原证据后允许补发同一条。每次提示最多 512 UTF-8 字节，每轮合计最多 1,536 字节。
 
@@ -72,6 +76,8 @@ ZCode 的 `auto` 在用户提交任务时查找同项目的已验证案例。提
 Windows 上加 `--steady 6` 可用同一个探针测试常驻 `opencode serve`。三轮轮换组序，每组启动独立的隔离服务，预热一个任务后连续测五个任务。手动组实际调用短条目查询与逐字回读，自动组核对首次写入前的送达。`maxSampledWorkingSet` 是预热后工作集采样最大值，`peakWorkingSet` 是 Windows 记录的进程寿命峰值，可能包含预热。维护进程、CLI 客户端和模型提供方的内存不计入宿主数据。这个模式使用脚本化提供方。
 
 OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-index-sync` 或 `--case-index-rebuild` 维护案例索引。其余四端在上述 CLI 使用 `case-index-sync` 或 `case-index-rebuild`，DSH 在命令后附工作区。升级 v3 后从源账本生成新版索引，首次回填期间可能返回 `unavailable` 或 `stale`。v2 派生文件留给旧版回退。设 `MEMORY_CASE_RECALL=off` 或清除这个变量会关闭案例查找、自动提示和案例索引的后台更新。已保存的完整 `case:` 引用仍可在授权范围内逐字回读，OpenCode 的临时短号仅供收到提示的会话和轮次使用。
+
+显式重建会在同一事务内合并 SQLite FTS5 索引段，可能临时增加磁盘占用，释放的页可供索引后续写入复用。日常增量同步和启动钩子不会触发这项全量合并。
 
 ### 三组模型对照
 
@@ -95,6 +101,10 @@ OpenCode 可用 `node tools/mem-maintenance.mjs --root "<账本目录>" --case-i
 自动组的负例也要记录送达情况。核对完整请求轨迹并确认全程没有案例提示时，填写 `"trace": {"delivered": null}`。如果出现提示，记录首次送达的事件序号。观测缺失时省略该字段，验证器会保留静默待验状态。
 
 ### 开发中途跨项目回查试验
+
+在 `auto` 下，当前项目和身份线具备匹配的 `methods: true` 授权时，五端可以提供简短的操作指引。遇到意外的测试失败，先读相关实现，等读取结果返回后再用操作对象和判断条件查找方法。报错可以作为补充。拿到原文后重读实现，核对适用范围与排除条件，再决定是否采用并运行回归。查空则独立排查。指引本身不包含历史项目、具体故障或答案，模型可能不执行。查询和回读会各自复核授权。未授权、`manual` 和 `off` 都没有这条自动指引。
+
+Codex 在用户提交时检查最近 32 条、最多 64 KiB 的会话痕迹，抑制重复指引。会话跨出这个窗口后可能再次出现。WorkBuddy 和 ZCode 在首次提示时处理，OpenCode 和 DSH 在组装模型上下文时处理。指引不写入用户原话。
 
 仓库内的 `node agent-memory/method-recall.mjs recall "观察到的症状"` 查询显式登记的方法发布账本。`MEMORY_CASE_SOURCES` 的条目沿用 `adapter`、`root`、`project` 和 `fromProject`，另加 `"methods":true`。该标记用于已授权发布的独立账本，原项目账本沿用原有授权。检索先筛出方法发布记录，再按完整方法 ID、标题、线索和适用条件匹配。验证输出只用于回读。单个 ID 碎片或孤立的辅助词不足以触发回读。全部来源合计最多三条、共 3,072 UTF-8 字节。
 

@@ -1,11 +1,14 @@
 // 固定载荷跑一遍钩子：验证落盘、去重、证据、产物、账本和 MCP。
 // 全程用临时 ZCODE_MEM_HOME，不碰真实库。
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync, appendFileSync, utimesSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, statSync, appendFileSync, utimesSync, readdirSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { sha256 } from './lib/evidence.mjs'
+import { createIntegrity, sha256 } from './lib/evidence.mjs'
+import { Ledger } from './lib/store.mjs'
+import { Ledger as DshLedger } from '../dsh-memory/lib/store.mjs'
+import assert from 'node:assert/strict'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const HOOK = join(HERE, 'bin', 'hook.mjs')
@@ -21,6 +24,108 @@ mkdirSync(store, { recursive: true })
 // 临时目录默认在 AppData\Local\Temp 下，正式配置会把那里排除掉；测试里显式放开。
 writeFileSync(join(store, 'config.json'), JSON.stringify({ enabled: true, exclude: [], workspaces: [] }), 'utf8')
 const env = { ...process.env, ZCODE_MEM_HOME: store, ZCODE_PROJECT_DIR: ws, ZCODE_DISABLE_MAINTENANCE: '1' }
+
+// Reopening and following a live ledger must agree on physical line numbers.
+{
+  const dir = mkdtempSync(join(root, 'physical-'))
+  const file = join(dir, 'stream.jsonl')
+  const row = JSON.stringify({ who: 'he', text: '逐字回读 🌏', ts: 1 })
+  const marks = join(dir, 'marks.jsonl')
+  const prefix = 'null\n[]\n' + row + '\n{"text":'
+  writeFileSync(marks, prefix)
+  writeFileSync(file, 'null\n' + row.slice(0, 12))
+  const ledger = new Ledger(dir).open()
+  assert.deepEqual(ledger.facts().map(item => item.text), ['逐字回读 🌏'])
+  assert.throws(() => ledger.mark({ text: '不能拼接笔记' }), /tail/)
+  assert.equal(readFileSync(marks, 'utf8'), prefix)
+  assert.deepEqual(ledger.docs, [null])
+  assert.equal(ledger.syncTail(), 0)
+  assert.throws(() => ledger.append({ who: 'he', text: '不可拼接到半行' }), /tail/)
+  assert.equal(readFileSync(file, 'utf8'), 'null\n' + row.slice(0, 12))
+  appendFileSync(file, row.slice(12) + '\n\n{bad}\n[]\n' + row + '\n')
+  assert.equal(ledger.syncTail(), 2)
+  assert.equal(ledger.syncTail(), 0)
+  assert.equal(ledger.fullRecord(5, { exact: true }).text, '逐字回读 🌏')
+  ledger.close()
+  const reopened = new Ledger(dir).open()
+  assert.deepEqual(reopened.docs, ledger.docs)
+  reopened.close()
+}
+
+// A restored file can have the same byte count or a larger, unrelated prefix.
+for (const Reader of [Ledger, DshLedger]) {
+  const dir = mkdtempSync(join(root, 'restore-'))
+  const file = join(dir, 'stream.jsonl')
+  const row = text => JSON.stringify({ who: 'he', sid: 'one', text, ts: 10 }) + '\n'
+  writeFileSync(file, row('first'))
+  const reader = new Reader(dir).open()
+  const refresh = () => Reader === Ledger ? reader.syncTail() : reader.refresh()
+  assert.equal(reader.fullRecord(0, { exact: true }).text, 'first')
+  const docs = reader.docs
+  refresh()
+  assert.equal(reader.docs, docs)
+  writeFileSync(file, row('other'))
+  utimesSync(file, 100, 100)
+  refresh()
+  assert.equal(reader.docs[0].text, 'other')
+  assert.equal(reader.fullText(0), 'other')
+  renameSync(file, file + '.previous')
+  writeFileSync(file, row('third') + row('extra'))
+  refresh()
+  assert.equal(reader.fullRecord(0, { exact: true }).text, 'third')
+  assert.equal(reader.docs[0].text, 'third')
+  assert.equal(reader.docs.length, 2)
+  const original = reader.docs
+  appendFileSync(file, row('later'))
+  refresh()
+  if (Reader === Ledger) assert.equal(reader.docs, original)
+  assert.equal(reader.docs[2].text, 'later')
+  assert.ok(reader.append({ who: 'he', sid: 'one', text: 'first' }) >= 0)
+  const fresh = reader.docs
+  refresh()
+  assert.equal(reader.docs, fresh)
+  reader.close()
+  writeFileSync(file, readFileSync(file, 'utf8').replace('third', 'newer'))
+  utimesSync(file, 500, 500)
+  const reopened = new Reader(dir).open()
+  assert.equal(reopened.fullText(0), 'newer')
+  assert.ok(!JSON.stringify(reopened.episodes).includes('third'))
+  reopened.close()
+}
+
+// Only the last segment needs to be rebuilt after a verified append.
+{
+  const dir = mkdtempSync(join(root, 'segments-'))
+  const file = join(dir, 'stream.jsonl')
+  const add = (sid, ts, text) => appendFileSync(file, JSON.stringify({ sid, ts, who: 'he', text }) + '\n')
+  const reopen = options => {
+    const ledger = new Ledger(dir, options)
+    let built = 0
+    const annotate = ledger._annotate.bind(ledger)
+    ledger._annotate = ep => { built++; return annotate(ep) }
+    ledger.open()
+    ledger.close()
+    return { episodes: ledger.episodes, built }
+  }
+  for (let i = 0; i < 12; i++) add(`old-${i}`, 100 + i, 'sealed episode ' + i)
+  add('latest', 9000000, 'new meeting')
+  const initial = reopen()
+  add('latest', 1, 'late arrival')
+  const updated = reopen()
+  assert.equal(updated.built, 1)
+  assert.equal(updated.episodes.at(-1).newMeeting, true)
+  assert.equal(updated.episodes.at(-1).turns, 2)
+  assert.deepEqual(updated.episodes.slice(0, -1), initial.episodes.slice(0, -1))
+  const cache = join(dir, 'state.json')
+  writeFileSync(cache, JSON.stringify({ ...JSON.parse(readFileSync(cache)), episodes: null }))
+  assert.deepEqual(reopen().episodes, updated.episodes)
+  writeFileSync(file, readFileSync(file, 'utf8').replace('sealed episode 0', 'edited episode 0'))
+  assert.match(reopen().episodes[0].title, /edited/)
+  add('latest', 9000100, 'new turn')
+  const changed = reopen({ maxTurnsPerEpisode: 1 })
+  assert.equal(changed.built, 15)
+  assert.equal(changed.episodes.length, 15)
+}
 
 let pass = 0
 let fail = 0
@@ -62,12 +167,63 @@ function output(res) {
   try { return JSON.parse(res.stdout) } catch { return { __bad: res.stdout } }
 }
 
+// A prompt and its derived title share a durable append. Each event still deduplicates independently.
+{
+  const dir = mkdtempSync(join(root, 'prompt-'))
+  const file = join(dir, 'stream.jsonl')
+  const count = join(dir, 'count.cjs')
+  writeFileSync(count, `const fs = require('node:fs'), open = fs.openSync
+    fs.openSync = (file, flags, ...rest) => {
+      if (String(file).endsWith('stream.jsonl') && String(flags).startsWith('a')) console.error('append-stream')
+      return open(file, flags, ...rest)
+    }`)
+  const cfg = { ...env, ZCODE_MEM_HOME: dir, NODE_OPTIONS: '--require "' + count.replaceAll('\\', '/') + '"' }
+  writeFileSync(join(dir, 'config.json'), '{"exclude":[]}')
+  const event = { hook_event_name: 'UserPromptSubmit', prompt: ' 龙🌏\r\n第二行 ', session_id: 's1' }
+  const first = hook(event, cfg)
+  assert.equal(first.stderr.match(/append-stream/g)?.length, 1, first.stderr)
+  const bytes = readFileSync(file)
+  const rows = bytes.toString().trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.map(r => r.type), ['user/message', 'session/title'])
+  assert.equal(rows[0].text, event.prompt)
+  hook(event, cfg)
+  assert.deepEqual(readFileSync(file), bytes)
+  const other = mkdtempSync(join(root, 'retry-'))
+  writeFileSync(join(other, 'config.json'), '{"exclude":[]}')
+  const stream = join(other, 'stream.jsonl')
+  writeFileSync(stream, JSON.stringify(rows[1]).replace('title:s1', 'title:\\u00731') + '\n')
+  hook(event, { ...cfg, ZCODE_MEM_HOME: other })
+  assert.deepEqual(readFileSync(stream, 'utf8').trim().split('\n').map(line => JSON.parse(line).type), ['session/title', 'user/message'])
+  for (const home of [dir, other]) {
+    const saved = JSON.parse(readFileSync(join(home, 'integrity.json'))).files['stream.jsonl']
+    assert.equal(saved.records, 2)
+    assert.equal(saved.sha256, sha256(readFileSync(join(home, 'stream.jsonl'))))
+  }
+  const integrity = createIntegrity(dir)
+  const checkpoint = join(dir, 'integrity.json')
+  const valid = JSON.stringify(rows[0]) + '\n'
+  appendFileSync(file, valid + valid)
+  integrity.record('stream.jsonl', valid + valid)
+  assert.equal(JSON.parse(readFileSync(checkpoint)).files['stream.jsonl'].records, 4)
+  const before = readFileSync(checkpoint)
+  const invalid = valid + JSON.stringify({ ...rows[0], text: '被改动了' }) + '\n' + valid
+  appendFileSync(file, invalid)
+  assert.throws(() => integrity.record('stream.jsonl', invalid), /hash mismatch/)
+  assert.deepEqual(readFileSync(checkpoint), before)
+}
+
 console.log('1) 开场与压缩')
 {
   const res = hook({ hook_event_name: 'SessionStart', source: 'startup' })
   ok('退出码 0', res.code === 0, res.stderr)
   ok('普通开场保持静默', !res.stdout)
+  const backup = join(store, 'config.json.bak')
+  utimesSync(backup, 1, 1)
   const compact = output(hook({ hook_event_name: 'SessionStart', source: 'compact' }))
+  assert.equal(statSync(backup).mtimeMs, 1000, '重启进程时不重写相同配置备份')
+  writeFileSync(backup, '{}')
+  hook({ hook_event_name: 'SessionStart', source: 'startup' })
+  assert.equal(readFileSync(backup, 'utf8'), readFileSync(join(store, 'config.json'), 'utf8'))
   ok('压缩后仍提示回读', compact?.hookSpecificOutput?.additionalContext?.includes('上下文刚被压缩'))
 }
 
@@ -172,6 +328,43 @@ console.log('9) MCP server')
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'recall', arguments: { query: '共享库' } } },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'trace', arguments: { query: '同一句话重放两次' } } },
   ].map((r) => JSON.stringify(r)).join('\n') + '\n'
+  const handshake = reqs.split('\n').slice(0, 2).join('\n') + '\n'
+  // ZCode on Windows uses a disposable connection for server/discover, with stderr sent to NUL.
+  const discover = (name = 'zcode', id = 'server-discover-probe-1', version = '2026-07-28') => JSON.stringify({
+    jsonrpc: '2.0', id, method: 'server/discover', params: { _meta: {
+      'io.modelcontextprotocol/clientInfo': { name }, 'io.modelcontextprotocol/protocolVersion': version,
+    } },
+  }) + '\n'
+  const probeEnv = { ...env, ZCODE_PLUGIN_ROOT: HERE }
+  function exchange(input, stderr = 'ignore', options = probeEnv) {
+    const result = spawnSync(process.execPath, [MCP], { env: options, input, stdio: ['pipe', 'pipe', stderr], encoding: 'utf8', timeout: 10000 })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout.trim().split('\n').map(JSON.parse)
+  }
+  for (const replies of [
+    exchange(discover() + handshake, 'pipe'), exchange(discover('other') + handshake),
+    exchange(discover('zcode', 77) + handshake), exchange(discover() + handshake, 'ignore', { ...probeEnv, ZCODE_PLUGIN_ROOT: '' }),
+    exchange(discover('zcode', undefined, 'other') + handshake),
+    exchange(handshake + discover() + handshake),
+  ]) {
+    assert.equal(replies.find(r => r.error)?.error.code, -32601)
+    assert.ok(replies.at(-1).result.tools.length >= 5)
+  }
+  const discovery = exchange(discover() + handshake)
+  assert.equal(discovery[0].id, 'server-discover-probe-1')
+  assert.equal(discovery[0].error.code, -32601)
+  assert.equal(discovery.length, process.platform === 'win32' ? 1 : 3, 'only the disposable probe ends after its response')
+  const guard = `import { registerHooks } from 'node:module'
+    registerHooks({ resolve(name, context, next) {
+      if (/(?:memory-case-|memory-method-recall|store\\.mjs|assemble\\.mjs)/.test(name)) throw Error(name)
+      return next(name, context)
+    } })`
+  const noSources = { ...env }
+  delete noSources.MEMORY_CASE_SOURCES
+  const init = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(guard), MCP],
+    { input: handshake, env: noSources, encoding: 'utf8', timeout: 10000 })
+  assert.equal(init.status, 0, init.stderr)
+  assert.equal(JSON.parse(init.stdout.trim().split('\n')[1]).result.tools.length, 5)
   const res = spawnSync(process.execPath, [MCP], { input: reqs, env, encoding: 'utf8', timeout: 30000 })
   const out = (res.stdout || '').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
   const byId = new Map(out.map((m) => [m.id, m]))
@@ -488,6 +681,62 @@ console.log('14) auto 在用户未提醒时送 verified 案例提示')
   const fallback = contextOf(hook({ ...event, prompt: prompt.replace(name, longName), turnId: 'long-name' }, autoEnv))
   ok('超出预算时回退紧凑提示', fallback.includes('改动前用 memory_read') && Buffer.byteLength(fallback) <= 512, fallback)
 
+}
+
+// Native Bash failures have a separate PostToolUseFailure and tool_usage receipt.
+{
+  const { DatabaseSync } = await import('node:sqlite')
+  const ledger = mkdtempSync(join(root, 'native-'))
+  const file = join(ledger, 'test.sqlite')
+  const settings = { ...env, MEMORY_CASE_RECALL: 'manual', ZCODE_MEM_HOME: ledger, ZCODE_DB: file }
+  writeFileSync(join(ledger, 'config.json'), JSON.stringify({ exclude: [] }))
+  const db = new DatabaseSync(file)
+  db.exec(`CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+    CREATE TABLE tool_usage (session_id TEXT, turn_id TEXT, tool_call_id TEXT, tool_name TEXT,
+      status TEXT, exit_code INTEGER, output_bytes INTEGER, truncated INTEGER, cancelled_by_user INTEGER, retry_count INTEGER);
+    CREATE TABLE part (session_id TEXT, data TEXT)`)
+  db.prepare('INSERT INTO session VALUES (?, ?, NULL)').run('sess_test', ws)
+  const command = 'node --test --test-reporter=tap native.test.mjs'
+  const testFile = join(ws, 'native.test.mjs')
+  writeFileSync(testFile, 'original')
+  const tap = "TAP version 13\nok 1 - validate receipt\n1..1\n# tests 1\n# pass 1\n# fail 0\n# skipped 0\n# todo 0\n"
+  const error = 'Exit code 1\n' + tap.replace('ok 1', 'not ok 1').replace('1..1', "  code: 'ERR_ASSERTION'\n1..1")
+    .replace('pass 1\n# fail 0', 'pass 0\n# fail 1').trimEnd()
+  const bytes = Buffer.byteLength(error)
+  function send(event, callId, fields) {
+    const res = hook({ hook_event_name: event, tool_name: 'Bash', tool_use_id: callId, tool_input: { command }, ...fields }, settings)
+    assert.equal(res.code, 0, res.stderr)
+  }
+  for (const id of ['bad-output', 'fail', 'wrong-turn', 'truncated', 'other-command', 'duplicate', 'restored']) {
+    send('PreToolUse', id)
+    if (id === 'restored') writeFileSync(testFile, 'modified')
+    send('PostToolUseFailure', id, { error, error_details: { message: error, type: 'tool_execution_failed' } })
+    writeFileSync(testFile, 'original')
+    db.prepare('INSERT INTO tool_usage VALUES (?, ?, ?, ?, ?, 1, ?, ?, 0, 0)').run(
+      'sess_test', id === 'wrong-turn' ? 'other' : 'turn_1', id, 'Bash', 'completed', bytes, Number(id === 'truncated'))
+    const state = { status: 'completed', input: { command: id === 'other-command' ? 'node repair.mjs' : command },
+      output: id === 'bad-output' ? {} : error,
+      metadata: { providerIsError: true, serialization: { truncated: false, originalBytes: bytes, returnedBytes: bytes } } }
+    const insert = () => db.prepare('INSERT INTO part VALUES (?, ?)').run('sess_test', JSON.stringify({ type: 'tool', tool: 'Bash', callID: id, state }))
+    insert()
+    if (id === 'duplicate') insert()
+  }
+  db.close()
+  for (const id of ['success', 'timeout', 'short']) {
+    send('PreToolUse', id)
+    send('PostToolUse', id, { tool_response: { stdout: tap, stderr: '', interrupted: false, status: 'completed',
+      exitCode: 0, timedOut: id === 'timeout', cancelled: false, stdoutTruncated: false, stderrTruncated: false,
+      stdoutBytes: Buffer.byteLength(tap) - Number(id === 'short'), stderrBytes: 0 } })
+  }
+  const stop = turnId => hook({ hook_event_name: 'Stop', turnId, last_assistant_message: 'done' }, settings)
+  const all = () => readFileSync(join(ledger, 'stream.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  stop('other')
+  assert.equal(all().some(row => row.type === 'test/observation'), false)
+  stop('turn_1')
+  stop('turn_1')
+  assert.deepEqual(all().filter(row => row.caseTest).map(row => [row.callId, row.caseTest.passed]),
+    [['success', true], ['fail', false]])
+  assert.equal(all().find(row => row.callId === 'fail' && row.type === 'tool/result').status, 'error')
 }
 
 console.log(`\n${pass} 通过，${fail} 失败`)

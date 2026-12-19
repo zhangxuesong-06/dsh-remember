@@ -1,10 +1,10 @@
 // DSH and ZCode share the journal format. The adapters choose when to refresh and checkpoint.
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
-import { readBytes } from './mem-journal-files.mjs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { readBytes, sameVersion, sha256, stamp, statID } from './mem-journal-files.mjs'
 import { join } from 'node:path'
 import { artifactRecords } from './artifact-files.mjs'
 import { scan, verifyBlobs } from './evidence.mjs'
-import { eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks, recentWindow, speechFingerprint, speechWindow } from './ledger-records.mjs'
+import { appendLedgerLine, eachLedgerLine, encodeMark, encodeRecord, INDEX_CHARS, isSpeech, readMarks, recentWindow, speechFingerprint, speechWindow } from './ledger-records.mjs'
 import { addPostings } from './mem-recall.mjs'
 import { tokenize } from './tokenize.mjs'
 import { episodeAnnotation, episodeLimits, episodeTraces, segmentEpisodes } from './episode-segments.mjs'
@@ -31,6 +31,7 @@ export class LedgerBase {
     this.seqsPath = join(dir, 'seqs.json')
     this.integrity = createIntegrity(dir, ['stream.jsonl', 'marks.jsonl'])
     this._eventKeys = new Set()
+    this._postings = null
 
     this.docs = []            // 按行号索引
     this.episodes = []
@@ -46,32 +47,39 @@ export class LedgerBase {
   _open(readOnly = false) {
     if (!readOnly) {
       mkdirSync(this.dir, { recursive: true })
-      if (!existsSync(this.streamPath)) writeFileSync(this.streamPath, '', 'utf8')
+      if (!existsSync(this.streamPath)) closeSync(openSync(this.streamPath, 'a'))
     }
     this.marks = readMarks(this.marksPath)
 
-    const onDisk = statSync(this.streamPath).size
     let state = null
     try {
       const raw = JSON.parse(readFileSync(this.statePath, 'utf8'))
       if (raw && raw.v === STATE_VERSION) state = raw
     } catch {}
 
-    const usable = !!state && state.streamBytes === onDisk
-    if (usable) {
-      this.episodes = state.episodes || []
-      this.meta = state.meta || {}
-    }
-    // meta 跟「state 里的段落在磁盘上还对不对得上」没关系，别跟着一起丢。
-    // 踩过的：只要流比上次保存时长了一点（几乎每次开会话都长），usable 就是 false，
-    // 于是 meta.anchor 被当成过期数据扔掉，回头 saveState 又把空的写回去——
-    // 结果是锚**每次都重算**，日志里一直显示「新算」，而设计上它该被沿用。
-    if (state && state.meta) this.meta = state.meta
+    // 分段缓存过期时仍要保留身份锚和已接收的事件序号。
+    if (state?.meta) this.meta = state.meta
     this._loadSeqs(state)
 
-    this._scanStream()
-    this.bytes = onDisk
-    if (!usable) this.seal(true)
+    const buffer = this._scanStream()
+    const onDisk = buffer.length
+    // ZCode 每次重开只延长已核验的前缀，复用本次扫描读到的字节。
+    const unchangedSize = state?.streamBytes === onDisk
+    const cached = Array.isArray(state?.episodes) ? state.episodes : null
+    let reusable = cached && unchangedSize && state.streamStamp?.identity === statID(this._stream)
+      && sameVersion(this._stream, state.streamStamp)
+    if (this.workspaceEpisodes && buffer.at(-1) === 10) {
+      const rules = Object.keys(episodeLimits).map(key => this[key])
+      const seal = bytes => JSON.stringify([sha256(bytes), ...rules])
+      if (cached && state.segmentSeal) {
+        const size = state.streamBytes
+        reusable = Number.isSafeInteger(size) && size > 0 && size <= onDisk && buffer[size - 1] === 10
+          && state.segmentSeal === seal(buffer.subarray(0, size))
+      }
+      this._segmentSeal = reusable && unchangedSize ? state.segmentSeal : seal(buffer)
+    }
+    this.episodes = reusable ? cached : []
+    if (!reusable || !unchangedSize) this.seal(true, true)
     return this
   }
 
@@ -85,6 +93,10 @@ export class LedgerBase {
   }
 
   _saveSeqs() {
+    return this.integrity.locked(() => this._mergeSeqs())
+  }
+
+  _mergeSeqs() {
     const tmp = this.seqsPath + '.tmp'
     try {
       // 和盘上已有的合并（每个 sid 取大的），不要整份覆盖。
@@ -102,9 +114,15 @@ export class LedgerBase {
   }
 
   _scanStream() {
+    this._segmentSeal = undefined
+    this._stream = statSync(this.streamPath)
     this.docs = []
-    let buf
-    try { buf = readFileSync(this.streamPath) } catch { buf = Buffer.alloc(0) }
+    this._eventKeys.clear()
+    this._recent.clear()
+    this._postings = null
+    this._primed = false
+    this._docLen = null
+    const buf = readFileSync(this.streamPath)
     this._indexBuffer(buf)
     // 拿流尾巴把「最近说过什么」预热一遍：
     // 插件重装那一刻会有两个实例并行，新实例如果从空的去重表开始，
@@ -114,19 +132,17 @@ export class LedgerBase {
       const d = this.docs[i]
       if (d?.text && isSpeech(d.who)) this._recent.set(speechFingerprint(d.who, d.sid, d.text), Date.now())
     }
+    return buf
   }
 
-  _indexBuffer(buffer, tailStart) {
-    // Full scans preserve line-numbered slots. The ZCode tail reader skips invalid rows.
-    const tail = tailStart !== undefined
-    const start = tailStart ?? 0
+  _indexBuffer(buffer, start = 0) {
+    // Keep physical slots across full and incremental reads. Retry unfinished bytes.
     let added = 0
-    eachLedgerLine(buffer, (record, _index, offset, bytes) => {
-      if (tail ? record : record !== undefined) {
+    this.bytes = start + eachLedgerLine(buffer, (record, _index, offset, bytes) => {
+      if (record && typeof record === 'object' && !Array.isArray(record)) {
         this._indexDoc(record, start + offset, bytes)
         added++
-      } else if (!tail) this.docs.push(null)
-      if (tail) this.bytes = start + offset + bytes
+      } else this.docs.push(null)
     })
     return added
   }
@@ -136,28 +152,34 @@ export class LedgerBase {
     if (event) this._eventKeys.add(event)
     const id = this.docs.length
     const text = String(d.text || '').slice(0, INDEX_CHARS)
-    this.docs.push({
+    const doc = {
       who: d.who || null, ts: d.ts || 0, sid: d.sid || null,
-      ...(this.workspaceEpisodes && { ws: d.ws || null, wsName: d.wsName || null }),
       turn: d.turn ?? null, tool: d.tool || null, text, off, bytes, type: d.type || null,
       id: d.id || null, eventKey: d.eventKey || null, messageID: d.messageID || null,
       turnID: d.turnID || null, hash: d.hash || null, evidence: d.evidence || null,
       versions: d.versions || null, status: d.status || null, artifact: !!d.artifact,
-      ...(!this.workspaceEpisodes && { parentSession: d.source?.parentSession || null }),
-    })
-    if (this._postings && !this.arrivalOnly) this._indexTerms(id, text)
+    }
+    if (this.workspaceEpisodes) {
+      doc.ws = d.ws || null
+      doc.wsName = d.wsName || null
+    } else doc.parentSession = d.source?.parentSession || null
+    this.docs.push(doc)
+    if (this._postings) this._indexTerms(id, text)
     return id
   }
 
-  _resetIndex() {
-    this._postings = new Map()
-    this._docLen = []
-    this._totalLen = 0
+  // A persistent ledger pays for the full index only on repeated use.
+  primingPostings() {
+    if (this._primed || this._postings) return this.postings
+    this._primed = true
+    return null
   }
 
   get postings() {
     if (!this._postings) {
-      this._resetIndex()
+      this._postings = new Map()
+      this._docLen = []
+      this._totalLen = 0
       this.docs.forEach((doc, id) => { if (doc) this._indexTerms(id, doc.text) })
     }
     return this._postings
@@ -172,18 +194,31 @@ export class LedgerBase {
     this._totalLen += length
   }
 
-  _reindex(size) {
-    this.bytes = size
+  _reindex() {
+    if (this._fd !== null) { closeSync(this._fd); this._fd = null }
     this._scanStream()
     this.episodes = []
     this.seal(true)
   }
 
+  refresh(allowTail = false) {
+    const stat = statSync(this.streamPath)
+    const saved = stamp(this._stream)
+    const reusable = stat.size === this.bytes
+      ? sameVersion(stat, saved)
+      : allowTail && stat.size > this.bytes
+    if (!reusable || statID(stat) !== saved.identity) this._reindex()
+    return stat
+  }
+
   append(rec, opts = {}) {
     const text = String(rec.text || '')
     if (!text) return -1
-    // DSH refreshes before deduplication. ZCode retains its check just before the write.
-    const stat = this.workspaceEpisodes ? null : this.refresh()
+    return this.integrity.locked(() => this._append(rec, text, opts))
+  }
+
+  _append(rec, text, opts) {
+    const current = this.refresh()
     const event = eventIdentity(rec)
     if (event && this._eventKeys.has(event)) return -1
 
@@ -198,7 +233,9 @@ export class LedgerBase {
     const row = encodeRecord(rec, text, { workspace: this.workspaceEpisodes })
     const line = JSON.stringify(row) + '\n'
     const bytes = Buffer.byteLength(line, 'utf8')
-    this._writeRow(line, opts, stat)
+    if (current.size !== this.bytes) throw new Error('Incomplete or changing ledger tail')
+    this._writeRow(line, opts, current)
+    this._stream = statSync(this.streamPath)
     const off = this.bytes
     this.bytes += bytes
     const id = this._indexDoc(row, off, bytes)
@@ -274,7 +311,7 @@ export class LedgerBase {
     return added
   }
 
-  seal(saveNow = false) {
+  seal(saveNow = false, reopening = false) {
     const byWorkspace = this.workspaceEpisodes === true
     const rescanFrom = this.episodes.length ? this.episodes[this.episodes.length - 1].from : 0
     const kept = this.episodes.slice(0, Math.max(0, this.episodes.length - 1))
@@ -282,7 +319,7 @@ export class LedgerBase {
     const tail = segmentEpisodes(this.docs, {
       from: rescanFrom, meetingGapMs: this.meetingGapMs, minTurnsPerEpisode: this.minTurnsPerEpisode,
       maxTurnsPerEpisode: this.maxTurnsPerEpisode, maxCharsPerEpisode: this.maxCharsPerEpisode,
-      splitWorkspace: byWorkspace, includeWorkspace: byWorkspace,
+      splitWorkspace: byWorkspace, includeWorkspace: byWorkspace, reopening,
     })
 
     // 只有尾巴那几段要重算统计；已经封好的段原样留下，只重新编号。
@@ -321,9 +358,13 @@ export class LedgerBase {
   }
 
   episodeAt(docId) {
-    for (let i = this.episodes.length - 1; i >= 0; i--) {
-      const e = this.episodes[i]
-      if (docId >= e.from && docId <= e.to) return e
+    let low = 0, high = this.episodes.length - 1
+    while (low <= high) {
+      const mid = (low + high) >>> 1
+      const e = this.episodes[mid]
+      if (docId < e.from) high = mid - 1
+      else if (docId > e.to) low = mid + 1
+      else return e
     }
     return null
   }
@@ -332,9 +373,11 @@ export class LedgerBase {
     const body = String(text || '')
     const rec = encodeMark(key, body, weight)
     const line = JSON.stringify(rec) + '\n'
-    appendFileSync(this.marksPath, line, 'utf8')
-    this.marks.push(rec)
-    try { this.integrity.record('marks.jsonl', line) } catch (e) { this._lastIntegrityError = e && e.message }
+    this.integrity.locked(() => {
+      appendLedgerLine(this.marksPath, line)
+      this.marks.push(rec)
+      try { this.integrity.record('marks.jsonl', line) } catch (e) { this._lastIntegrityError = e && e.message }
+    })
     this.saveState()
     return rec
   }
@@ -357,10 +400,13 @@ export class LedgerBase {
   }
 
   _saveState(tmp) {
+    if (this._dirty) this._segmentSeal = undefined
     const payload = {
       v: STATE_VERSION,
       savedAt: Date.now(),
       streamBytes: this.bytes,
+      streamStamp: stamp(this._stream),
+      segmentSeal: this._segmentSeal,
       episodes: this.episodes,
       meta: this.meta,
       seqs: this.seqs,

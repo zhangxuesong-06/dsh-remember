@@ -2,7 +2,8 @@
 
 import { tokenize } from './tokenize.mjs'
 import { episodeItems, episodeSpeech, localClock } from './memory-text.mjs'
-import { compactLimit, compactQuotes, compactRecall, inverseFrequency, lexicalScores, powerDecay } from './mem-recall.mjs'
+import { addPostings, compactLimit, compactQuotes, compactRecall, inverseFrequency, lexicalScores, powerDecay } from './mem-recall.mjs'
+import { INDEX_CHARS } from './ledger-records.mjs'
 
 // 幂律衰减：t0 为时间尺度（天），alpha 控制衰减，floor 为分数下限。
 // 显著度和情绪拉长时间尺度。默认值与 DSH 配置一致。
@@ -90,25 +91,47 @@ export function retrieveQuotes(ledger, query, { passages, n, filter, recency } =
   return compactRecall(records, query, { ...output, passages: true })
 }
 
+// 首次预激活只统计本次线索，超过词频上限就停止统计该词。
+function cuePostings(docs, terms, maxDf) {
+  const wanted = new Set(terms)
+  const postings = new Map()
+  // 仅预筛分词器产出的中文和点分单词。右词界排除 check → checked，
+  // 左侧允许 v2.4.1 命中 2.4.1。完整词界与词频仍由 tokenize 核对。
+  const long = terms.some(term => term.length > 256)
+  let pattern, size
+  function possible(text) {
+    if (long || wanted.size > 32) return true
+    if (size !== wanted.size) {
+      size = wanted.size
+      pattern = new RegExp([...wanted].map(t => /\w$/.test(t) ? t.replaceAll('.', '\\.') + '\\b' : t).join('|'))
+    }
+    return pattern.test(text)
+  }
+  for (let id = 0; id < docs.length && wanted.size; id++) {
+    const tokens = tokenize(docs[id]?.text?.slice(0, INDEX_CHARS), possible)
+    if (!tokens.length) continue
+    const hits = tokens.filter(term => wanted.has(term))
+    addPostings(postings, id, hits)
+    if (maxDf) {
+      for (const term of hits) if (postings.get(term).length / 2 > maxDf) wanted.delete(term)
+    }
+  }
+  return postings
+}
+
 // 预激活只返回旧段线索，单词命中须满足词频上限。
 export function priming(ledger, cue, opts = {}) {
-  const { max = 3, now = Date.now(), excludeSid = null, freshMin = 20 } = opts
-  const recParams = opts.recency || {}
-  const minScore = Number(opts.minScore ?? 0)
   const minIdf = Number(opts.minIdf ?? 0)
   const maxDf = Number(opts.maxDf ?? 0)   // 只认「不那么常见的词」当证据：今天/这个 这种不算
-  const excludeIds = opts.excludeIds || null
   const terms = [...new Set(tokenize(cue))]
-  if (terms.length < 2) {
-    const only = terms[0]
-    const a0 = only ? ledger.postings.get(only) : null
-    if (!a0 || !maxDf || a0.length / 2 > maxDf) return []
-  }
+  if (!terms.length || (terms.length === 1 && !maxDf)) return []
+  const index = ledger.primingPostings ? ledger.primingPostings() : ledger.postings
+  const postings = index ?? cuePostings(ledger.docs, terms, maxDf)
 
   const N = ledger.docs.length || 1
-  const acc = new Map() // epId -> { score, terms:Set }
+  const acc = new Map()
   for (const t of terms) {
-    const arr = ledger.postings.get(t)
+    const arr = postings.get(t)
     if (!arr) continue
     const df = arr.length / 2
     if (maxDf && df > maxDf) continue   // 「今天/这个」这种遍地都是的词，不当证据
@@ -119,7 +142,7 @@ export function priming(ledger, cue, opts = {}) {
       const ep = ledger.episodeAt(arr[i])
       if (!ep) continue
       let e = acc.get(ep.id)
-      if (!e) { e = { score: 0, terms: new Set(), maxIdf: 0 }; acc.set(ep.id, e) }
+      if (!e) { e = { ep, score: 0, terms: new Set(), maxIdf: 0 }; acc.set(ep.id, e) }
       e.score += idf * Math.min(arr[i + 1], 3)
       if (minIdf && idf > e.maxIdf) e.maxIdf = idf
       e.terms.add(t)
@@ -127,25 +150,29 @@ export function priming(ledger, cue, opts = {}) {
   }
 
   const need = terms.length >= 3 ? 2 : 1
+  for (const [id, e] of acc) {
+    if (e.terms.size < need || (minIdf && e.maxIdf < minIdf)) acc.delete(id)
+  }
+  if (!acc.size) return []
+  const recent = [...ledger.episodes].sort((a, b) => b.endTs - a.endTs).slice(0, 2)
+  return rankPriming(acc.values(), recent, opts)
+}
+
+// 倒排与 FTS 各自算段分，共用会话排除、时效和排序规则。
+export function rankPriming(groups, recent, opts) {
+  const { max = 3, now = Date.now(), excludeSid, excludeIds, freshMin = 20 } = opts
+  const minScore = Number(opts.minScore ?? 0)
+  const recency = opts.recency || {}
   const freshCut = now - freshMin * 60 * 1000
-  const recentIds = new Set(
-    [...ledger.episodes].sort((a, b) => b.endTs - a.endTs).slice(0, 2).map((e) => e.id),
-  )
+  const recentIds = new Set(recent.map(e => e.id))
 
   const out = []
-  for (const [epId, e] of acc) {
-    if (e.terms.size < need) continue
-    const ep = ledger.episodes[epId]
-    if (!ep) continue
+  for (const { ep, score: base } of groups) {
     if (ep.endTs >= freshCut || recentIds.has(ep.id)) continue
-    // 排除本会话和已展示的旧段。
-    if (excludeIds && excludeIds.has(ep.id)) continue
-    if (excludeSid && ep.sid === excludeSid) continue
-    const ageDays = Math.max(0, (now - ep.endTs) / 86400000)
-    const recency = recencyOf(ageDays, ep.salience, ep.emotion, recParams)
-    const score = e.score * recency * (1 + ep.salience)
+    if ((excludeIds && excludeIds.has(ep.id)) || (excludeSid && ep.sid === excludeSid)) continue
+    const ageDays = (now - ep.endTs) / 86400000
+    const score = base * recencyOf(ageDays, ep.salience, ep.emotion, recency) * (1 + (ep.salience || 0))
     if (score < minScore) continue
-    if (minIdf && (e.maxIdf || 0) < minIdf) continue
     out.push({ ep, score })
   }
   out.sort((a, b) => b.score - a.score)

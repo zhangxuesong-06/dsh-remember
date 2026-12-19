@@ -18,6 +18,8 @@
 
 ## 通用安装器：先识别，再选 adapter
 
+制作精简发行包时，先在仓库根目录运行 `npm --prefix agent-memory install --include=dev --ignore-scripts --no-package-lock`，再执行所需的安装命令。esbuild 只参与构建，宿主运行时无需安装它。离线源码安装的区别见[安装指南](agent-memory/INSTALL.md)。
+
 ```bash
 node agent-memory/install.mjs --dry-run
 node agent-memory/install.mjs --harness codex
@@ -248,7 +250,7 @@ node tools/mem-maintenance.mjs --root ~/.opencode-mem --prune
 | 适配器 | 事件与证据 | `auto` 下的案例提示 |
 |---|---|---|
 | OpenCode | 宿主工具事件、文件前后快照与结构化终态 | 首条任务、读取或 grep 线索，支持压缩后补发 |
-| Codex | 用户提示、末条助手回复与 `PostToolUse`。过大载荷标 `sample` | 用户提交任务时核验已有案例 |
+| Codex | 用户提示、末条助手回复与 `PostToolUse`。过大载荷标 `sample` | 提交时核验已有案例。可选[单项测试取证](codex-memory/README.md#可选的单项测试取证) |
 | DSH | 同进程按账本、会话和调用编号配对 | 用户消息入账前查选定身份线，发送上下文时复核授权 |
 | WorkBuddy | 跨进程通过 `pending.json` 配对 | 首次接受带轮次的任务时查当前项目 |
 | ZCode | 钩子写入，常驻 MCP 按当前授权回读 | 用户提交任务时查当前项目 |

@@ -6,7 +6,7 @@ import { nodeRuntime, spawnBackground } from './background.mjs'
 import { createHash } from 'node:crypto'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tokenize } from './tokenize.mjs'
-import { readBytes as read } from './mem-journal-files.mjs'
+import { readBytes as read, statID, sameVersion } from './mem-journal-files.mjs'
 import { digest, key, projectCard, mode } from './memory-cards.mjs'
 import { BATCH, caseSource, mapRow, restoredEnd, sourceRoot, streamFile, supportedSource } from './memory-case-source.mjs'
 export { caseProject, caseSource, portableCaseFormat, readCaseRef, readEvidence, scopeOf } from './memory-case-source.mjs'
@@ -15,6 +15,7 @@ const require = createRequire(import.meta.url)
 const debug = debuglog('memory-cases')
 const VERSION = 3
 const CARD_ROWID_SPAN = 2 ** 40
+const GROUP_TERMS = 5 // At most 31 subsets with 8 candidate IDs each.
 let cache
 const unavailable = () => ({ state: 'unavailable', cards: [] })
 const stale = () => ({ state: 'stale', cards: [] })
@@ -57,11 +58,7 @@ function hashPrefix(fd, offset) {
   return hash
 }
 
-export function statID(stat) { return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}` }
-
-export function sameVersion(stat, saved) {
-  return saved.mtime === stat.mtimeMs && saved.ctime === stat.ctimeMs
-}
+export { statID, sameVersion }
 
 function compatibleCursor(stat, prior) {
   return !prior || (prior.identity === statID(stat) && (stat.size > prior.size
@@ -252,6 +249,8 @@ export function syncCaseIndex(source, { rebuild = false } = {}) {
       pending ||= result.pending
       gaps += result.gaps || 0
     }
+    // Merge FTS segments within an explicit rebuild, never in a hook's incremental batch.
+    if (rebuild) db.exec("INSERT INTO card_fts(card_fts) VALUES('optimize')")
     db.exec('COMMIT')
     return { state: 'ready', pending, gaps, consumed, progress }
   } catch (error) {
@@ -338,26 +337,54 @@ export function searchMethodCards(source, tokens, select) {
   })
 }
 
-// BM25 recomputes corpus frequencies for every MATCH. Reuse only row IDs and
-// scores on this read connection, within the current SQLite snapshot.
-function groupScores(db, groups, sql, count) {
+// Each row contains one project marker and distinct terms. For a given length
+// a term's BM25 contribution is constant within this SQLite snapshot.
+function groupScores(db, project, words, count) {
   const version = db.prepare('PRAGMA data_version').get().data_version
   if (cache.version !== version || !Number.isInteger(version)) {
     cache.version = version
     cache.scores = new Map()
+    cache.matches = new Map()
   }
   const scores = cache.scores
-  const values = []
-  for (const expression of groups) {
-    let rows = scores.get(expression)
-    if (!rows) {
-      rows = db.prepare(`${sql} ORDER BY rowid LIMIT 8`).all(expression)
-      if (scores.size >= 32) scores.delete(scores.keys().next().value)
-      scores.set(expression, rows)
+  const weight = (term, rowid) => {
+    const key = Math.floor(rowid / CARD_ROWID_SPAN) + ':' + term
+    if (!scores.has(key)) {
+      // Node binds numbers as doubles. FTS5 needs an integer for the rowid constraint.
+      const row = db.prepare('SELECT bm25(card_fts) AS score FROM card_fts WHERE card_fts MATCH ? AND rowid=CAST(? AS INTEGER)')
+        .get(term, rowid)
+      if (scores.size >= 512) scores.delete(scores.keys().next().value)
+      scores.set(key, row.score)
     }
-    for (const { rowid, score } of rows.slice(0, count)) values.push(rowid, score)
+    return scores.get(key)
   }
-  return values
+  // Every top N row is among the N shortest matches of its full subset.
+  // Partial masks can only underestimate rows outside the top N.
+  const shortest = db.prepare('SELECT rowid FROM card_fts WHERE card_fts MATCH ? ORDER BY rowid LIMIT 8')
+  const empty = []
+  const values = new Map()
+  for (let mask = 1; mask < (1 << words.length); mask++) {
+    if (empty.some(seen => (mask & seen) === seen)) continue
+    const subset = words.filter((_, i) => mask & (1 << i)).sort()
+    const key = `project:${project} AND terms:(${subset.join(' AND ')})`
+    let ids = cache.matches.get(key)
+    if (!ids) {
+      ids = shortest.all(key).map(row => row.rowid)
+      if (key.length <= 256) {
+        if (cache.matches.size >= 384) cache.matches.delete(cache.matches.keys().next().value)
+        cache.matches.set(key, ids)
+      }
+    }
+    if (!ids.length) empty.push(mask)
+    for (const id of ids.slice(0, count)) values.set(id, (values.get(id) || 0) | mask)
+  }
+  if (new Set(values.values()).size === 1) return [...values.keys()].flatMap(id => [id, id])
+  for (const [rowid, mask] of values) {
+    let score = weight(project, rowid)
+    for (let i = 0; i < words.length; i++) if (mask & (1 << i)) score += weight(words[i], rowid)
+    values.set(rowid, score)
+  }
+  return [...values].flat()
 }
 
 export function searchCases(source, { cue = '', keys = [], watermark, current, limit = 8, tokens, pendingRecall = false } = {}) {
@@ -378,7 +405,7 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
     // Check it only when the full match cannot fill the requested result count.
     let cutoff
     let nth
-    if (words.length > 1) {
+    if (words.length > GROUP_TERMS) {
       nth = db.prepare(`SELECT rowid ${byLength} OFFSET ?`)
       cutoff = nth.get(match(words.join(' AND ')), 1, count - 1)
       if (!cutoff) {
@@ -396,27 +423,11 @@ export function searchCases(source, { cue = '', keys = [], watermark, current, l
     const any = match(words.join(' OR '))
     let args = [any, count]
     if (words.length > 1 && (!cutoff || nth.get(any, 1, count - 1).rowid !== cutoff.rowid)) {
-      // A full match far down the length order still leaves a broad scoring scan.
-      const broad = cutoff && words.length <= 4 && (nth.get(any, 1, 63)?.rowid ?? Infinity) < cutoff.rowid
-      if (words.length <= 4 && (!cutoff || broad)) {
-        // For a card matching a subset, the N shortest cards containing all
-        // those terms either include it or outrank it. Supersets can only help.
-        const groups = new Set()
-        const shortest = db.prepare(`SELECT terms ${byLength}`)
-        for (let mask = 1; mask < (1 << words.length); mask++) {
-          const subset = words.filter((_, index) => mask & (1 << index))
-          const expression = match(subset.join(' AND '))
-          if (groups.has(expression)) continue
-          for (const { terms: text } of shortest.all(expression, count)) {
-            const present = text.split(' ')
-            groups.add(match(words.filter(word => present.includes(word)).join(' AND ')))
-          }
-        }
-        // Keep an overlapping card's best score across groups.
-        const values = groupScores(db, groups, score, count)
+      if (words.length <= GROUP_TERMS) {
+        const values = groupScores(db, project, words, count)
+        if (!values.length) return { state: 'ready', cards: [] }
         const pairs = Array(values.length / 2).fill('(?,?)').join(',')
-        hits = `SELECT column1 AS rowid, min(column2) AS score FROM (VALUES ${pairs})
-          GROUP BY rowid ORDER BY ${rank} LIMIT ?`
+        hits = `SELECT column1 AS rowid, column2 AS score FROM (VALUES ${pairs}) ORDER BY ${rank} LIMIT ?`
         args = [...values, count]
       } else {
         // The Nth full match caps the candidates.
@@ -454,9 +465,12 @@ export function startCaseSync(adapter, root, format) {
   return child
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url && process.argv[2] === '--sync') {
+// Code splitting can put this worker in a sibling of the public CLI entry.
+if (process.argv[2] === '--sync' && process.argv[1] &&
+    [import.meta.url, new URL('memory-case-index.mjs', import.meta.url).href].includes(pathToFileURL(process.argv[1]).href)) {
   const [, , , adapter, root, format] = process.argv
   if (supportedSource(adapter, format) && root && path.isAbsolute(root)) {
-    runCaseSync(caseSource(adapter, root, undefined, { singleProject: adapter === 'dsh', format }))
+    const result = runCaseSync(caseSource(adapter, root, undefined, { singleProject: adapter === 'dsh', format }))
+    if (result.state !== 'ready' || result.pending) process.exitCode = 1
   }
 }

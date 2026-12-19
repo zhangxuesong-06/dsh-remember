@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { mode, renderCards } from './memory-cards.mjs'
 import { readCaseRef, runCaseSync, searchCases, startCaseSync } from './memory-case-index.mjs'
+export { caseSource } from './memory-case-index.mjs'
 
 export function caseResult(source, cue, limit) {
   const result = mode() === 'off' ? { state: 'unavailable', cards: [] } : searchCases(source, { cue })

@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { tailLines } from '../tools/mem-journal-files.mjs'
 import { codexRoot } from '../agent-memory/repo.mjs'
 import { openJournal, sha256 } from '../tools/mem-journal-write.mjs'
 import { mode } from '../dsh-memory/lib/memory-cards.mjs'
@@ -10,43 +11,63 @@ async function capture() {
   let additionalContext
   const who = hook === 'UserPromptSubmit' ? 'user' : hook === 'Stop' ? 'assistant' : null
   const text = who === 'user' ? event.prompt : event.last_assistant_message
-  if (hook === 'PostToolUse') {
+  const journal = openJournal(codexRoot())
+  const { root } = journal
+  const tests = process.argv[2] === '--test-evidence' && mode() !== 'off' && event.transcript_path
+  const before = hook === 'PreToolUse'
+  if (before || hook === 'PostToolUse') {
     const { tool_use_id: callID, tool_name: tool, tool_input: input, tool_response: output } = event
-    if (!callID || typeof callID !== 'string' || !tool || typeof tool !== 'string' || output === undefined) return {}
+    if (!callID || typeof callID !== 'string' || !tool || typeof tool !== 'string' || (!before && output === undefined)) return {}
     const text = typeof output === 'string' ? output : JSON.stringify(output)
-    const payload = Buffer.byteLength(JSON.stringify([input, text])) <= 128 * 1024
-      ? { input, text } : { coverage: 'sample', text: 'Tool payload omitted: exceeds 128 KiB.' }
-    openJournal(codexRoot()).append('tools.jsonl', {
-      type: 'tool/result', phase: 'completed', sid, turnID, ws, callID, tool, ...payload,
+    const full = Buffer.byteLength(JSON.stringify([input, text])) <= 128 * 1024
+    let test
+    if (tests && full && tool === 'Bash' && typeof input?.command === 'string' && input.command.startsWith('node')) {
+      try { test = (await import('./regression.mjs')).testRecord(event, root, before) }
+      catch (error) { console.error('codex-memory: test evidence skipped: ' + error.message) }
+    }
+    if (before && !test) return {}
+    const payload = full ? test || { input, text } : { coverage: 'sample', text: 'Tool payload omitted: exceeds 128 KiB.' }
+    journal.append('tools.jsonl', {
+      type: before ? 'tool/call' : 'tool/result', phase: before ? 'call' : 'completed', sid, turnID, ws, callID, tool, ...payload,
       source: { type: 'codex.hook', hook },
     }, { dedupeKey: sha256(JSON.stringify([hook, sid, turnID, callID])) })
     return {}
   }
   if (who && typeof text === 'string' && text.trim()) {
     const eventKey = sha256(JSON.stringify([hook, sid, turnID, text]))
-    const root = codexRoot()
     let beforeAppend
     if (who === 'user' && mode() === 'auto') {
       try {
-        const { promptCaseLookup } = await import('../dsh-memory/lib/memory-case-prompt.mjs')
-        const lookup = promptCaseLookup(text, { adapter: 'codex', root, cwd: ws, sid, turn: turnID })
-        if (lookup) {
+        const lookup = text.includes('`') && (await import('../dsh-memory/lib/memory-case-prompt.mjs'))
+          .promptCaseLookup(text, { adapter: 'codex', root, cwd: ws, sid, turn: turnID })
+        const stream = root + '/stream.jsonl'
+        const guide = process.env.MEMORY_CASE_SOURCES && (!fs.existsSync(stream) ||
+          !tailLines(stream, 32, 65536, JSON.stringify(sid)).some(line => JSON.parse(line)?.sid === sid))
+          && (await import('../dsh-memory/lib/memory-method-recall.mjs')).methodGuide({ cwd: ws }, new URL('../agent-memory/recall.mjs', import.meta.url))
+        if (lookup || guide) {
           beforeAppend = rows => {
             if (rows.some(row => row.sid === sid && row.turnID === turnID && row.who === 'user')) return
-            try { additionalContext = lookup() }
+            try { additionalContext = (lookup && lookup()) || guide }
             catch (error) { console.error('codex-memory: case lookup skipped: ' + error.message) }
           }
         }
       } catch (error) { console.error('codex-memory: case tools unavailable: ' + error.message) }
     }
-    openJournal(root).append('stream.jsonl', {
+    journal.append('stream.jsonl', {
       who, type: `${who}/message`, sid, turnID, ws, text,
       source: { type: 'codex.hook', hook },
-    }, { dedupeKey: eventKey, beforeAppend })
+    }, { dedupeKey: eventKey, beforeAppend, historyKey: beforeAppend && turnID })
+    if (tests && hook === 'Stop') {
+      try { (await import('./regression.mjs')).completeTests(event, journal) }
+      catch (error) { console.error('codex-memory: test confirmation skipped: ' + error.message) }
+    }
     if (hook === 'Stop' && mode() !== 'off' && process.env.MEMORY_DISABLE_MAINTENANCE !== '1') {
       try {
-        const { startCaseSync } = await import('../dsh-memory/lib/memory-case-index.mjs')
-        startCaseSync('codex', root)
+        const { caseSource, syncCaseIndex, startCaseSync } = await import('../dsh-memory/lib/memory-case-index.mjs')
+        // Codex can end the entire stdio process tree immediately after Stop.
+        // Commit one bounded batch first. Leave any backlog to the normal worker.
+        const batch = process.argv.includes('--stdio') && syncCaseIndex(caseSource('codex', root))
+        if (!batch || batch.pending || batch.state !== 'ready') startCaseSync('codex', root)
       } catch (error) { console.error('codex-memory: case sync skipped: ' + error.message) }
     }
   }

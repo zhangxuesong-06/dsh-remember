@@ -109,8 +109,15 @@ test('同一账本的后台同步请求共享正在运行的子进程', async t 
   await Promise.all([...new Set([first, second])].map(worker => once(worker, 'close')))
   assert.ok(first === second, 'Each request started a separate child process')
   const next = start()
-  await once(next, 'close')
+  assert.deepEqual(await once(next, 'close'), [0, null])
   assert.ok(next !== first, 'A completed worker was reused')
+  // A lock conflict needs a later attempt, even when no new rows arrive.
+  const db = new DatabaseSync(path.join(root, 'memory-cases-workbuddy-v3.sqlite'))
+  try {
+    db.exec('BEGIN IMMEDIATE')
+    assert.deepEqual(await once(start(), 'close'), [1, null])
+  } finally { db.close() }
+  assert.deepEqual(await once(start(), 'close'), [0, null])
 })
 
 test('手动案例回查拒绝改过的旧前缀和能补齐既有结果的调用', t => {
@@ -405,7 +412,7 @@ test('项目内只有一个有效词时，长查询走同一条按长度读取�
   assert.ok(SQL.mock.calls.every(call => !call.arguments[0].includes('bm25(')))
 })
 
-test('混合查询复用相同词组的评分，外部同步后按新索引重排', t => {
+test('混合查询换词只需为新词评分，换序复用已有分数，外部同步后重排', t => {
   const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-score-')))
   let db
   t.after(() => {
@@ -422,9 +429,9 @@ test('混合查询复用相同词组的评分，外部同步后按新索引重�
   db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
   const { rank } = fullRanking(db, source)
   const prepare = DatabaseSync.prototype.prepare
-  let scoredGroups = 0
+  let scores = 0
   t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
-    scoredGroups += sql.match(/bm25\(card_fts\)/g)?.length ?? 0
+    scores += sql.match(/bm25\(card_fts\)/g)?.length ?? 0
     return prepare.call(this, sql)
   })
   const check = (cue, limit) => {
@@ -433,9 +440,12 @@ test('混合查询复用相同词组的评分，外部同步后按新索引重�
     cards[0].summary = 'changed by caller'
   }
   check('shared amber', 3)
+  const initial = scores
+  assert.ok(initial > 0)
   check('shared violet', 8)
   check('shared amber', 8)
-  assert.equal(scoredGroups, 3)
+  check('amber shared', 8)
+  assert.equal(scores, initial + 1)
   append('second', 'shared updated')
   append('replacement', 'shared violet updated')
   assert.equal(searchCases(source, { cue: 'shared violet' }).state, 'stale')
@@ -443,7 +453,28 @@ test('混合查询复用相同词组的评分，外部同步后按新索引重�
     '--sync', 'codex', root], { encoding: 'utf8' })
   assert.equal(sync.status, 0, sync.stderr)
   check('shared violet', 8)
-  assert.equal(scoredGroups, 5)
+  assert.equal(scores, initial * 2 + 1)
+})
+
+test('只在显式重建时合并全文索引，后续增量仍可查到新证据', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-segments-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const source = caseSource('codex', root, root)
+  const stream = path.join(root, 'stream.jsonl')
+  const line = (id, text) => JSON.stringify({ id: String(id), ws: root, kind: 'decision', text }) + '\n'
+  fs.writeFileSync(stream, Array.from({ length: 400 }, (_, i) => line(i, 'shared amber ' +
+    Array.from({ length: 48 }, (_, j) => 'log' + j + 'id' + i).join(' '))).join(''))
+  assert.equal(runCaseSync(source, true).state, 'ready')
+  const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
+  try {
+    const segments = db.prepare('SELECT COUNT(DISTINCT segid) AS n FROM card_fts_idx')
+    assert.equal(segments.get().n, 1)
+    fs.appendFileSync(stream, line('new', 'shared violet'))
+    assert.equal(runCaseSync(source).state, 'ready')
+    assert.ok(segments.get().n > 1)
+    const cue = 'shared amber violet'
+    assert.deepEqual(searchCases(source, { cue }).cards, fullRanking(db, source).rank(cue, 8))
+  } finally { db.close() }
 })
 
 test('四词完整共现不足时，候选分组仍保留完整 BM25 排序', t => {
@@ -475,7 +506,7 @@ test('四词完整共现不足时，候选分组仍保留完整 BM25 排序', t 
   } finally { db.close() }
 })
 
-test('少数较长的四词全匹配不会触发高频候选全量评分', t => {
+test('少数较长的四词和五词全匹配不会触发高频候选全量评分', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'case-distant-cutoff-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const source = caseSource('codex', root, root)
@@ -487,14 +518,13 @@ test('少数较长的四词全匹配不会触发高频候选全量评分', t => 
   const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
   try {
     const { rank } = fullRanking(db, source)
-    const cue = 'alpha beta gamma delta'
-    const expected = [1, 3, 8].map(limit => rank(cue, limit))
+    const cues = ['alpha beta gamma delta', 'alpha beta gamma delta extra', 'extra gamma alpha beta delta']
     const prepare = DatabaseSync.prototype.prepare
     const SQL = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
       return prepare.call(this, sql)
     })
-    for (const [i, limit] of [1, 3, 8].entries()) {
-      assert.deepEqual(searchCases(source, { cue, limit }).cards, expected[i])
+    for (const cue of cues) for (const limit of [1, 3, 8]) {
+      assert.deepEqual(searchCases(source, { cue, limit }).cards, rank(cue, limit))
     }
     assert.ok(SQL.mock.calls.every(call => !call.arguments[0].includes('AND rowid<=?')))
   } finally { db.close() }
@@ -710,7 +740,7 @@ test('DSH、WorkBuddy、ZCode 从调用前后事件生成可回读的真实测�
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-test-capture-'))
   const project = path.join(base, 'project')
   fs.mkdirSync(project)
-  const isolated = { MEMORY_CASE_RECALL: 'auto', DSH_HOME: path.join(base, 'home'),
+  const isolated = { MEMORY_CASE_RECALL: 'auto', MEMORY_DISABLE_MAINTENANCE: '1', DSH_HOME: path.join(base, 'home'),
     DSH_MEMORY_HOME: path.join(base, 'memory'), DSH_DISABLE_MAINTENANCE: '1' }
   const previous = Object.fromEntries(Object.keys(isolated).map(key => [key, process.env[key]]))
   Object.assign(process.env, isolated)
@@ -804,19 +834,48 @@ test('codec preserves zero', () => assert.equal(value, 0))\n`
     let hint
     if (ledger) {
       const { apply } = await load('index.js')
-      const listeners = new Map(), contexts = new Map(), cleanup = []
+      const listeners = new Map(), contexts = new Map(), agentEvents = new Map(), cleanup = []
       const session = { id: newSession, header: { cwd: project }, deriveMessages: () => [] }
-      const agent = { session, ctx: { on() {}, tools: { register() {} }, systemPrompt: {
+      const agent = { session, ctx: { on(name, fn) { agentEvents.set(name, fn) }, tools: { register() {} }, systemPrompt: {
         section() {}, context(provider) { contexts.set(provider.name, provider.text) },
       } } }
       apply({ on: (name, fn) => listeners.set(name, fn), effect: fn => cleanup.push(fn()), agents: { list: () => [agent] } })
       try {
+        const emit = event => listeners.get('session/event')(session, event)
         const message = { type: 'user/message', seq: 1,
           data: { turn: 1, source: { kind: 'user' }, content: [{ type: 'text', text: followUp }] } }
-        listeners.get('session/event')(session, message)
-        listeners.get('session/event')(session, message)
+        emit(message)
+        emit(message)
         hint = contexts.get('memory-case')()
         assert.equal(contexts.get('memory-case')(), '')
+        const index = await load('lib/memory-case-index.mjs')
+        assert.equal(index.runCaseSync(source).state, 'ready')
+        // Desktop claims the queued input and builds the same request twice
+        // before user/message is persisted without an explicit turn.
+        const claimed = { id: 'desktop', source: { kind: 'user', rpcId: 'rpc' }, content: message.data.content }
+        emit({ type: 'turn/start', data: { turn: 3 }, seq: 2 })
+        agentEvents.get('agent/inbox/inserted')({ message: claimed })
+        assert.equal(contexts.get('memory-case')(), '')
+        agentEvents.get('agent/inbox/claimed')({ message: claimed, turn: 3 })
+        agentEvents.get('agent/inbox/claimed')({ message: claimed, turn: 3 })
+        assert.equal(contexts.get('memory-case')(), hint)
+        fs.writeFileSync(path.join(project, file), tests + '\n')
+        assert.equal(contexts.get('memory-case')(), '')
+        fs.writeFileSync(path.join(project, file), tests)
+        assert.equal(contexts.get('memory-case')(), hint)
+        emit({ type: 'user/message', seq: 3, data: claimed })
+        assert.equal(contexts.get('memory-case')(), '')
+        emit({ type: 'turn/end', seq: 4, data: { turn: 3 } })
+        emit({ type: 'turn/start', seq: 5, data: { turn: 4 } })
+        agentEvents.get('agent/inbox/claimed')({ message: claimed, turn: 3 })
+        assert.equal(contexts.get('memory-case')(), '')
+        emit({ type: 'user/message', seq: 6, data: { ...claimed, id: 'stale-turn' } })
+        emit({ type: 'turn/start', seq: 7, data: { turn: 5 } })
+        agentEvents.get('agent/inbox/claimed')({ message: claimed, turn: 5 })
+        emit({ type: 'user/message', seq: 8, data: { ...claimed, source: { kind: 'user', rpcId: 'other' } } })
+        const nativeRows = fs.readFileSync(path.join(root, 'stream.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+        assert.deepEqual(nativeRows.slice(-3).map(r => [r.messageID, r.turn]),
+          [['desktop', 3], ['stale-turn', null], ['desktop', null]])
       } finally {
         for (const dispose of cleanup) dispose()
         const index = await load('lib/memory-case-index.mjs')

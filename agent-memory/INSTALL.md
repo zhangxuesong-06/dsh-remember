@@ -19,6 +19,29 @@ node agent-memory/install.mjs --dry-run --json
 
 ## 1. 五个 adapter
 
+### 可选的仓库直引模式
+
+只在用户明确要求跟随本地仓库开发时加 `--from-repo`，日常使用保留独立包。下面是 WorkBuddy 的试算和安装示例。将 `workbuddy` 换成 `opencode`、`codex`、`dsh` 或 `zcode` 可选择其他端。
+
+```powershell
+node agent-memory/install.mjs --harness workbuddy --from-repo --dry-run
+node agent-memory/install.mjs --harness workbuddy --from-repo
+```
+
+OpenCode 登记仓库插件目录。其他四端仍按各自宿主的正常流程注册，安装入口从固定的仓库绝对路径加载实现。只对受信任的仓库启用。任何能修改该目录的人或工具都能改变下次运行的代码，包括尚未提交的改动。移动或删除仓库会使直引入口失效。
+
+- 新启动的钩子进程会读取新源码。已运行的 OpenCode、DSH 和 ZCode MCP 需要重启才会重新加载。改动钩子声明、技能说明、资源文件或入口位置后需重新安装。Codex 按提示审阅钩子。
+- 此选项只选择代码来源，保留当前召回开关、工作区和授权。Codex 使用专用安装器时可与 `--test-evidence` 和 `--stdio-hooks` 组合，Python 转接脚本仍随安装更新。
+- 回退时从目标版本的仓库去掉 `--from-repo` 重装并重启。需要 OpenCode 独立包时先装好下方构建依赖。不要把直引产物作为独立发行包分发。
+
+### 独立安装与升级
+
+精简发行和升级时，在仓库根目录运行 `npm --prefix agent-memory install --include=dev --ignore-scripts --no-package-lock`，再运行目标宿主的安装命令。esbuild 仅供本地构建，五个包都不携带编译器。OpenCode 独立包装在 `~/.config/agent-memory/plugin/self-memory`。更新后重开宿主，再用隔离的合成会话核对加载和回读。
+
+缺少构建依赖时，四端按原清单复制源码，OpenCode 首装直接登记当前仓库路径。已登记的 OpenCode 独立包需要构建依赖才能升级。可用 `node agent-memory/tools/build-package.mjs opencode <空目录>` 单独构建，用 `node agent-memory/probe-opencode-cases.mjs <CLI绝对路径> --compact --package` 验证隔离安装。源码模式省略最后的 `--package`。
+
+Codex 常规安装不增加执行前钩子。如需从真实测试形成已验证案例，参阅 [Codex 单项测试取证](../codex-memory/README.md#可选的单项测试取证)。该选项会增加 Bash 调用耗时。支持 MCP 钩子的宿主可单独试用 [本地快速通道](../codex-memory/README.md#可选的本地快速通道)，会增加一个常驻 Python 进程。通用安装器保持默认命令钩子。
+
 | harness | 识别标记 | 安装命令 | 生效方式 |
 |---|---|---|---|
 | `dsh` | `~/.dsh/profiles/desktop/package.json`、`~/.dsh/dsh-memory/config.json` | `node agent-memory/install.mjs --harness dsh --workspace "<工作区>"` | 重启 DSH |
