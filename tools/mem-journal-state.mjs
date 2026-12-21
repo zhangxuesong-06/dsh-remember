@@ -1,20 +1,25 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { replayPrefix } from './mem-stream.mjs'
 
-export function withMutableState({ root, append, writeChecked, rows, locked, atomicWrite }) {
-  function appendStreamBatch(values) {
+export function withMutableState({ root, append, writeChecked, readCheckpoint, rows, locked, atomicWrite }) {
+  function appendStreamBatch(values, replay = false) {
     if (!values.length) return
+    const name = 'stream.jsonl'
+    const prefix = replay && replayPrefix(path.join(root, name), readCheckpoint?.().files[name], values)
+    if (prefix?.complete) return
     let checked
     const added = []
-    writeChecked('stream.jsonl', (rows, add) => {
+    writeChecked(name, (rows, add, verifiedKeys) => {
       checked = rows
-      const known = new Set(rows.map(row => row.eventKey))
+      const known = verifiedKeys ?? new Set(rows.map(row => row.eventKey))
       for (const value of values) {
         if (value.eventKey && known.has(value.eventKey)) continue
         known.add(value.eventKey)
         added.push(add(value, value.eventKey))
       }
-    })
+    }, prefix)
+    if (replay) return
     return added.length ? checked.concat(added) : checked
   }
   function updateJson(name, update) {

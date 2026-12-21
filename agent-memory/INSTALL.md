@@ -31,7 +31,7 @@ node agent-memory/install.mjs --harness workbuddy --from-repo
 OpenCode 登记仓库插件目录。其他四端仍按各自宿主的正常流程注册，安装入口从固定的仓库绝对路径加载实现。只对受信任的仓库启用。任何能修改该目录的人或工具都能改变下次运行的代码，包括尚未提交的改动。移动或删除仓库会使直引入口失效。
 
 - 新启动的钩子进程会读取新源码。已运行的 OpenCode、DSH 和 ZCode MCP 需要重启才会重新加载。改动钩子声明、技能说明、资源文件或入口位置后需重新安装。Codex 按提示审阅钩子。
-- 此选项只选择代码来源，保留当前召回开关、工作区和授权。Codex 使用专用安装器时可与 `--test-evidence` 和 `--stdio-hooks` 组合，Python 转接脚本仍随安装更新。
+- 此选项只选择代码来源，保留当前召回开关、工作区和授权。Codex 专用安装器可同时使用 `--test-evidence` 和 `--stdio-hooks`。后者直接运行 Node，带 Python 绝对路径时使用原有转接脚本。常驻进程重启后加载新代码。详见 [Codex 快速通道](../codex-memory/README.md#可选的本地快速通道)。
 - 回退时从目标版本的仓库去掉 `--from-repo` 重装并重启。需要 OpenCode 独立包时先装好下方构建依赖。不要把直引产物作为独立发行包分发。
 
 ### 独立安装与升级

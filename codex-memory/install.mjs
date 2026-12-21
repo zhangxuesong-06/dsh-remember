@@ -16,6 +16,7 @@ const metadata = [
 ]
 const files = [
   'codex-memory/hook.mjs',
+  'codex-memory/capture.mjs',
   'agent-memory/recall.mjs',
   'agent-memory/repo.mjs',
   ...caseReaders.map(name => `dsh-memory/lib/${name}.mjs`),
@@ -28,21 +29,23 @@ const files = [
 
 // Codex dispatches these events directly over stdio, without a shell per invocation.
 function useStdio(dir, hooks, python, tests) {
-  if (!path.isAbsolute(python) || !fs.statSync(python, { throwIfNoEntry: false })?.isFile()) {
+  if (python !== undefined && (!path.isAbsolute(python) || !fs.statSync(python, { throwIfNoEntry: false })?.isFile())) {
     throw new Error('Expected an absolute path to a Python 3 interpreter')
   }
   const server = 'codex_memory_events'
+  const args = python ? ['-ISBu', '-X', 'utf8', 'codex-memory/stdio.py', process.execPath] : ['codex-memory/stdio.mjs']
+  if (tests) args.push('--test-evidence')
   const config = {
-    command: python, cwd: '.', args: ['-ISBu', '-X', 'utf8', 'codex-memory/stdio.py', process.execPath, ...(tests ? ['--test-evidence'] : [])],
+    command: python ?? process.execPath, cwd: '.', args,
     env_vars: ['CODEX_HOME', 'CODEX_MEMORY_HOME', 'AGENT_MEMORY_HOME', 'MEMORY_CASE_RECALL',
       'MEMORY_CASE_SOURCES', 'MEMORY_CASE_RESTORE', 'MEMORY_DISABLE_MAINTENANCE'],
   }
-  copyPackageFiles(dir, repo, ['codex-memory/stdio.py'])
-  const probe = spawnSync(python, config.args, {
+  if (python) copyPackageFiles(dir, repo, ['codex-memory/stdio.py'])
+  const probe = spawnSync(config.command, config.args, {
     cwd: dir, input: '{"jsonrpc":"2.0","id":1,"method":"ping"}\n', encoding: 'utf8', windowsHide: true, timeout: 5000,
   })
   if (probe.status !== 0 || !/"result":\s*\{\}/.test(probe.stdout)) {
-    throw new Error('Python 3 failed to start the Codex stdio hook')
+    throw new Error(`${python ? 'Python 3' : 'Node'} failed to start the Codex stdio hook`)
   }
   fs.writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { [server]: config } }))
   const file = path.join(dir, '.codex-plugin/plugin.json')
@@ -59,7 +62,9 @@ function useStdio(dir, hooks, python, tests) {
   }
 }
 
-export function buildMarketplace(root = defaultMarketplace, { testEvidence = false, hookPython, fromRepo = false } = {}) {
+export function buildMarketplace(root = defaultMarketplace, { testEvidence = false, hookPython, nodeStdio = false, fromRepo = false } = {}) {
+  if (nodeStdio && hookPython !== undefined) throw new Error('Choose one Codex stdio runtime')
+  const stdio = nodeStdio || hookPython !== undefined
   const plugin = path.join(root, 'plugins', pluginName)
   const installed = fs.lstatSync(plugin, { throwIfNoEntry: false })
   if (installed?.isDirectory() && fs.readdirSync(plugin).length) {
@@ -74,26 +79,27 @@ export function buildMarketplace(root = defaultMarketplace, { testEvidence = fal
       'codex-memory/hook.mjs', 'agent-memory/recall.mjs',
       'dsh-memory/lib/memory-method-recall.mjs', 'dsh-memory/lib/memory-case-index.mjs',
     ]
+    if (nodeStdio) entries.push('codex-memory/stdio.mjs')
     if (fromRepo) copyPackageFiles(staging, repo, entries, { fromRepo })
     else if (canBundle) {
       bundleEntries(staging, entries, testEvidence ? [] : ['./regression.mjs'])
     } else {
       copyPackageFiles(staging, repo, files)
+      if (nodeStdio) copyPackageFiles(staging, repo, ['codex-memory/stdio.mjs'])
       if (testEvidence) copyPackageFiles(staging, repo, ['codex-memory/regression.mjs', 'dsh-memory/lib/memory-regression.mjs'])
     }
-    if (!testEvidence && hookPython === undefined) return
     const file = path.join(staging, 'hooks/hooks.json')
     const manifest = JSON.parse(fs.readFileSync(file, 'utf8'))
     const { hooks } = manifest
     if (testEvidence) {
-      if (hookPython === undefined) for (const event of ['PostToolUse', 'Stop']) {
+      if (!stdio) for (const event of ['PostToolUse', 'Stop']) {
         const command = hooks[event][0].hooks[0]
         command.command += ' --test-evidence'
         command.commandWindows += ' --test-evidence'
       }
       hooks.PreToolUse = [{ ...hooks.PostToolUse[0], matcher: '^Bash$' }]
     }
-    if (hookPython !== undefined) useStdio(staging, hooks, hookPython, testEvidence)
+    if (stdio) useStdio(staging, hooks, hookPython, testEvidence)
     fs.writeFileSync(file, JSON.stringify(manifest))
   })
   const manifest = path.join(root, '.agents', 'plugins', 'marketplace.json')
@@ -112,13 +118,14 @@ export function buildMarketplace(root = defaultMarketplace, { testEvidence = fal
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const args = process.argv.slice(2)
-  const stdio = args.find(arg => arg.startsWith('--stdio-hooks='))
+  const stdio = args.find(arg => arg === '--stdio-hooks' || arg.startsWith('--stdio-hooks='))
   if (args.some(arg => !['--package-only', '--test-evidence', '--from-repo', stdio].includes(arg))) {
-    console.error('Usage: node codex-memory/install.mjs [--package-only] [--test-evidence] [--from-repo] [--stdio-hooks=<absolute-python-path>]')
+    console.error('Usage: node codex-memory/install.mjs [--package-only] [--test-evidence] [--from-repo] [--stdio-hooks[=<absolute-python-path>]]')
     process.exit(2)
   }
   const root = buildMarketplace(defaultMarketplace, {
-    testEvidence: args.includes('--test-evidence'), hookPython: stdio?.slice('--stdio-hooks='.length), fromRepo: args.includes('--from-repo'),
+    testEvidence: args.includes('--test-evidence'), fromRepo: args.includes('--from-repo'),
+    nodeStdio: stdio === '--stdio-hooks', hookPython: stdio?.includes('=') ? stdio.slice('--stdio-hooks='.length) : undefined,
   })
   if (args.includes('--package-only')) {
     console.log(root)

@@ -12,16 +12,22 @@ node codex-memory/install.mjs
 
 ### 可选的本地快速通道
 
-Windows 默认命令钩子每次经 PowerShell 启动 Node。支持 `mcp_tool` 钩子的 Codex 可以试用下面的选项。它需要本机已有可用的 Python 3，不会下载解释器。
+Windows 默认命令钩子每次经 PowerShell 启动 Node。支持 `mcp_tool` 钩子的 Codex 可以用 `--stdio-hooks` 在会话中保留一个 Node 进程，直接处理提示、工具和回复事件。这个选项减去了逐次启动命令的开销，会增加常驻内存。
+
+```powershell
+node codex-memory/install.mjs --package-only --stdio-hooks
+```
+
+如需沿用 Python 3 转接，用带路径的选项。该模式保留一个 Python 进程，每次收到事件再调用 Node。
 
 ```powershell
 $python = (Get-Command python.exe).Source
 node codex-memory/install.mjs --package-only "--stdio-hooks=$python"
 ```
 
-去掉 `--package-only` 才会安装。安装器先用指定解释器做一次握手，失败时保留旧包。包内固定了本机 Python 和 Node 的绝对路径，迁移机器或更换解释器后要重建。可同时使用 `--test-evidence`。安装后在新会话审阅 MCP 和钩子，若宿主不支持或握手失败，请去掉 `--stdio-hooks` 重新安装并复核钩子。不会在同一事件上同时运行两套钩子。
+去掉 `--package-only` 才会安装。安装器先用所选运行时做一次握手，失败时保留旧包。包内固定了所用解释器的绝对路径，迁移机器或更换解释器后要重建。两种方式都可搭配 `--test-evidence` 和 `--from-repo`。安装后在新会话审阅 MCP 和钩子。要回退到命令钩子，去掉整个 `--stdio-hooks` 选项，保留其余安装参数，重新安装并复核钩子。
 
-该选项在会话中保留一个本地 Python 转接进程。它不监听端口，不向模型列出写入工具，仅转交与宿主线程匹配的事件。记录、授权、检索和原文核对仍由原 Node 钩子执行。部分宿主在退出时会立即结束子进程。为此，开启案例索引时，快速通道在 `Stop` 返回前先提交一批增量，最多处理 1 MiB 新记录，另有已读前缀的完整性复核。大库首次回填可用 `case-index-sync`，索引未追上时不会把旧结果当成最新证据。
+快速通道通过本机标准输入输出通信，只接收与宿主线程匹配的钩子事件，对模型返回空工具列表。三种入口共用 Node 的记录、授权、检索和原文核对逻辑。部分宿主在退出时会立即结束子进程。为此，开启案例索引时，快速通道在 `Stop` 返回前先提交一批增量，最多处理 1 MiB 新记录，另有已读前缀的完整性复核。大库首次回填可用 `case-index-sync`，索引未追上时不会把旧结果当成最新证据。
 
 ### 可选的单项测试取证
 

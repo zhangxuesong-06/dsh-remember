@@ -409,7 +409,129 @@ test('项目内只有一个有效词时，长查询走同一条按长度读取�
     return prepare.call(this, sql)
   })
   assert.deepEqual(searchCases(source, { cue: 'shared foreign_only one_unknown two_unknown' }), expected)
+  const sparse = ['shared', 'foreign_only', ...Array.from({ length: 14 }, (_, i) => 'missing' + i)]
+  for (const size of [6, 8, 16]) {
+    const tokens = sparse.slice(0, size)
+    assert.deepEqual(searchCases(source, { tokens }), expected)
+    assert.deepEqual(searchCases(source, { cue: tokens.join(' ') }), expected)
+    assert.deepEqual(searchCases(source, { tokens: tokens.slice(1) }).cards, [])
+  }
   assert.ok(SQL.mock.calls.every(call => !call.arguments[0].includes('bm25(')))
+  assert.ok(SQL.mock.calls.every(call => !call.arguments[0].includes('group_concat(')))
+})
+
+test('已有长查询缓存时，少量有效词和重复词不会触发全量扫描，保留重复计权', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-warm-sparse-')))
+  const other = fs.mkdirSync(path.join(root, 'other'), { recursive: true })
+  const source = caseSource('codex', root, root)
+  const dense = 'amber violet green orange silver yellow'.split(' ')
+  const records = []
+  function add(text, ws = root) {
+    records.push(JSON.stringify({ id: String(records.length), text, kind: 'decision', ws }))
+  }
+  for (let i = 0; i < 48; i++) add(dense.join(' '))
+  for (const word of ['red', 'blue', 'navy', 'teal']) {
+    for (let i = 0; i < 12; i++) add(word + ' extra'.repeat(i % 2))
+  }
+  add('rare red navy')
+  add('foreign', other)
+  fs.writeFileSync(path.join(root, 'stream.jsonl'), records.join('\n') + '\n')
+  assert.equal(runCaseSync(source, true).state, 'ready')
+  const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
+  t.after(() => {
+    db.close()
+    caseIndex.closeCaseIndexCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const { rank } = fullRanking(db, source)
+  const prepare = DatabaseSync.prototype.prepare
+  let scans = 0
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('group_concat(') || sql.includes('ORDER BY bm25(')) scans++
+    return prepare.call(this, sql)
+  })
+  assert.deepEqual(searchCases(source, { tokens: dense }).cards, rank(dense.join(' '), 8))
+  assert.ok(scans > 0)
+  const warm = scans
+  const repeated = ['red', 'blue', 'red', 'red', 'red', 'red']
+  assert.notDeepEqual(rank(repeated.join(' '), 1), rank('red blue', 1))
+  for (const tokens of [
+    repeated, ['amber', 'foreign', 'missing', 'absent', 'elsewhere', 'zero'],
+    ['red', 'blue', 'navy', 'teal', 'rare', 'absent'],
+    ['red', 'blue', 'navy', 'teal', 'blue', 'foreign', 'navy', 'blue'],
+    Array(16).fill('absent'),
+  ]) {
+    for (const limit of [1, 3, 8]) {
+      assert.deepEqual(searchCases(source, { tokens, limit }).cards, rank(tokens.join(' '), limit))
+    }
+  }
+  assert.equal(scans, warm)
+})
+
+test('短查询各词按文档长度合并评分，多种长度和交错重复词仍符合完整排序', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-short-score-')))
+  const source = caseSource('codex', root, root)
+  const words = ['amber', 'violet', 'blue', 'green']
+  const rows = Array.from({ length: 95 }, (_, i) => {
+    const terms = words.filter((_, bit) => (i + 1) & (1 << bit))
+    const text = terms.concat(Array.from({ length: Math.floor(i / 16) }, (_, j) => 'extra' + j)).join(' ')
+    return JSON.stringify({ id: String(i), text, kind: 'decision', ws: root })
+  })
+  fs.writeFileSync(path.join(root, 'stream.jsonl'), rows.join('\n') + '\n')
+  assert.equal(runCaseSync(source, true).state, 'ready')
+  const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
+  t.after(() => {
+    db.close()
+    caseIndex.closeCaseIndexCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const { rank } = fullRanking(db, source)
+  const prepare = DatabaseSync.prototype.prepare
+  let scores = 0
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('bm25(')) scores++
+    return prepare.call(this, sql)
+  })
+  for (const tokens of [words, [...words, 'blue', 'amber', 'blue'], words.toReversed()]) {
+    assert.deepEqual(searchCases(source, { tokens }).cards, rank(tokens.join(' '), 8))
+  }
+  assert.ok(scores > 0 && scores <= words.length + 1, `评分次数 ${scores}`)
+})
+
+test('长查询直接读取命中编号，保留高位长度、位图边界和原生排序回退', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-fts-ids-')))
+  const stream = path.join(root, 'stream.jsonl')
+  const source = caseSource('codex', root, root)
+  const tokens = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta']
+  const row = (id, n) => JSON.stringify({ id: String(id), ws: root, kind: 'decision',
+    text: tokens.concat(Array.from({ length: n }, (_, j) => 'id' + j)).join(' ') }) + '\n'
+  fs.writeFileSync(stream, Array.from({ length: 64 }, (_, i) => row(i, 58)).join(''))
+  assert.equal(runCaseSync(source, true).state, 'ready')
+  const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'))
+  t.after(() => {
+    db.close()
+    caseIndex.closeCaseIndexCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const { rank } = fullRanking(db, source)
+  const parse = JSON.parse
+  let arrays = 0
+  t.mock.method(JSON, 'parse', function (text, ...args) {
+    if (typeof text === 'string' && /^\[\d+,\d+,\d+,/.test(text)) arrays++
+    return parse(text, ...args)
+  })
+  // A gap in the card IDs reaches both thresholds with a small fixture.
+  db.exec(`UPDATE card_fts SET rowid = rowid + 131006 WHERE rowid = (SELECT fts_id FROM cards WHERE rowid = 64);
+    UPDATE cards SET rowid = 131070, fts_id = fts_id + 131006 WHERE rowid = 64`)
+  for (const [id, size] of [['last', 131071], ['wide', 131072]]) {
+    fs.appendFileSync(stream, row(id, 0))
+    assert.equal(runCaseSync(source).state, 'ready')
+    assert.equal(db.prepare('SELECT max(rowid) AS n FROM cards').get().n, size)
+    const result = searchCases(source, { tokens })
+    assert.deepEqual(result.cards, rank(tokens.join(' '), 8))
+    assert.equal(result.cards[0].summary, tokens.join(' '))
+  }
+  assert.equal(arrays, 0)
 })
 
 test('混合查询换词只需为新词评分，换序复用已有分数，外部同步后重排', t => {
@@ -504,6 +626,54 @@ test('四词完整共现不足时，候选分组仍保留完整 BM25 排序', t 
       assert.deepEqual(searchCases(source, { cue, limit }), { state: 'ready', cards: expected })
     }
   } finally { db.close() }
+})
+
+test('长查询按词批量评分，重排、重复词和跨进程同步后都符合完整 BM25', t => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'case-long-rank-')))
+  const other = path.join(root, 'other')
+  fs.mkdirSync(other)
+  const stream = path.join(root, 'stream.jsonl')
+  const words = 'alpha beta gamma delta epsilon zeta eta theta'.split(' ')
+  const line = (id, text, ws = root) => JSON.stringify({ id: String(id), text, ws, kind: 'decision' }) + '\n'
+  const rows = Array.from({ length: 320 }, (_, index) => line(index,
+    words.filter((word, bit) => index & (1 << bit)).join(' ') || 'unrelated', index % 4 ? root : other))
+  fs.writeFileSync(stream, rows.join(''))
+  const source = caseSource('codex', root, root)
+  assert.equal(runCaseSync(source, true).state, 'ready')
+  const db = new DatabaseSync(path.join(root, 'memory-cases-codex-v3.sqlite'), { readOnly: true })
+  t.after(() => {
+    db.close()
+    caseIndex.closeCaseIndexCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const { rank } = fullRanking(db, source)
+  const prepare = DatabaseSync.prototype.prepare
+  const scoring = []
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (text) {
+    if (text.includes('bm25(')) scoring.push(text)
+    return prepare.call(this, text)
+  })
+  assert.deepEqual(searchCases(source, { tokens: words }).cards, rank(words.join(' '), 8))
+  // 每个词最多各一次查询词权重和项目权重，不能每种文档长度都重算词频。
+  assert.ok(scoring.length > 0 && scoring.length <= words.length * 2, `评分次数 ${scoring.length}`)
+  const first = scoring.length
+  for (const tokens of [words, words.toReversed(), [...words, ...words], [...words, 'missing']]) {
+    for (const limit of [1, 3, 8]) {
+      assert.deepEqual(searchCases(source, { tokens, limit }).cards, rank(tokens.join(' '), limit))
+    }
+  }
+  assert.equal(scoring.length, first)
+  const cue = words.join(' ')
+  fs.appendFileSync(stream, line(255, 'unrelated') + line('new', cue))
+  assert.equal(searchCases(source, { cue }).state, 'stale')
+  const sync = spawnSync(process.execPath, [fileURLToPath(new URL('../dsh-memory/lib/memory-case-index.mjs', import.meta.url)),
+    '--sync', 'codex', root], { encoding: 'utf8' })
+  assert.equal(sync.status, 0, sync.stderr)
+  for (const current of [caseSource('codex', root, other), source]) {
+    assert.deepEqual(searchCases(current, { cue }).cards, fullRanking(db, current).rank(cue, 8))
+  }
+  const wide = [...words, ...words, 'alpha']
+  assert.deepEqual(searchCases(source, { tokens: wide }).cards, rank(wide.join(' '), 8))
 })
 
 test('少数较长的四词和五词全匹配不会触发高频候选全量评分', t => {

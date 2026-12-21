@@ -76,11 +76,12 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
     capture.messages(sid, rows)
     const user = [...rows].reverse().find((r) => r.type === 'user')
     if (user) s.cue = user.text
-    else if (!s.cue) s.cue = core.readAll().filter((r) => r.sid === sid && r.who === 'user').at(-1)?.text || ''
+    else if (!s.cue) s.cue = core.readSession(sid).findLast(r => r.who === 'user')?.text || ''
     return rows
   }
   const promptHook = hook(ctx.session, 'prompt', (e) => {
-    const text = String(e.prompt?.text || '').trim()
+    const original = String(e.prompt?.text || '')
+    const text = original.trim()
     const s = state(e.sessionID)
     s.cue = text
     if (!e.messageID || e.messageID !== s.promptID) {
@@ -94,7 +95,7 @@ export async function setupMemory(ctx, core, maintenance = fileURLToPath(new URL
           checkedTool: false, bytes: 0 }
       }
     }
-    if (text) capture.user(e.sessionID, e.messageID, text)
+    if (text) capture.user(e.sessionID, e.messageID, original)
     scheduleSync()
   })
   const contextHook = hook(ctx.session, 'context', async (e) => {

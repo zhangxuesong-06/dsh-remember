@@ -84,7 +84,8 @@ export function copyPackageFiles(staging, repo, files, { fromRepo = false } = {}
 
 export function bundleEntries(staging, entryPoints, external = []) {
   require('esbuild').buildSync({
-    ...options, absWorkingDir: repo, bundle: true, splitting: true, entryPoints, external,
+    // Keep generated chunks compact while retaining line breaks for diagnostics.
+    ...options, lineLimit: 2048, absWorkingDir: repo, bundle: true, splitting: true, entryPoints, external,
     // Keep the shared index worker beside its public --sync entry.
     outbase: repo, outdir: path.resolve(staging), outExtension: { '.js': '.mjs' }, chunkNames: 'dsh-memory/lib/[name]-[hash]',
   })

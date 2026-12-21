@@ -28,6 +28,81 @@ test('五端多进程同时写各自账本，独立事件全部落盘，同一�
 test('五端多进程共写同一账本，来源去重、序号和检查点一致', context =>
   checkConcurrentWriters(context, { shared: true }))
 
+test('ZCode 写入已有检查点的大账本后，Codex 和 OpenCode 可直接接着写', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-shared-large-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const env = { ...process.env, ZCODE_MEM_HOME: dir, CODEX_MEMORY_HOME: dir, MEMORY_CASE_RECALL: 'off',
+    MEMORY_DISABLE_MAINTENANCE: '1', ZCODE_DISABLE_MAINTENANCE: '1' }
+  fs.writeFileSync(path.join(dir, 'config.json'), '{"enabled":true,"exclude":[],"workspaces":[],"hookBudgetBytes":0}')
+  const journal = createJournal(dir)
+  const stream = 'stream.jsonl'
+  journal.append(stream, { text: 'x'.repeat(2 * 1024 * 1024), sid: 'seed' })
+  const submit = (sid, turn, prompt) => JSON.stringify({ hook_event_name: 'UserPromptSubmit',
+    session_id: sid, turn_id: turn, cwd: dir, prompt })
+  const zcode = turn => run(['zcode-memory/bin/hook.mjs'], env, submit('zcode', turn, '原文 ' + turn))
+  zcode('first')
+  assert.equal(journal.verify().status, 'OK')
+  const codex = run(['codex-memory/hook.mjs'], env, submit('codex', 'second', '第二条'))
+  assert.deepEqual(JSON.parse(codex), {})
+  zcode('third')
+  zcode('third')
+  journal.append(stream, { text: '第四条', sid: 'opencode' })
+  const rows = journal.rows(stream).filter(r => r.type !== 'session/title')
+  assert.deepEqual(rows.slice(1).map(r => r.text), ['原文 first', '第二条', '原文 third', '第四条'])
+  assert.deepEqual(rows.filter(r => r.seq).map(r => r.seq), [1, 2, 3])
+  assert.equal(journal.verify().status, 'OK')
+  const file = path.join(dir, 'integrity.json')
+  const before = fs.readFileSync(file)
+  fs.appendFileSync(path.join(dir, stream), '{"text":"外部追加，待确认"}\n')
+  zcode('after-external')
+  assert.deepEqual(fs.readFileSync(file), before)
+  assert.equal(journal.verify().status, 'PENDING')
+  assert.throws(() => journal.append(stream, { text: '不应接纳未知尾部' }), /Uncheckpointed tail/)
+})
+
+test('跨端交接保留严格检查点的序号，既有外部尾部仍需显式接纳', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-strict-handoff-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const env = { ...process.env, ZCODE_MEM_HOME: dir, WORKBUDDY_MEM_HOME: dir, MEMORY_CASE_RECALL: 'off',
+    WORKBUDDY_DISABLE_MAINTENANCE: '1', ZCODE_DISABLE_MAINTENANCE: '1' }
+  fs.writeFileSync(path.join(dir, 'config.json'), '{"enabled":true,"exclude":[],"workspaces":[]}')
+  const journal = createJournal(dir)
+  const stream = 'stream.jsonl'
+  const file = path.join(dir, stream)
+  const checkpoint = path.join(dir, 'integrity.json')
+  const read = () => JSON.parse(fs.readFileSync(checkpoint)).files[stream]
+  const submit = (entry, id) => run(entry, env, JSON.stringify({ hook_event_name: 'UserPromptSubmit',
+    session_id: id, message_id: id, turn_id: id, cwd: dir, prompt: '合成消息 ' + id }))
+  const wb = ['workbuddy-memory/bin/mem.mjs', 'hook']
+  const zc = ['zcode-memory/bin/hook.mjs']
+  journal.append(stream, { text: '开头' })
+  submit(wb, 'one')
+  submit(zc, 'two')
+  assert.equal(read().maxSeq, 1)
+  // 健康交接允许流式验前缀，不必读出整个文件重新解析所有行。
+  const originalRead = fs.readFileSync
+  const guard = t.mock.method(fs, 'readFileSync', function (name, ...args) {
+    assert.notEqual(name, file)
+    return originalRead.call(this, name, ...args)
+  })
+  try { assert.equal(journal.append(stream, { text: '继续' }).seq, 2) }
+  finally { guard.mock.restore() }
+  // 失配的序号不能原样续签。
+  const state = JSON.parse(fs.readFileSync(checkpoint))
+  state.files[stream].maxSeq = 999
+  fs.writeFileSync(checkpoint, JSON.stringify(state))
+  submit(zc, 'three')
+  assert.equal(journal.append(stream, { text: '序号复核' }).seq, 3)
+  const before = read()
+  fs.appendFileSync(file, '{"text":"未知来源"}\n')
+  submit(wb, 'four')
+  submit(zc, 'five')
+  assert.deepEqual(read(), before)
+  assert.equal(journal.verify().status, 'PENDING')
+  assert.equal(journal.sync().status, 'OK')
+  assert.equal(journal.append(stream, { text: '确认后继续' }).seq, 4)
+})
+
 async function checkConcurrentWriters(context, { shared }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-concurrent-'))
   context.after(() => fs.rmSync(base, { recursive: true, force: true }))

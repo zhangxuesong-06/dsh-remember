@@ -3,20 +3,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { checkedAppend, checkpointEntry, inspectJournal, readCheckpoint as readJournalCheckpoint, scanJournal, sha256, stamp, withJournalLock, writeCheckpoint, writeDurably } from './mem-journal-files.mjs'
+import { appendSeal, checkedAppend, checkedCheckpoint, checkpointEntry, inspectJournal, maxSequence, readCheckpoint as readJournalCheckpoint, scanJournal, sha256, stamp, withJournalLock, writeCheckpoint, writeDurably } from './mem-journal-files.mjs'
 
-export { sha256, stamp }
+export { checkedCheckpoint, maxSequence, sha256, stamp }
 export const FILES = ['stream.jsonl', 'tools.jsonl', 'episodes.jsonl', 'marks.jsonl']
 
 export const scanFile = file => scanJournal(file, true)
-const appendSeal = ({ sha256: hash, records, maxSeq }) => sha256(JSON.stringify([hash, records, maxSeq]))
-export const maxSequence = rows => rows.reduce((max, row) => Math.max(max, Number(row.seq) || 0), 0)
-
-export function checkedCheckpoint(previous, bytes, hash, records, metadata) {
-  const next = checkpointEntry(previous, bytes, hash, records, { ...metadata, textChecked: true })
-  next.appendSeal = appendSeal(next)
-  return next
-}
 
 export function openJournal(root, onAppend) {
   const checkpoint = path.join(root, 'integrity.json')
@@ -32,9 +24,12 @@ export function openJournal(root, onAppend) {
       const state = readCheckpoint()
       const old = state.files[name]
       const file = path.join(root, name)
-      let digest, size, records, seq, history, separator
-      if (shortcut && old && old.appendSeal === appendSeal(old)) digest = checkedAppend(file, old, shortcut)
+      let digest, size, records, seq, history, separator, known
+      if (shortcut && old && (!shortcut.prefix || shortcut.prefix === old.sha256) && old.appendSeal === appendSeal(old)) {
+        digest = checkedAppend(file, old, shortcut)
+      }
       if (digest) {
+        known = shortcut.known
         history = []
         size = old.bytes
         records = old.records
@@ -61,7 +56,7 @@ export function openJournal(root, onAppend) {
         if (typeof row.text === 'string') row.hash = sha256(row.text)
         rows.push(row)
         return row
-      })
+      }, known)
       if (!rows.length) return
       const tail = Buffer.from(separator + rows.map(row => JSON.stringify(row) + '\n').join(''), 'utf8')
       // Enroll legacy data before the first append. Baseline is not a historical guarantee.

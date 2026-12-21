@@ -34,8 +34,9 @@ export class Ledger extends LedgerBase {
     appendFileSync(writer?.fd ?? this.streamPath, line, 'utf8')
   }
 
-  _checkpointRow({ deferIntegrity }, line) {
-    if (!deferIntegrity) this.checkpointStream(line)
+  _checkpointRow({ checkpointBatch }, line) {
+    if (checkpointBatch) checkpointBatch.push(line)
+    else this.checkpointStream(line)
   }
 
   checkpointStream(line) {

@@ -90,6 +90,58 @@ test('Codex 独立包共享依赖，后台索引和回读均从安装目录执�
   assert.ok(total < 60000, `Codex ordinary package: ${total} B`)
 })
 
+test('Codex Node stdio 从独立包和仓库入口直接处理同一会话的多个事件', t => {
+  for (const fromRepo of [false, true]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex node stdio-'))
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }))
+    const plugin = path.join(buildMarketplace(root, { fromRepo, nodeStdio: true }), 'plugins/codex-memory')
+    const manifest = JSON.parse(fs.readFileSync(path.join(plugin, '.codex-plugin/plugin.json')))
+    assert.equal(manifest.mcpServers, './.mcp.json')
+    const { codex_memory_events: server } = JSON.parse(fs.readFileSync(path.join(plugin, manifest.mcpServers))).mcpServers
+    assert.equal(server.command, process.execPath)
+    const hooks = JSON.parse(fs.readFileSync(path.join(plugin, 'hooks/hooks.json'))).hooks
+    assert.equal(hooks.UserPromptSubmit[0].hooks[0].type, 'mcp_tool')
+    assert.equal(hooks.PreToolUse, undefined)
+    const ledger = path.join(root, 'ledger')
+    const common = { session_id: 'thread', turn_id: 'turn', cwd: root }
+    const prompt = { ...common, hook_event_name: 'UserPromptSubmit', prompt: '  记忆 🚉\r\n  换行 ' }
+    const call = (event, threadId = 'thread') => ({ method: 'tools/call',
+      params: { name: 'capture', _meta: { threadId }, arguments: event } })
+    const messages = [
+      { method: 'initialize', params: { protocolVersion: '2024-11-05' } }, { method: 'tools/list' },
+      call({ ...prompt, prompt: '其他线程' }, 'other'), call({ ...prompt, hook_event_name: 'unknown' }),
+      call(prompt), call(prompt), call({ ...common, hook_event_name: 'PostToolUse', tool_name: 'Read',
+        tool_use_id: 'call', tool_input: { file: 'synthetic' }, tool_response: '原始返回' }),
+      call({ ...common, hook_event_name: 'Stop', last_assistant_message: '已完成' }),
+    ]
+    const input = messages.map((message, id) => JSON.stringify({ jsonrpc: '2.0', id, ...message })).join('\n')
+    const grant = { adapter: 'codex', root: ledger, project: root, fromProject: root, methods: true }
+    const child = spawnSync(server.command, server.args, {
+      cwd: plugin, windowsHide: true, encoding: 'utf8', timeout: 15000,
+      env: { ...process.env, CODEX_MEMORY_HOME: ledger, MEMORY_DISABLE_MAINTENANCE: '0',
+        MEMORY_CASE_RECALL: 'auto', MEMORY_CASE_SOURCES: JSON.stringify({ fixture: grant }) },
+      input: 'invalid json\n{"method":"notifications/initialized"}\n' + input + '\n',
+    })
+    assert.equal(child.status, 0, child.stderr)
+    const replies = child.stdout.trim().split('\n').map(JSON.parse)
+    assert.deepEqual(replies.map(reply => reply.id), messages.map((message, index) => index))
+    assert.equal(replies[0].result.protocolVersion, '2024-11-05')
+    assert.deepEqual(replies[1].result.tools, [])
+    assert.ok(replies[2].error && replies[3].error)
+    const guide = JSON.parse(replies[4].result.content[0].text).hookSpecificOutput.additionalContext
+    assert.match(guide, /node plugins\/codex-memory\/agent-memory\/recall\.mjs methods find /)
+    for (const reply of replies.slice(5)) assert.deepEqual(JSON.parse(reply.result.content[0].text), {})
+    const journal = openJournal(ledger)
+    assert.deepEqual(journal.rows('stream.jsonl').map(row => row.text), [prompt.prompt, '已完成'])
+    assert.deepEqual(journal.rows('tools.jsonl').map(row => row.text), ['原始返回'])
+    try {
+      assert.equal(searchCases(caseSource('codex', ledger, root), { cue: '记忆' }).state, 'ready')
+    } finally { closeCaseIndexCache() }
+    buildMarketplace(root)
+    assert.ok(!fs.existsSync(path.join(plugin, '.mcp.json')))
+  }
+})
+
 test('Codex 本地 stdio 只转交本会话钩子，默认重建不带转接进程', { skip: !process.env.CODEX_TEST_PYTHON }, t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex stdio-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 4 }))

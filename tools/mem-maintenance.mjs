@@ -18,6 +18,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createJournal, scanFile } from './mem-journal.mjs'
 import { verifyBlobs } from './mem-verify-blobs.mjs'
+import { streamRows } from './mem-stream.mjs'
 import { caseSource, portableCaseFormat, runCaseSync } from './memory-case-index.mjs'
 import { RESTORE_ORIGIN_FILE } from './mem-journal-files.mjs'
 
@@ -39,6 +40,7 @@ const ordered = ['integrity.json', ...SMALL.filter(name => name !== 'integrity.j
 // Copy the checkpoint first so concurrent appends can only leave a pending tail.
 const maintenance = journalMaintenance(root, ordered, {
   journals, verify: dir => createJournal(dir).verify(), scan: scanFile, verifyBlobs,
+  *rowsFrom(dir) { for (const name of journals) yield* streamRows(path.join(dir, name)) },
   snapshotOptions: {
     describeFailure: (out, blobs) => ': ' + (out.problems[0]?.reason || blobs.problems[0]?.reason || out.status),
     details: manifest => ({

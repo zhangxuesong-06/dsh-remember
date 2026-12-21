@@ -2,7 +2,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { artifactPaths as collectPaths, putBlob, sha256 } from './artifact-files.mjs'
-import { checkedAppend, checkRecordHashes, checkpointEntry, inspectJournal, readCheckpoint, reportIntegrity, scanJournal, withJournalLock, withOwnerLock, writeCheckpoint } from './mem-journal-files.mjs'
+import { appendSeal, checkedAppend, checkedCheckpoint, checkRecordHashes, checkpointEntry, inspectJournal, maxSequence, readCheckpoint, reportIntegrity, scanJournal, withJournalLock, withOwnerLock, writeCheckpoint } from './mem-journal-files.mjs'
 export { putBlob, readBlob, sha256, snapshot, verifyBlobs } from './artifact-files.mjs'
 
 export const atomicWrite = (file, value) => writeCheckpoint(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2))
@@ -101,7 +101,21 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
   const verify = () => reportIntegrity(names, read, inspect)
   const accept = (state, name, record = false, line) => {
     const previous = state.files[name]
-    if (typeof line === 'string' && line.endsWith('\n') && !/(?:^|\n)\s*\n/.test(line)) {
+    // Preserve the shared journal's stricter append rules and sequence counter.
+    // A damaged seal requires a fresh scan before reusing any counts.
+    const strict = previous?.appendSeal !== undefined
+    const save = (bytes, hash, rows, extend = false) => {
+      const records = rows.length + (extend ? previous.records : 0)
+      if (strict) {
+        const maxSeq = name === 'stream.jsonl'
+          ? Math.max(extend ? previous.maxSeq ?? 0 : 0, maxSequence(rows)) : undefined
+        state.files[name] = checkedCheckpoint(previous, bytes, hash, records, { maxSeq })
+      } else {
+        state.files[name] = checkpointEntry(previous, bytes, hash, records, { textChecked: true })
+      }
+    }
+    if (typeof line === 'string' && line.endsWith('\n') && !/(?:^|\n)\s*\n/.test(line)
+      && (!strict || previous.appendSeal === appendSeal(previous))) {
       const digest = checkedAppend(path.join(root, name), previous, { line })
       if (digest) {
         const rows = line.slice(0, -1).split('\n').map(JSON.parse)
@@ -109,8 +123,7 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
         const problems = []
         checkRecordHashes(rows, problems)
         if (problems.length) throw new Error(`Integrity failure in ${name}: ${problems[0].reason}`)
-        state.files[name] = checkpointEntry(previous, previous.bytes + Buffer.byteLength(line),
-          digest.digest('hex'), previous.records + rows.length, { textChecked: true })
+        save(previous.bytes + Buffer.byteLength(line), digest.digest('hex'), rows, true)
         return
       }
     }
@@ -119,8 +132,12 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
     if (data.partial) throw new Error(record && acceptEmpty
       ? 'Journal has an incomplete tail; run verify'
       : `Incomplete tail in ${name}; wait for the writer to finish`)
+    // A writer can vouch for its own bytes, not an intervening external tail.
+    if (strict && typeof line === 'string' && !data.bytes.subarray(previous.bytes).equals(Buffer.from(line))) {
+      throw new Error(`Uncheckpointed tail in ${name}; run verify and sync explicitly`)
+    }
     if (data.bytes.length || previous || (record && acceptEmpty)) {
-      state.files[name] = checkpointEntry(previous, data.bytes.length, sha256(data.bytes), data.rows.length, { textChecked: true })
+      save(data.bytes.length, sha256(data.bytes), data.rows)
     }
   }
   const sync = () => locked(() => {
@@ -130,9 +147,12 @@ export function createIntegrity(root, names = ['stream.jsonl', 'marks.jsonl'], {
     return verify()
   })
   // 每次追加后调用：把当前字节接纳为新基线。失败时不吞掉——调用方记日志。
-  const record = (name, appendedLine) => locked(() => {
+  const record = (name, appendedLine, { extendFrom } = {}) => locked(() => {
     if (!names.includes(name)) throw new Error('Unknown integrity file')
     const state = read()
+    // Large standalone hooks only extend a baseline that covered the entire
+    // file just before this append. Leave enrollment and gaps to explicit sync.
+    if (extendFrom !== undefined && state.files[name]?.bytes !== extendFrom) return
     accept(state, name, true, appendedLine)
     atomicWrite(checkpoint, state)
   })

@@ -35,7 +35,6 @@ test('完整保存长回答中部和尾部；相同开头不合并；来源事�
   assert.equal(core.trace('中部必须保留').length, 2)
   assert.equal(core.verify().status, 'OK')
 })
-
 test('跨进程检查点能跳过旧行解析，仍校验旧字节、最大编号和重复事件', () => {
   const append = (dedupeKey, beforeAppend) => core.journal.append('stream.jsonl', { text: 'fresh' }, { dedupeKey, beforeAppend })
   const prefix = '{"text":"legacy","seq":84,"eventKey":"old"}'
@@ -139,6 +138,59 @@ test('同步后的首条用户消息按字节验账，重投、恢复旧会话�
   assert.equal(capture.latestTurn('prior'), 'u2')
   capture.assistant('prior', 'a1', 1, 'first answer')
   assert.equal(core.readAll().length, 4)
+})
+
+test('OpenCode 恢复当前会话和生成任务时不解析无关会话的消息或工具', t => {
+  const first = createCapture(core, root)
+  first.user('foreign', 'u', 'irrelevant-message')
+  first.before({ sessionID: 'foreign', id: 'irrelevant-tool', tool: 'test', input: {} })
+  first.user('active', 'request', 'current')
+  first.assistant('active', 'answer', 0, '原始回答')
+  const tool = { sessionID: 'active', id: 'shared', tool: 'test', input: {} }
+  const call = first.before(tool)
+  const resumed = createCapture(core, root)
+  let unrelated = 0
+  const parse = JSON.parse
+  const observation = t.mock.method(JSON, 'parse', (line, ...args) => {
+    if (String(line).includes('irrelevant-')) unrelated++
+    return parse(line, ...args)
+  })
+  assert.equal(resumed.latestTurn('active'), 'request')
+  const reply = resumed.assistant('active', 'answer', 1, '原始回答')
+  assert.equal(reply.ordinal, 0)
+  const result = resumed.after({ ...tool, status: 'completed', result: 'ok' })
+  assert.equal(result.callEventID, call.id)
+  assert.equal(result.turnID, 'request')
+  const episode = resumed.finish('active')
+  assert.deepEqual(episode.answerIDs, [reply.id])
+  assert.deepEqual(episode.toolEventIDs, [call.id, result.id])
+  observation.mock.restore()
+  assert.equal(unrelated, 0)
+  assert.equal(resumed.latestTurn('foreign'), 'u')
+  assert.equal(core.verify().status, 'OK')
+})
+
+test('按会话回读兼容跨块长行、旧转义、尾行和其他进程的追加', () => {
+  const sid = 'active/轨道🚉'
+  const long = { sid, text: '跨块🚉'.repeat(40000) }
+  const rows = [
+    '\uFEFF' + JSON.stringify({ sid, text: '首行' }),
+    JSON.stringify({ sid: 'unrelated', text: sid }),
+    JSON.stringify(long),
+    '{"sid":"\\u0061ctive\\/轨道🚉","text":"转义"}',
+    '{"sid":"active/轨道🚉","text":',
+    JSON.stringify({ sid, text: '尾行' }),
+  ]
+  fs.writeFileSync(core.STREAM, rows.join('\r\n'))
+  const expected = [{ sid, text: '首行' }, long, { sid, text: '转义' }, { sid, text: '尾行' }]
+  assert.deepEqual(core.readSession(sid), expected)
+  assert.deepEqual(core.readSession(sid, true), [])
+  assert.deepEqual(core.readSession('missing'), [])
+  assert.deepEqual(core.readAll().filter(r => r.sid === sid), expected)
+  assert.deepEqual(core.readSession(sid), expected)
+  const extra = { sid, text: '追加' }
+  fs.appendFileSync(core.STREAM, '\n' + JSON.stringify(extra) + '\n')
+  assert.deepEqual(core.readSession(sid), [...expected, extra])
 })
 
 test('重新收到超出事件缓存的旧消息时，后续工具仍归属最新一轮', () => {
@@ -297,6 +349,88 @@ test('重放在同一次验账中补齐缺项并去重，保留另一个写入�
   assert.deepEqual(fs.readFileSync(core.STREAM), bytes)
   assert.deepEqual(fs.readFileSync(path.join(root, 'integrity.json')), checkpoint)
   assert.equal(core.verify().status, 'OK')
+})
+
+test('流式验账保留跨块中文、行号、损坏前缀和正文指纹，不把整个账本装入内存', t => {
+  const line = JSON.stringify({ seq: 1, text: '大行🌏'.repeat(34000) })
+  const original = '\uFEFF' + line + '\r\n\n{"seq":7,"text":"旧行"}'
+  fs.writeFileSync(core.STREAM, original)
+  assert.equal(core.syncIntegrity().status, 'OK')
+  const read = fs.readFileSync
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    assert.notEqual(file, core.STREAM)
+    return read(file, ...args)
+  })
+  const good = core.journal.verify()
+  assert.equal(good.status, 'OK')
+  assert.equal(good.files['stream.jsonl'].records, 2)
+  fs.appendFileSync(core.STREAM, '\n{"text":"新行"}\n')
+  assert.equal(core.journal.verify().status, 'PENDING')
+  fs.writeFileSync(core.STREAM, original.replace('旧行', '改动') + '\n[]\n{"seq":8,"text":"bad","hash":"wrong"}\n{')
+  const damaged = core.journal.verify()
+  assert.equal(damaged.status, 'BAD')
+  assert.deepEqual(damaged.problems.map(({ line, id, reason }) => [line, id, reason]), [
+    [4, undefined, 'invalid JSON record'], [6, undefined, 'invalid JSON record'],
+    [undefined, undefined, 'checkpointed bytes changed, deleted or reordered'], [undefined, 8, 'text hash mismatch'],
+  ])
+  fs.truncateSync(core.STREAM, 0)
+  assert.equal(core.journal.verify().problems[0].reason, 'truncated or missing file')
+})
+
+test('大库重放已齐全时不占写锁，缺项只补一次，仍拒绝坏前缀和未接纳尾部', t => {
+  const capture = createCapture(core, root)
+  core.append({ text: 'x'.repeat(2 ** 21) })
+  core.journal.append('marks.jsonl', { id: 'a', text: '补记中文🚀' })
+  core.journal.append('marks.jsonl', { id: 'a', text: '同一事件' })
+  core.journal.append('tools.jsonl', { phase: 'call', summary: '历史'.repeat(30000) })
+  const { mkdirSync, readFileSync } = fs
+  const fullReads = []
+  let locks = 0
+  t.mock.method(fs, 'mkdirSync', (dir, ...args) => {
+    if (dir === path.join(root, '.journal-lock')) locks++
+    return mkdirSync(dir, ...args)
+  })
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === core.STREAM || file === core.TOOLS) fullReads.push(file)
+    return readFileSync(file, ...args)
+  })
+  capture.replay()
+  assert.equal(locks, 1)
+  const bytes = readFileSync(core.STREAM)
+  assert.ok(bytes.includes('补记中文🚀'))
+  assert.ok(!bytes.includes('同一事件'))
+  capture.replay()
+  assert.equal(locks, 1)
+  assert.deepEqual(fullReads, [])
+  assert.deepEqual(readFileSync(core.STREAM), bytes)
+  fs.appendFileSync(core.STREAM, '{}\n')
+  assert.throws(() => capture.replay(), /Uncheckpointed tail/)
+  bytes[bytes.indexOf('xxx')] = 121
+  fs.writeFileSync(core.STREAM, bytes)
+  assert.throws(() => capture.replay(), /Integrity failure/)
+  assert.deepEqual(readFileSync(core.STREAM), bytes)
+})
+
+test('预扫描后若有人换成空账本，重放必须按锁内版本重新去重', t => {
+  const capture = createCapture(core, root)
+  core.append({ text: 'x'.repeat(2 ** 21), eventKey: 'mark:one' })
+  core.journal.append('marks.jsonl', { id: 'one', text: '旧库已有' })
+  core.journal.append('marks.jsonl', { id: 'two', text: '旧库缺少' })
+  const mkdir = fs.mkdirSync
+  let replaced = false
+  t.mock.method(fs, 'mkdirSync', (dir, ...args) => {
+    if (!replaced && dir === path.join(root, '.journal-lock')) {
+      replaced = true
+      fs.writeFileSync(core.STREAM, '')
+      fs.unlinkSync(path.join(root, 'integrity.json'))
+      core.syncIntegrity()
+    }
+    return mkdir(dir, ...args)
+  })
+  capture.replay()
+  assert.ok(replaced)
+  assert.deepEqual(core.readAll().map(row => [row.seq, row.text]), [[1, '旧库已有'], [2, '旧库缺少']])
+  assert.equal(core.journal.verify().status, 'OK')
 })
 
 test('OpenCode 挂载不读账本，首次显式查询补齐投影', async (context) => {
@@ -501,6 +635,26 @@ for (const content of ['original', [{ type: 'text', text: 'original' }, { type: 
     assert.equal((JSON.stringify(e.messages).match(/<memory-background>/g) || []).length, 1)
   })
 }
+
+test('OpenCode 提问原文保留首尾空白，重复钩子和上下文补记不改写已接纳的消息', async t => {
+  const hooks = {}
+  const text = '  开头🚉\r\n  第二行\t\r\n'
+  const hook = (name, fn) => { hooks[name] = fn }
+  const cleanup = await setupMemory({
+    location: { directory: root },
+    session: { hook, context: async () => [{ type: 'user', id: 'u', text }] },
+    tool: { hook, transform: fn => fn({ namespace() {}, add() {} }) },
+  }, core)
+  t.after(cleanup)
+  const event = { sessionID: 's', messageID: 'u', prompt: { text } }
+  await hooks.prompt(event)
+  assert.deepEqual(core.readAll().map(row => row.text), [text])
+  await hooks.prompt(event)
+  await hooks.prompt({ ...event, messageID: 'blank', prompt: { text: '\r\n \t ' } })
+  await hooks.context({ sessionID: 's', messages: [{ role: 'user', content: text }], system: [] })
+  assert.deepEqual(core.readAll().map(row => row.text), [text])
+  assert.equal(core.verify().status, 'OK')
+})
 
 test('插件在文本结束时保存最后回答；续调每次注入，持久历史没有注入内容', async () => {
   const hooks = {}, tools = []
@@ -772,6 +926,86 @@ test('模糊需求在读到回归锚点后、第一次修改前收到可回读�
     await offHooks.context(outgoing)
     assert.doesNotMatch(outgoing.messages[0].content, /<memory-case>/)
   } finally { await offCleanup() }
+})
+
+test('写锁交接短暂拒绝创建目录或读取旧持有者时，写入只执行一次', t => {
+  const dir = path.join(root, '.journal-lock')
+  const owner = path.join(dir, 'owner.json')
+  const { mkdirSync, readFileSync } = fs
+  const denied = () => Object.assign(new Error('disappearing lock'), { code: 'EPERM' })
+  let creates = 0, probes = 0, entries = 0
+  mkdirSync(dir)
+  fs.writeFileSync(owner, JSON.stringify({ pid: process.pid }))
+  t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+    if (file === dir && ++creates === 1) throw denied()
+    return mkdirSync(file, ...args)
+  })
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === owner && ++probes === 1) {
+      fs.unlinkSync(owner)
+      fs.rmdirSync(dir)
+      throw denied()
+    }
+    return readFileSync(file, ...args)
+  })
+  const saved = core.journal.append('stream.jsonl', { text: '接写' }, {
+    beforeAppend() { entries++ },
+  })
+  assert.equal(saved.seq, 1)
+  assert.equal(entries, 1)
+  assert.equal(creates, 3)
+  assert.equal(probes, 1)
+  assert.equal(core.verify().status, 'OK')
+  assert.equal(fs.existsSync(dir), false)
+})
+
+test('写锁持续拒绝访问会有限重试并保留权限错误，区内失败不重跑', t => {
+  const dir = path.join(root, '.journal-lock')
+  const { mkdirSync } = fs
+  const denied = Object.assign(new Error('denied'), { code: 'EPERM' })
+  const journal = openJournal(root)
+  let attempts = 0, calls = 0
+  const mock = t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+    if (file !== dir) return mkdirSync(file, ...args)
+    assert.ok(++attempts <= 10)
+    throw denied
+  })
+  assert.throws(() => journal.locked(() => assert.fail()), error => error === denied)
+  assert.ok(attempts > 1)
+  mock.mock.restore()
+  assert.throws(() => journal.locked(() => { calls++; throw denied }), error => error === denied)
+  assert.equal(calls, 1)
+  assert.equal(fs.existsSync(dir), false)
+})
+
+test('写锁长时间竞争时减少存活探测，交出锁后才为其他进程让出一次等待', t => {
+  const lock = path.join(root, '.journal-lock')
+  const owner = path.join(lock, 'owner.json')
+  fs.mkdirSync(lock)
+  fs.writeFileSync(owner, JSON.stringify({ pid: process.pid }))
+  let now = Date.now(), waits = 0, after = 0, probes = 0
+  t.mock.method(Date, 'now', () => now)
+  const kill = process.kill
+  t.mock.method(process, 'kill', (pid, signal) => {
+    if (pid === process.pid && signal === 0) probes++
+    return kill(pid, signal)
+  })
+  t.mock.method(Atomics, 'wait', (array, index, expected, ms) => {
+    now += ms
+    if (!fs.existsSync(lock)) { after++; return 'timed-out' }
+    if (++waits === 40) {
+      fs.unlinkSync(owner)
+      fs.rmdirSync(lock)
+    }
+    return 'timed-out'
+  })
+  const journal = openJournal(root)
+  assert.equal(journal.locked(() => 7), 7)
+  assert.ok(probes > 0 && probes < waits / 2)
+  assert.equal(after, 1)
+  assert.deepEqual(fs.readdirSync(root), [])
+  journal.locked(() => {})
+  assert.equal(after, 1)
 })
 
 test('写锁登记失败后立即释放，权限拒绝与等待超时可区分', t => {

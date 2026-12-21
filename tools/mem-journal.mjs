@@ -3,13 +3,14 @@ import path from 'node:path'
 import { checkedCheckpoint, FILES, maxSequence, openJournal, sha256, stamp } from './mem-journal-write.mjs'
 import { withMutableState } from './mem-journal-state.mjs'
 import { reclaimOwnerLock, reportIntegrity } from './mem-journal-files.mjs'
+import { inspectStream } from './mem-stream.mjs'
 
 export { scanFile, sha256 } from './mem-journal-write.mjs'
 
 export function createJournal(root) {
   const journal = openJournal(root)
   const { checkpoint, readCheckpoint, atomicWrite, locked, inspect } = journal
-  const inspectAll = () => reportIntegrity(FILES, readCheckpoint, inspect)
+  const inspectAll = () => reportIntegrity(FILES, readCheckpoint, (name, saved) => inspectStream(path.join(root, name), saved))
   function sync() {
     return locked(() => {
       const state = readCheckpoint()

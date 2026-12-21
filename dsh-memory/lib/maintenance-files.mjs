@@ -156,9 +156,9 @@ export const verificationSummary = ({ status, problems, blobs }) => ({ status, p
 
 // Single-journal hosts use the same operation order. Host-specific checks and report fields
 // are supplied by the entry point, including OpenCode's recovery between verify and snapshot.
-export function journalMaintenance(root, files, { journals, verify, scan, verifyBlobs, snapshotOptions, pruneOptions }) {
+export function journalMaintenance(root, files, { journals, verify, scan, verifyBlobs, snapshotOptions, pruneOptions,
+  rowsFrom = dir => journals.flatMap(name => scan(path.join(dir, name)).rows) }) {
   const snapshots = path.join(root, 'snapshots')
-  const rowsFrom = dir => journals.flatMap(name => scan(path.join(dir, name)).rows)
   const snapshot = verifiedSnapshot(root, snapshots, files, { verify, verifyBlobs, rowsFrom, ...snapshotOptions })
   return { root, snapshots, snapshot,
     verify: () => verifyWithBlobs(root, () => verify(root), rowsFrom, verifyBlobs),

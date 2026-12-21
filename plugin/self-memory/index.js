@@ -19,7 +19,7 @@ export default Plugin.define({
       // maintenance process can run the existing script directly from the checkout.
       const RUNTIME = [
         'mem-runtime.mjs', 'mem-journal-write.mjs', 'mem-journal-files.mjs', 'mem-journal-state.mjs',
-        'mem-artifacts.mjs', 'mem-facets.mjs', 'mem-assoc.mjs',
+        'mem-artifacts.mjs', 'mem-facets.mjs', 'mem-assoc.mjs', 'mem-stream.mjs',
         'mem-tokenize.mjs', 'mem-recall.mjs', 'mem-capture.mjs', 'mem-context.mjs', 'mem-plugin.mjs',
       ]
       const maintenance = 'mem-maintenance.mjs'

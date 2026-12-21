@@ -10,6 +10,7 @@ import { join } from 'node:path'
 
 const sandbox = mkdtempSync(join(tmpdir(), 'hippo-smoke-'))
 process.env.DSH_HOME = join(sandbox, 'dsh')
+process.env.DSH_MEMORY_HOME = join(process.env.DSH_HOME, 'dsh-memory')
 process.env.DSH_DISABLE_MAINTENANCE = '1'
 const { mkdirSync, writeFileSync } = await import('node:fs')
 mkdirSync(join(process.env.DSH_HOME, 'dsh-memory'), { recursive: true })
@@ -88,6 +89,7 @@ function makeAgent(id, { history = true, cwd = CWD } = {}) {
 }
 
 const A = makeAgent('session-has-history', { history: true })
+A.msgs.push({ role: 'assistant', content: [{ type: 'text', text: '上次已经答复过。' }], source: { kind: 'model' } })
 const B = makeAgent('session-fresh', { history: false })
 const C = makeAgent('session-line-a', { history: true, cwd: ML })
 const D = makeAgent('session-unregistered', { history: true, cwd: ML })
@@ -110,7 +112,9 @@ ok('身份锚挂在系统提示区（不是对话历史）', A.sections.some((s)
 ok('归属规则也常驻系统提示区', A.sections.some((s) => s.name === 'hippocampus-attribution' && /先分清归属/.test(s.text)))
 ok('锚不再往历史里追加', !A.contexts.some((c) => c.name === 'hippocampus-anchor'))
 ok('挂了五个工具', A.tools.length === 5, A.tools.map((t) => t.name).join(','))
-ok('有历史 → 不给「到达」', !A.contexts.some((c) => c.name === 'hippocampus-arrival'))
+// 挂载时还未必有宿主历史，实际送达由请求组装时的消息决定。
+const previousArrival = A.contexts.find(c => c.name === 'hippocampus-arrival')
+ok('已有助手回复的会话不再给「到达」', previousArrival?.text({}) === '')
 ok('新会话 → 给「到达」', B.contexts.some((c) => c.name === 'hippocampus-arrival'))
 ok('捕获监听挂上了', listeners.has('session/event'))
 
@@ -241,6 +245,7 @@ if (emit) {
 console.log('\n[7] 到达：被问两遍也得给（真机上就是栽在这）')
 const arrivalCtx = B.contexts.find((c) => c.name === 'hippocampus-arrival')
 if (arrivalCtx) {
+  B.msgs.push({ role: 'user', content: [{ type: 'text', text: '继续上次的话题。' }], source: { kind: 'user' } })
   const a1 = arrivalCtx.text({})
   const a2 = arrivalCtx.text({}) // assemble 一次、refreshContext 再读一次
   ok('第一遍给到达', a1.length > 0, `${Buffer.byteLength(a1, 'utf8')} B`)

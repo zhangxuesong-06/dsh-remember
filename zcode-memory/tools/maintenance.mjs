@@ -22,7 +22,7 @@ const maintenance = journalMaintenance(root, SMALL, {
   snapshotOptions: { write: atomicWrite }, pruneOptions: { resilient: true },
 })
 
-// 把当前完整的尾巴接纳成基线。钩子只在小库上顺手记基线；大库靠这里收口。
+// 接纳完整尾部，或为尚无检查点的大库建立首次基线。
 function syncBaseline() {
   try {
     const v = integrity(root).sync()

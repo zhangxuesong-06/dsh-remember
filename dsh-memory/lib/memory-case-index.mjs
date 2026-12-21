@@ -337,108 +337,176 @@ export function searchMethodCards(source, tokens, select) {
   })
 }
 
-// Each row contains one project marker and distinct terms. For a given length
-// a term's BM25 contribution is constant within this SQLite snapshot.
-function groupScores(db, project, words, count) {
+function cacheEntry(map, key, value, limit) {
+  if (map.size >= limit && !map.has(key)) map.delete(map.keys().next().value)
+  map.set(key, value)
+}
+
+// Each row contains one project marker and distinct terms. Within a snapshot,
+// one matching row per document length gives SQLite's exact contribution.
+const cardLength = rowid => Math.floor(rowid / CARD_ROWID_SPAN)
+function weights(db, term, samples) {
+  const table = cache.scores.get(term) || []
+  const missing = samples.filter(id => table[cardLength(id)] === undefined)
+  if (!missing.length) return table
+  // A single row needs an integer binding. For multiple lengths, unary + keeps
+  // SQLite on one FTS cursor instead of recomputing document frequency per ID.
+  // Samples are indexed by length, the high bits of rowid. Limit the FTS
+  // cursor to their range even for terms matching most of the index.
+  const filter = missing.length === 1 ? 'rowid=CAST(? AS INTEGER)' :
+    `rowid BETWEEN ${missing[0]} AND ${missing.at(-1)} AND +rowid IN (${missing.map(() => '?')})`
+  const query = db.prepare(`SELECT rowid, bm25(card_fts) AS score FROM card_fts WHERE card_fts MATCH ? AND ${filter}`)
+  for (const row of query.all(term, ...missing)) table[cardLength(row.rowid)] = row.score
+  cacheEntry(cache.scores, term, table, 128)
+  return table
+}
+
+function rankLongQuery(db, project, prefix, words, count) {
+  const size = db.prepare('SELECT max(rowid) AS size FROM cards').get().size
+  if (!size) return []
+  if (size >= 2 ** 17 || words.length > 16) {
+    const query = db.prepare(`SELECT rowid % ${CARD_ROWID_SPAN} AS id FROM card_fts
+      WHERE card_fts MATCH ? ORDER BY bm25(card_fts), id LIMIT ?`)
+    return query.all(`${prefix}(${words.join(' OR ')})`, count).map(row => row.id)
+  }
+  // At most 1 MiB of term bitmaps, plus one length and one running sum per row.
+  const { lengths, totals, postings } = cache.long ??= {
+    lengths: new Uint8Array(size + 1), totals: new Float64Array(size + 1), postings: new Map(),
+  }
+  totals.fill(0)
+  // With size < 2^17 the low 17 bits hold the entire ID. Pack the length
+  // beside it for this transfer only. Stored rowids and v3 indexes stay intact.
+  const query = db.prepare('SELECT group_concat(((rowid >> 40) << 17) | (rowid & 131071)) AS ids FROM card_fts WHERE card_fts MATCH ?')
+  for (const word of words) {
+    const expression = prefix + word
+    let posting = postings.get(expression)
+    if (!posting) {
+      const ids = query.get(expression).ids
+      if (!ids) continue
+      const samples = []
+      const bits = new Uint32Array((size >> 5) + 1)
+      // Decode the positive integers directly into the posting. A JS array
+      // of all hits would be temporary and can be larger than the bitmap.
+      let packed = 0, hits = 0
+      for (let i = 0; i <= ids.length; i++) {
+        const digit = i < ids.length ? ids.charCodeAt(i) - 48 : -1
+        if (digit >= 0) {
+          packed = packed * 10 + digit
+          continue
+        }
+        const id = packed & 131071
+        const length = packed >>> 17
+        samples[length] = length * CARD_ROWID_SPAN + id
+        lengths[id] = length
+        bits[id >> 5] |= 1 << (id & 31)
+        packed = 0
+        hits++
+      }
+      posting = { bits, marker: weights(db, project, samples), scores: weights(db, word, samples) }
+      if (hits >= 32) cacheEntry(postings, expression, posting, 64)
+    }
+    const { bits, marker, scores } = posting
+    for (let block = 0; block < bits.length; block++) {
+      // Visit only set bits, clearing the lowest match after each addition.
+      for (let mask = bits[block]; mask; mask &= mask - 1) {
+        const id = block * 32 + 31 - Math.clz32(mask & -mask)
+        const length = lengths[id]
+        totals[id] = (totals[id] || marker[length]) + scores[length]
+      }
+    }
+  }
+  // Ascending IDs and stable sort preserve the rowid tie break.
+  const best = []
+  for (let id = 1; id <= size; id++) {
+    const score = totals[id]
+    if (!score || (best.length === count && score >= totals[best[count - 1]])) continue
+    best.push(id)
+    best.sort((a, b) => totals[a] - totals[b])
+    if (best.length > count) best.pop()
+  }
+  return best
+}
+
+function rankCards(db, project, words, count) {
   const version = db.prepare('PRAGMA data_version').get().data_version
   if (cache.version !== version || !Number.isInteger(version)) {
     cache.version = version
     cache.scores = new Map()
     cache.matches = new Map()
+    cache.long = undefined
   }
-  const scores = cache.scores
-  const weight = (term, rowid) => {
-    const key = Math.floor(rowid / CARD_ROWID_SPAN) + ':' + term
-    if (!scores.has(key)) {
-      // Node binds numbers as doubles. FTS5 needs an integer for the rowid constraint.
-      const row = db.prepare('SELECT bm25(card_fts) AS score FROM card_fts WHERE card_fts MATCH ? AND rowid=CAST(? AS INTEGER)')
-        .get(term, rowid)
-      if (scores.size >= 512) scores.delete(scores.keys().next().value)
-      scores.set(key, row.score)
+  const prefix = `project:${project} AND terms:`
+  const shortest = db.prepare('SELECT rowid FROM card_fts WHERE card_fts MATCH ? ORDER BY rowid LIMIT 8')
+  if (words.length > 16) return rankLongQuery(db, project, prefix, words, count)
+  let unique = [...new Set(words)]
+  if (unique.length > GROUP_TERMS) {
+    // Count at most eight hits per term. Empty terms and repeated tokens
+    // should not force a bitmap, even if a previous query populated one.
+    let sparse = false
+    unique = unique.filter(word => {
+      if (cache.long?.postings.has(prefix + word)) return true
+      const n = shortest.all(prefix + word).length
+      if (n && n < 8) sparse = true
+      return n
+    })
+    words = words.filter(word => unique.includes(word))
+    if (unique.length > GROUP_TERMS || unique.length === GROUP_TERMS && !sparse) {
+      return rankLongQuery(db, project, prefix, words, count)
     }
-    return scores.get(key)
   }
   // Every top N row is among the N shortest matches of its full subset.
   // Partial masks can only underestimate rows outside the top N.
-  const shortest = db.prepare('SELECT rowid FROM card_fts WHERE card_fts MATCH ? ORDER BY rowid LIMIT 8')
   const empty = []
   const values = new Map()
-  for (let mask = 1; mask < (1 << words.length); mask++) {
+  for (let mask = 1; mask < (1 << unique.length); mask++) {
     if (empty.some(seen => (mask & seen) === seen)) continue
-    const subset = words.filter((_, i) => mask & (1 << i)).sort()
-    const key = `project:${project} AND terms:(${subset.join(' AND ')})`
+    const subset = unique.filter((_, i) => mask & (1 << i)).sort()
+    const key = `${prefix}(${subset.join(' AND ')})`
     let ids = cache.matches.get(key)
     if (!ids) {
       ids = shortest.all(key).map(row => row.rowid)
-      if (key.length <= 256) {
-        if (cache.matches.size >= 384) cache.matches.delete(cache.matches.keys().next().value)
-        cache.matches.set(key, ids)
-      }
+      if (key.length <= 256) cacheEntry(cache.matches, key, ids, 384)
     }
     if (!ids.length) empty.push(mask)
     for (const id of ids.slice(0, count)) values.set(id, (values.get(id) || 0) | mask)
   }
-  if (new Set(values.values()).size === 1) return [...values.keys()].flatMap(id => [id, id])
-  for (const [rowid, mask] of values) {
-    let score = weight(project, rowid)
-    for (let i = 0; i < words.length; i++) if (mask & (1 << i)) score += weight(words[i], rowid)
-    values.set(rowid, score)
+  const ids = [...values.keys()]
+  if (new Set(values.values()).size > 1) {
+    // Score each distinct term once, then add in the original token order
+    // so repetitions and floating-point ties still agree with SQLite.
+    const tables = [project, ...unique].map((term, i) => {
+      const samples = []
+      for (const [id, mask] of values) if (!i || mask & (1 << (i - 1))) samples[cardLength(id)] ??= id
+      return weights(db, term, samples)
+    })
+    for (const [rowid, mask] of values) {
+      const length = cardLength(rowid)
+      let score = tables[0][length]
+      for (const word of words) {
+        const i = unique.indexOf(word)
+        if (mask & (1 << i)) score += tables[i + 1][length]
+      }
+      values.set(rowid, score)
+    }
+    ids.sort((a, b) => values.get(a) - values.get(b) || a % CARD_ROWID_SPAN - b % CARD_ROWID_SPAN)
   }
-  return [...values].flat()
+  return ids.slice(0, count).map(id => id % CARD_ROWID_SPAN)
 }
 
 export function searchCases(source, { cue = '', keys = [], watermark, current, limit = 8, tokens, pendingRecall = false } = {}) {
-  const count = Math.max(1, Math.min(8, Number(limit) || 8))
+  const count = Math.trunc(Math.max(1, Math.min(8, Number(limit) || 8)))
   return readIndex(source, { watermark, current, pendingRecall }, db => {
+    let ids
     if (watermark) {
       const lookup = db.prepare('SELECT id FROM auto_keys WHERE project=? AND key=? LIMIT 9')
-      const ids = new Set(keys.slice(0, 4).flatMap(value => lookup.all(source.project, value).map(row => row.id)))
-      if (ids.size > 8) return { state: 'ready', cards: [] }
-      const get = db.prepare('SELECT card FROM cards WHERE project=? AND id=?')
-      return { state: 'ready', cards: [...ids].map(id => JSON.parse(get.get(source.project, id).card)) }
+      ids = [...new Set(keys.slice(0, 4).flatMap(value => lookup.all(source.project, value).map(row => row.id)))]
+      if (ids.length > 8) return { state: 'ready', cards: [] }
+    } else {
+      const words = (tokens ?? terms(cue).slice(0, 16)).map(encoded)
+      ids = words.length ? rankCards(db, projectTerm(source.project), words, count) : []
     }
-    let words = (tokens ?? terms(cue).slice(0, 16)).map(encoded)
-    const project = projectTerm(source.project)
-    const match = expression => `project:${project} AND terms:(${expression})`
-    const byLength = 'FROM card_fts WHERE card_fts MATCH ? ORDER BY rowid LIMIT ?'
-    // A term with no scoped hit contributes zero to SQLite's BM25 for this project.
-    // Check it only when the full match cannot fill the requested result count.
-    let cutoff
-    let nth
-    if (words.length > GROUP_TERMS) {
-      nth = db.prepare(`SELECT rowid ${byLength} OFFSET ?`)
-      cutoff = nth.get(match(words.join(' AND ')), 1, count - 1)
-      if (!cutoff) {
-        const present = words.filter(word => nth.get(match(word), 1, 0))
-        if (present.length > 1 && present.length < words.length) {
-          cutoff = nth.get(match(present.join(' AND ')), 1, count - 1)
-        }
-        words = present
-      }
-    }
-    if (!words.length) return { state: 'ready', cards: [] }
-    const score = 'SELECT rowid, bm25(card_fts) AS score FROM card_fts WHERE card_fts MATCH ?'
-    const rank = `score, rowid % ${CARD_ROWID_SPAN}`
-    let hits = `SELECT rowid, rowid AS score ${byLength}`
-    const any = match(words.join(' OR '))
-    let args = [any, count]
-    if (words.length > 1 && (!cutoff || nth.get(any, 1, count - 1).rowid !== cutoff.rowid)) {
-      if (words.length <= GROUP_TERMS) {
-        const values = groupScores(db, project, words, count)
-        if (!values.length) return { state: 'ready', cards: [] }
-        const pairs = Array(values.length / 2).fill('(?,?)').join(',')
-        hits = `SELECT column1 AS rowid, column2 AS score FROM (VALUES ${pairs}) ORDER BY ${rank} LIMIT ?`
-        args = [...values, count]
-      } else {
-        // The Nth full match caps the candidates.
-        hits = `${score}${cutoff ? ' AND rowid<=?' : ''} ORDER BY ${rank} LIMIT ?`
-        args = [any, ...(cutoff ? [cutoff.rowid] : []), count]
-      }
-    }
-    const rows = db.prepare(`SELECT cards.card FROM (${hits}) AS hits
-      JOIN cards ON cards.rowid=hits.rowid % ${CARD_ROWID_SPAN} AND cards.project=?
-      ORDER BY hits.score, hits.rowid % ${CARD_ROWID_SPAN}`).all(...args, source.project)
-    return { state: 'ready', cards: rows.map(row => JSON.parse(row.card)) }
+    const get = db.prepare(`SELECT card FROM cards WHERE project=? AND ${watermark ? 'id' : 'rowid'}=?`)
+    return { state: 'ready', cards: ids.map(id => JSON.parse(get.get(source.project, id).card)) }
   })
 }
 

@@ -1,4 +1,6 @@
 // Shared by live hooks and replay tests. All summaries point back to source rows.
+import path from 'node:path'
+import { streamRows } from './mem-stream.mjs'
 import { sha256 } from './mem-journal-write.mjs'
 import { artifactPaths, changedArtifacts, snapshot, snapshotVersions, putBlob } from './mem-artifacts.mjs'
 import { excerpt } from './mem-context.mjs'
@@ -7,9 +9,9 @@ const keyOf = (...parts) => sha256(JSON.stringify(parts))
 const fileOperation = (tool) => /(?:^|[._])(read|write|edit|patch|glob|grep|list|ls|rg|multiedit|multi_edit|apply_patch)$/.test(String(tool))
 
 export function createCapture(core, ws, { caseTools, shellEvents = false } = {}) {
-  const { append, appendReplay, appendTool, readAll, readTools, ROOT, journal } = core
-  let known = new Map()
-  let historyLoaded = false
+  const { append, appendReplay, appendTool, readSession, ROOT, journal } = core
+  const known = new Map()
+  const historyLoaded = new Set()
   const assistantSeen = new Map()
   const processedMessages = new Set()
   const lastUserBySid = new Map()
@@ -21,29 +23,28 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     if (row) m.set(key, row)
     return m.get(key)
   }
-  function loadHistory(rows) {
-    if (historyLoaded) return
-    const all = rows ?? readAll()
-    known = new Map(all.filter(r => r.eventKey).slice(-5000).map(r => [r.eventKey, r]))
-    for (const r of all) {
+  function loadHistory(sid) {
+    if (historyLoaded.has(sid)) return
+    for (const r of readSession(sid)) {
+      if (r.eventKey) rememberKey(r)
       if (r.who === 'user') lastUserBySid.set(r.sid, r)
       if (r.kind === 'message' && r.who === 'assistant' && r.messageID) {
         rememberAssistant(r.sid, r.messageID, r.text, r)
       }
     }
-    historyLoaded = true
+    historyLoaded.add(sid)
   }
   // 工具事件很频繁；每次 before/after 都重读整个 tools.jsonl 会随库增长变慢。
   const toolByEvent = new Map()
   const toolByCall = new Map()
-  let toolsLoaded = false
-  function loadToolHistory() {
-    if (toolsLoaded) return
-    for (const r of readTools()) {
+  const toolsLoaded = new Set()
+  function loadToolHistory(sid) {
+    if (toolsLoaded.has(sid)) return
+    for (const r of readSession(sid, true)) {
       if (r.eventKey) toolByEvent.set(r.eventKey, r)
       if (r.phase === 'call' && r.callID) toolByCall.set(`${r.sid || ''}|${r.callID}`, r)
     }
-    toolsLoaded = true
+    toolsLoaded.add(sid)
   }
   const shells = new Map(), shellDirs = new WeakMap()
   function shellEvent(type, data) {
@@ -63,13 +64,16 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
       }
     }
   }
+  function rememberKey(row) {
+    known.set(row.eventKey, row)
+    if (known.size > 5000) known.delete(known.keys().next().value)
+  }
   function rememberEvent(row) {
     // A fresh user message has a stable event key checked by the writer.
     // Only assistant text matching and turn recovery require historical rows.
     if (known.has(row.eventKey)) return known.get(row.eventKey)
     const saved = append(row)
-    if (saved) known.set(row.eventKey, saved)
-    if (known.size > 5000) known.delete(known.keys().next().value)
+    if (saved) rememberKey(saved)
     // An evicted duplicate can come back from the journal on session resume.
     if (saved?.who === 'user' && saved.seq > (lastUserBySid.get(saved.sid)?.seq ?? 0)) {
       lastUserBySid.set(saved.sid, saved)
@@ -85,7 +89,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     return saved
   }
   const latestTurn = (sid) => {
-    loadHistory()
+    loadHistory(sid)
     const row = lastUserBySid.get(sid)
     return row ? row.messageID || row.id || 'legacy:' + row.seq : ''
   }
@@ -96,7 +100,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   }
   function assistant(sid, messageID, ordinal, text, ts, turnID = latestTurn(sid), completion = 'text-ended') {
     if (!messageID || !String(text).trim()) return null
-    loadHistory()
+    loadHistory(sid)
     // 每段只留首次可见和最终版本。同消息同文去重，ordinal 可能变化。
     const stage = completion === 'completed' || completion === 'text-ended' ? 'final' : 'observed'
     const seen = rememberAssistant(sid, messageID, text)
@@ -134,7 +138,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   function before(e) {
     const sid = e.sessionID, callID = e.id
     if (!sid || !callID) throw new Error('Tool event lacks session/call ID')
-    loadToolHistory()
+    loadToolHistory(sid)
     const eventKey = keyOf('call', sid, callID)
     const prior = toolByEvent.get(eventKey)
     if (prior) return prior
@@ -161,7 +165,7 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
   function after(e) {
     const sid = e.sessionID, callID = e.id
     if (!sid || !callID) throw new Error('Tool event lacks session/call ID')
-    loadToolHistory()
+    loadToolHistory(sid)
     const eventKey = keyOf('result', sid, callID)
     const prior = toolByEvent.get(eventKey)
     if (prior) { project(prior); return prior }
@@ -186,23 +190,25 @@ export function createCapture(core, ws, { caseTools, shellEvents = false } = {})
     return row
   }
   function replay() {
-    const records = readTools().flatMap(row => [...artifacts(row)])
+    const records = []
+    for (const row of streamRows(path.join(ROOT, 'tools.jsonl'))) {
+      for (const artifact of artifacts(row)) records.push(artifact)
+    }
     const count = records.length
-    for (const row of journal.rows('episodes.jsonl')) records.push({ ...row, id: undefined, eventKey: 'episode:' + row.id })
-    for (const row of core.readMarks()) records.push({ who: 'assistant', kind: 'note', text: row.text, ws: row.ws,
+    for (const row of streamRows(path.join(ROOT, 'episodes.jsonl'))) records.push({ ...row, id: undefined, eventKey: 'episode:' + row.id })
+    for (const row of streamRows(path.join(ROOT, 'marks.jsonl'))) records.push({ who: 'assistant', kind: 'note', text: row.text, ws: row.ws,
       source: { markID: row.id }, eventKey: 'mark:' + (row.id || keyOf(row)) })
-    const rows = appendReplay(records)
-    if (rows) loadHistory(rows)
+    appendReplay(records, true)
     return count
   }
   function finish(sid, status = 'completed', turnID = latestTurn(sid)) {
     if (status === 'succeeded') status = 'completed'
     if (!turnID) return null
-    const rows = readAll()
-    const docs = rows.filter((r) => r.sid === sid && r.turnID === turnID && r.kind !== 'episode')
-    const calls = readTools().filter((r) => r.sid === sid && r.turnID === turnID)
+    const rows = readSession(sid)
+    const docs = rows.filter((r) => r.turnID === turnID && r.kind !== 'episode')
+    const calls = readSession(sid, true).filter((r) => r.turnID === turnID)
     const results = calls.filter((r) => r.phase === 'completed' || r.phase === 'error')
-    const request = docs.find((r) => r.who === 'user') || rows.find((r) => r.sid === sid && r.who === 'user'
+    const request = docs.find((r) => r.who === 'user') || rows.find((r) => r.who === 'user'
       && (r.messageID === turnID || r.id === turnID || 'legacy:' + r.seq === turnID))
     const answers = docs.filter((r) => r.who === 'assistant' && r.kind === 'message')
     const artifacts = docs.filter((r) => r.kind === 'artifact')

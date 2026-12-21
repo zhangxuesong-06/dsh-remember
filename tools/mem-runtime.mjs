@@ -75,6 +75,51 @@ export const readAll = () => readRows('stream.jsonl')
 export const readMarks = () => readRows('marks.jsonl')
 export const readTools = () => readRows('tools.jsonl')
 
+// Restoring one session must not populate the full text and tool caches.
+// Keep a partial line in the buffer so neither UTF-8 nor a quoted ID is split.
+export function readSession(sid, tools = false) {
+  const name = tools ? 'tools.jsonl' : 'stream.jsonl'
+  const file = path.join(ROOT, name)
+  const stat = fs.statSync(file, { throwIfNoEntry: false })
+  if (!stat?.size) return []
+  if (typeof sid !== 'string' || rowCache.get(name)?.stamp === fileStamp(stat)) {
+    return readRows(name).filter(row => row.sid === sid)
+  }
+  const quoted = JSON.stringify(sid)
+  const possible = block => block.includes(quoted) || block.includes('\\u') || block.includes('\\/')
+  const rows = []
+  const fd = fs.openSync(file, 'r')
+  try {
+    const size = fs.fstatSync(fd).size
+    let buffer = Buffer.allocUnsafe(Math.min(size, 128 * 1024)), used = 0
+    for (let offset = 0; offset < size;) {
+      const n = fs.readSync(fd, buffer, used, Math.min(buffer.length - used, size - offset), offset)
+      if (!n) break
+      offset += n
+      used += n
+      const end = offset === size ? used : buffer.subarray(0, used).lastIndexOf(10) + 1
+      if (end) {
+        const block = buffer.subarray(0, end)
+        if (possible(block)) {
+          for (const line of block.toString('utf8').split('\n')) {
+            if (!possible(line)) continue
+            try {
+              const row = JSON.parse(line.replace(/^\uFEFF/, ''))
+              if (row?.sid === sid) rows.push(row)
+            } catch {} // Match scanFile: malformed rows belong to verify.
+          }
+        }
+        used = buffer.copy(buffer, 0, end, used)
+      } else if (used === buffer.length) {
+        const larger = Buffer.allocUnsafe(Math.min(size, used * 2))
+        buffer.copy(larger)
+        buffer = larger
+      }
+    }
+  } finally { fs.closeSync(fd) }
+  return rows
+}
+
 export function readPins() {
   try { return JSON.parse(fs.readFileSync(PINS, 'utf8')) } catch { return {} }
 }
@@ -99,8 +144,8 @@ export function append(rec, { lockTimeout } = {}) {
   return row && journal.append('stream.jsonl', row, { dedupeKey: row.eventKey, lockTimeout })
 }
 
-export function appendReplay(records) {
-  return journal.appendStreamBatch(records.map(streamRow).filter(Boolean))
+export function appendReplay(records, replay) {
+  return journal.appendStreamBatch(records.map(streamRow).filter(Boolean), replay)
 }
 
 export function mark(text, key = null, ws = '') {

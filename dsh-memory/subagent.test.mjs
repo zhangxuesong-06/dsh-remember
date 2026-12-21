@@ -16,6 +16,86 @@ after(() => fs.rmSync(root, { recursive: true, force: true }))
 
 const CWD = 'D:\\ws'
 
+test('历史回填交出写锁前提交本批检查点，严格写入器可以在两批之间追加', async () => {
+  const { backfill } = await import('./lib/backfill.mjs')
+  const { Ledger } = await import('./lib/store.mjs')
+  const { createJournal } = await import('../tools/mem-journal.mjs')
+  const dir = path.join(root, 'strict-interleaved')
+  const journal = createJournal(dir)
+  const stream = 'stream.jsonl'
+  journal.append(stream, { sid: 'live', text: '先前消息' })
+  const history = new Ledger(dir).open()
+  function* events() {
+    for (let seq = 1; seq <= 257; seq++) {
+      if (seq === 129 || seq === 257) {
+        assert.equal(fs.existsSync(path.join(dir, '.journal-lock')), false)
+        assert.equal(journal.verify().status, 'OK')
+        journal.append(stream, { sid: 'live', text: '实时消息 ' + seq })
+      }
+      yield { type: 'user/message', seq, time: 1000 + seq, data: { content: '历史消息 ' + seq, source: { kind: 'user' } } }
+    }
+  }
+  try {
+    const result = history.withAppendStream(writer => backfill(history, CWD, {}, null, {
+      sessions: [{ id: 'history', header: {}, events: events() }], skip: new Set(), reconcile: true, writer,
+    }))
+    assert.equal(result.added, 257)
+    assert.equal(journal.verify().status, 'OK')
+    const rows = journal.rows(stream)
+    assert.equal(rows.length, 260)
+    assert.deepEqual(rows.filter(r => r.sid === 'live').map(r => r.seq), [1, 2, 3])
+  } finally { history.close() }
+})
+
+test('同库短会话合并对账，按实际落盘批次推进检查点和会话序号', async t => {
+  const { backfill } = await import('./lib/backfill.mjs')
+  const { Ledger } = await import('./lib/store.mjs')
+  const history = new Ledger(path.join(root, 'short-sessions')).open()
+  const checkpoint = t.mock.method(history, 'checkpointStream')
+  const sessions = Array.from({ length: 257 }, (_, i) => ({
+    id: 'session-' + i, header: {},
+    events: [{ type: 'user/message', seq: i + 1, time: i + 1, data: { content: '原文 ' + i, source: { kind: 'user' } } }],
+  }))
+  const run = () => history.withAppendStream(writer => backfill(history, CWD, {}, null, {
+    sessions, skip: new Set(['session-256']), reconcile: true, writer,
+  }))
+  try {
+    assert.equal(run().added, 256)
+    assert.equal(checkpoint.mock.callCount(), 2)
+    assert.equal(run().added, 0)
+    assert.equal(checkpoint.mock.callCount(), 2)
+    assert.equal(history.verify().status, 'OK')
+    assert.deepEqual(history.rows().map(row => row.sid), sessions.slice(0, 256).map(s => s.id))
+    for (const [i, session] of sessions.entries()) assert.equal(history.seenSeq(session.id, i + 1), i < 256)
+  } finally { history.close() }
+})
+
+test('回填批次中途失败时仅接纳已写入的行，未完成会话能重试', async t => {
+  const { backfill } = await import('./lib/backfill.mjs')
+  const { Ledger } = await import('./lib/store.mjs')
+  const history = new Ledger(path.join(root, 'partial-batch')).open()
+  const sessions = ['a', 'b', 'c'].map(id => ({ id, header: {},
+    events: [{ type: 'user/message', seq: 1, time: 1000, data: { content: '原文 ' + id, source: { kind: 'user' } } }] }))
+  const run = () => backfill(history, CWD, {}, null, { sessions, skip: new Set(), reconcile: true })
+  const append = history._writeRow
+  let calls = 0
+  const writer = t.mock.method(history, '_writeRow', function (...args) {
+    if (++calls === 2) throw new Error('synthetic append failure')
+    return append.apply(this, args)
+  })
+  try {
+    assert.throws(run, /synthetic append failure/)
+    writer.mock.restore()
+    assert.equal(history.verify().status, 'OK')
+    assert.deepEqual(history.rows().map(row => row.sid), ['a'])
+    assert.equal(history.seenSeq('b', 1), false)
+    assert.equal(history.seenSeq('c', 1), false)
+    assert.equal(run().added, 2)
+    assert.deepEqual(history.rows().map(row => row.sid), ['a', 'b', 'c'])
+    assert.equal(history.verify().status, 'OK')
+  } finally { history.close() }
+})
+
 test('历史回填分批落盘，其他实例能在读取后续历史时写入', async () => {
   const { backfill } = await import('./lib/backfill.mjs')
   const { Ledger } = await import('./lib/store.mjs')

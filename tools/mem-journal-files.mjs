@@ -184,18 +184,35 @@ export function reclaimOwnerLock(root, name, manual = false) {
 export function withOwnerLock(root, name, { timeout, interval, busy }, run) {
   const dir = path.join(root, name)
   const ownerFile = path.join(dir, 'owner.json')
+  const waiting = dir + '.waiting'
   fs.mkdirSync(root, { recursive: true })
   const started = Date.now()
+  let denied = 0, probe = 0
   for (;;) {
     try {
-      fs.mkdirSync(dir)
-      break
+      try {
+        fs.mkdirSync(dir)
+        break
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error
+      }
+      // A long-lived contender asks the next writer to yield after release.
+      // This empty directory is only a hint, never proof of ownership.
+      if (Date.now() >= probe) {
+        if (reclaimOwnerLock(root, name)) continue
+        if (probe && !fs.existsSync(waiting)) {
+          try { fs.mkdirSync(waiting) } catch {}
+        }
+        probe = Date.now() + 200
+      }
+      denied = 0
     } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      if (reclaimOwnerLock(root, name)) continue
-      if (Date.now() - started > timeout) throw Object.assign(new Error(busy), { code: 'ELOCKED' })
-      pause(interval)
+      // Windows can briefly deny both mkdir and owner reads during removal.
+      // Only retry acquisition. Never repeat a partially executed writer.
+      if (error.code !== 'EPERM' || ++denied > 8 || Date.now() - started >= timeout) throw error
     }
+    if (Date.now() - started >= timeout) throw Object.assign(new Error(busy), { code: 'ELOCKED' })
+    pause(interval)
   }
   try {
     fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid }))
@@ -203,6 +220,10 @@ export function withOwnerLock(root, name, { timeout, interval, busy }, run) {
   } finally {
     fs.rmSync(ownerFile, { force: true })
     fs.rmdirSync(dir)
+    if (fs.existsSync(waiting)) {
+      try { fs.rmdirSync(waiting) } catch {}
+      pause(interval)
+    }
   }
 }
 
@@ -284,6 +305,15 @@ export function checkpointEntry(previous, bytes, sha256, records, metadata) {
   return { bytes, sha256, records, ...metadata, baselineAt: previous?.baselineAt || new Date().toISOString() }
 }
 
+export const appendSeal = ({ sha256: hash, records, maxSeq }) => sha256(JSON.stringify([hash, records, maxSeq]))
+export const maxSequence = rows => rows.reduce((max, row) => Math.max(max, Number(row.seq) || 0), 0)
+
+export function checkedCheckpoint(previous, bytes, hash, records, metadata) {
+  const next = checkpointEntry(previous, bytes, hash, records, { ...metadata, textChecked: true })
+  next.appendSeal = appendSeal(next)
+  return next
+}
+
 export function reportIntegrity(names, read, inspect) {
   let state
   try { state = read() } catch (error) { return { ok: false, status: 'BAD', problems: [{ reason: error.message }], files: {} } }
@@ -292,10 +322,11 @@ export function reportIntegrity(names, read, inspect) {
   for (const name of names) {
     const saved = state.files[name]
     const d = inspect(name, saved)
-    files[name] = { records: d.rows.length, bytes: d.bytes.length, checkpointed: !!saved, baselineAt: saved?.baselineAt, pending: d.pending }
+    files[name] = { records: d.records ?? d.rows.length, bytes: d.size ?? d.bytes.length,
+      checkpointed: !!saved, baselineAt: saved?.baselineAt, pending: d.pending }
     problems.push(...d.problems.map((p) => ({ file: name, ...p })))
     if (d.pending) pending++
-    if (!saved && d.bytes.length) untracked++
+    if (!saved && files[name].bytes) untracked++
   }
   const status = problems.length ? 'BAD' : pending ? (untracked ? 'UNTRACKED' : 'PENDING') : 'OK'
   return { ok: status === 'OK', status, pending, untracked, files, problems }

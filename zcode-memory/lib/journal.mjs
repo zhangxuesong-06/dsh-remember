@@ -50,11 +50,12 @@ function appendOnce(records, cfg, dedupe) {
   }
   if (!rows.length) return null
   const line = writeRows(rows)
-  // 小库才每次重算基线；大库让 maintenance / cli sync 收口，别在钩子热路径上做 O(N)。
-  if (size < 2 * 1024 * 1024) {
-    try { integrity.record('stream.jsonl', line) } catch (e) {
-      diag('integrity 记录失败：' + (e && e.message))
-    }
+  // 已有检查点要在释放写锁前推进，避免后续严格写入器遇到未确认尾部。
+  // 大库首次建基线仍留给维护，正常追加只分块校验旧字节。
+  try {
+    integrity.record('stream.jsonl', line, size >= 2 * 1024 * 1024 ? { extendFrom: size } : undefined)
+  } catch (e) {
+    diag('integrity 记录失败：' + (e && e.message))
   }
   return rows[0]
 }

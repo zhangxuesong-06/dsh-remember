@@ -42,6 +42,30 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
   let subagents = 0
   let subagentAdded = 0
   let deferred = false
+  // Reconciliation already selects one ledger. Carry short sessions across
+  // batches without recording progress for rows that are still in memory.
+  const batch = []
+  const progress = []
+  const flush = () => {
+    if (batch.length) {
+      ledger.integrity.locked(() => {
+        const checkpointBatch = reconcile ? [] : null
+        try {
+          for (const { record, child } of batch) {
+            if (ledger.append(record, { dedupe: false, checkpointBatch, writer }) === -1) continue
+            if (child) subagentAdded += 1
+            else added += 1
+          }
+        } finally {
+          // Hand off only the rows actually written, even if a later append fails.
+          if (checkpointBatch?.length) ledger.checkpointStream(checkpointBatch.join(''))
+        }
+      })
+      batch.length = 0
+    }
+    for (const [sid, seq] of progress) ledger.noteSeq(sid, seq)
+    progress.length = 0
+  }
   for (const { id: sid, header, events } of sessions) {
     const child = isSubagent(header)
     const owner = child ? header.parentSession || sid : sid
@@ -53,18 +77,6 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
     const context = child
       ? { sid, root: ledger.dir, cwd, pending: new Map(), historical: true }
       : { sid }
-    const batch = []
-    const flush = () => {
-      if (!batch.length) return
-      ledger.integrity.locked(() => {
-        for (const record of batch) {
-          if (ledger.append({ ...record, sid }, { dedupe: false, deferIntegrity: reconcile, writer }) === -1) continue
-          if (child) subagentAdded += 1
-          else added += 1
-        }
-      })
-      batch.length = 0
-    }
     let lastSeq = null
     for (const event of events) {
       const key = eventKey(event)
@@ -78,7 +90,7 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
       const accepted = child ? filterSubagentRecords(records, { sid, header, seenTask }) : records
       for (const record of accepted) {
         if (legacyRecords.has(fingerprint(sid, record))) continue
-        batch.push(record)
+        batch.push({ record: { ...record, sid }, child })
         if (batch.length >= 128) flush()
       }
       if (!reconcile) flush()
@@ -87,12 +99,13 @@ export function backfill(ledger, cwd, cfg = {}, allow = null, {
         else ledger.noteSeq(sid, key)
       }
     }
-    flush()
-    if (lastSeq !== null) ledger.noteSeq(sid, lastSeq)
+    if (lastSeq !== null) {
+      if (batch.length) progress.push([sid, lastSeq])
+      else ledger.noteSeq(sid, lastSeq)
+    }
+    if (progress.length >= 128) flush()
   }
-  if (added || subagentAdded) {
-    if (reconcile) ledger.checkpointStream()
-    ledger.seal(true)
-  }
+  flush()
+  if (added || subagentAdded) ledger.seal(true)
   return { added, sessions: used, subagents, subagentAdded, deferred }
 }
