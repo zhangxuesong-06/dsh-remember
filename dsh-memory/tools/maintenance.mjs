@@ -8,7 +8,9 @@ import { HOME } from '../lib/config.mjs'
 import { Ledger } from '../lib/store.mjs'
 
 const root = process.env.DSH_MEMORY_HOME || HOME
-const maintenanceFile = path.join(root, 'maintenance.json')
+const selectedArg = arg('dir')
+const selectedDir = selectedArg ? path.resolve(selectedArg) : null
+const maintenanceFile = path.join(selectedDir || root, 'maintenance.json')
 const SMALL = ['integrity.json', 'state.json', 'seqs.json', 'stream.jsonl', 'marks.jsonl', 'personal-workspace.json']
 
 function ledgerDirs() {

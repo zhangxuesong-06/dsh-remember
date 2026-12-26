@@ -28,7 +28,7 @@
 
 import { statSync, readFileSync, realpathSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { nodeRuntime, runBackground } from './lib/background.mjs'
 import { Ledger, recordByRef } from './lib/store.mjs'
@@ -100,15 +100,19 @@ const RULE_ATTRIBUTION = [
   '查到了，就把会话编号和行号一起说出来。同一个工作区里的不同会话是同一条线，不是不同的我。',
 ].join('\n')
 
-let maintenanceStarted = false
+const maintenanceStarted = new Set()
 export function maintenanceArgs(script, dir) {
   const args = [script, '--due']
   if (dir) args.push('--dir', dir)
   return args
 }
+export function maintenanceKey(dir) {
+  return resolve(String(dir || ''))
+}
 function startMaintenance(dir) {
-  if (maintenanceStarted || process.env.DSH_DISABLE_MAINTENANCE === '1') return
-  maintenanceStarted = true
+  const key = maintenanceKey(dir)
+  if (maintenanceStarted.has(key) || process.env.DSH_DISABLE_MAINTENANCE === '1') return
+  maintenanceStarted.add(key)
   const script = fileURLToPath(new URL('./tools/maintenance.mjs', import.meta.url))
   // 结算时只维护当前账本，避免共享根下的无关大库争用磁盘。
   runBackground(nodeRuntime('DSH_NODE'), maintenanceArgs(script, dir), diag, '维护')
