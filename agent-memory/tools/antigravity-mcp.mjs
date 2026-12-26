@@ -32,7 +32,7 @@ export function planInstall({ home = os.homedir(), repo = REPO, ledger = '' } = 
   const memoryHome = path.resolve(ledger || path.join(home, '.agent-memory', 'antigravity'))
   return {
     config, entry, memoryHome, server: SERVER,
-    value: { command: process.execPath, args: [entry], env: { ZCODE_MEM_HOME: memoryHome }, timeoutMs: 30000 },
+    value: { command: 'node', args: [entry], env: { ZCODE_MEM_HOME: memoryHome }, timeoutMs: 30000 },
   }
 }
 
@@ -58,9 +58,8 @@ export function prepareConfig(original, plan) {
 export function install(plan, { dryRun = false } = {}) {
   const original = readConfig(plan.config)
   const next = prepareConfig(original, plan)
-  if (dryRun || JSON.stringify(original) === JSON.stringify(next)) {
-    return { changed: false, dryRun, config: plan.config, server: plan.server }
-  }
+  const changed = JSON.stringify(original) !== JSON.stringify(next)
+  if (dryRun || !changed) return { changed, dryRun, config: plan.config, server: plan.server }
   fs.mkdirSync(path.dirname(plan.config), { recursive: true })
   const backup = fs.existsSync(plan.config) ? timestampedBackup(plan.config) : null
   if (backup) fs.copyFileSync(plan.config, backup)
