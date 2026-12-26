@@ -50,6 +50,15 @@ Codex 常规安装不增加执行前钩子。如需从真实测试形成已验�
 | `zcode` | `~/.zcode/cli/config.json`、`~/.agent-memory/zcode/` | `node agent-memory/install.mjs --harness zcode` | 生成 hx-local 市场并安装 `zcode-memory`，重启 ZCode |
 | `codex` | `~/.codex/config.toml`（或 `CODEX_HOME`） | `node agent-memory/install.mjs --harness codex` | 安装本地 `codex-memory`，然后在 Codex 审阅钩子 |
 
+Antigravity 目前以 MCP 工具接入，不纳入五端自动采集矩阵。可用下面的独立入口登记仓库版 MCP。它保留其它服务器，写入前备份配置，并支持 `--dry-run`：
+
+```powershell
+node agent-memory/tools/antigravity-mcp.mjs --dry-run
+node agent-memory/tools/antigravity-mcp.mjs
+```
+
+该入口只修改 `~/.gemini/config/mcp_config.json`，不会创建或修改正式记忆账本。当前运行中的 Antigravity 需要打开“插件 → 已安装”或重启后，才能看到新服务器。
+
 `--dry-run` 只打印计划，不写文件。正式安装前先跑一次，确认 `adapter` 路径和动作对。
 
 新增宿主时，在 `agent-memory/adapters/` 提供 `meta`、`plan()` 并在 `adapters/index.mjs` 登记。在 `detect.mjs` 加入该宿主可核实的安装标记。运行时复用共享来源、授权、索引和回读接口，独立包需带齐这些依赖。新账本可选用 [journal-v1](RECALL.md) 接入，分别验证事件采集、同项目提示、授权方法查询、原文回读和恢复。
