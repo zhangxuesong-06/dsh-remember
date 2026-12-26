@@ -101,11 +101,17 @@ const RULE_ATTRIBUTION = [
 ].join('\n')
 
 let maintenanceStarted = false
-function startMaintenance() {
+export function maintenanceArgs(script, dir) {
+  const args = [script, '--due']
+  if (dir) args.push('--dir', dir)
+  return args
+}
+function startMaintenance(dir) {
   if (maintenanceStarted || process.env.DSH_DISABLE_MAINTENANCE === '1') return
   maintenanceStarted = true
   const script = fileURLToPath(new URL('./tools/maintenance.mjs', import.meta.url))
-  runBackground(nodeRuntime('DSH_NODE'), [script, '--due'], diag, '维护')
+  // 结算时只维护当前账本，避免共享根下的无关大库争用磁盘。
+  runBackground(nodeRuntime('DSH_NODE'), maintenanceArgs(script, dir), diag, '维护')
 }
 
 function localMethodSources(cfg) {
@@ -188,7 +194,7 @@ export function apply(ctx) {
         settleTimers.delete(key)
         for (const id of pending.sessions) ext(() => historyBySid.get(id)?.(), undefined, 'settle 回填失败：')
         ext(() => l.seal(true), undefined, 'settle 出错：')
-        startMaintenance()
+        startMaintenance(l.dir)
         if (pending.bytes !== l.bytes || pending.worker?.exitCode !== 0) startCaseSync('dsh', key)
       }, 2500)
       pending.timer.unref?.()
