@@ -36,15 +36,24 @@ test('指定账本的维护只校验并快照该账本', t => {
   makeLedger(other)
   const rootMaintenance = { lastRun: Date.now() }
   fs.writeFileSync(path.join(root, 'maintenance.json'), JSON.stringify(rootMaintenance), 'utf8')
+  const rootLock = path.join(root, '.maintenance-lock')
+  fs.mkdirSync(rootLock)
+  fs.writeFileSync(path.join(rootLock, 'owner.json'), JSON.stringify({ pid: process.pid }), 'utf8')
 
-  const result = spawnSync(process.execPath, [
-    path.join(repo, 'dsh-memory', 'tools', 'maintenance.mjs'), '--due', '--dir', selected,
-  ], {
-    cwd: repo,
-    env: { ...process.env, DSH_MEMORY_HOME: root },
-    encoding: 'utf8',
-    windowsHide: true,
-  })
+  let result
+  try {
+    result = spawnSync(process.execPath, [
+      path.join(repo, 'dsh-memory', 'tools', 'maintenance.mjs'), '--due', '--dir', selected,
+    ], {
+      cwd: repo,
+      env: { ...process.env, DSH_MEMORY_HOME: root },
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+    })
+  } finally {
+    fs.rmSync(rootLock, { recursive: true, force: true })
+  }
   assert.equal(result.status, 0, result.stderr || result.stdout)
   const report = JSON.parse(result.stdout)
   assert.deepEqual(report.verify.map(row => path.resolve(row.dir)), [path.resolve(selected)])

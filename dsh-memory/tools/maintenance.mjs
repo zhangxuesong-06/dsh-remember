@@ -10,6 +10,7 @@ import { Ledger } from '../lib/store.mjs'
 const root = process.env.DSH_MEMORY_HOME || HOME
 const selectedArg = arg('dir')
 const selectedDir = selectedArg ? path.resolve(selectedArg) : null
+const lockRoot = selectedDir || root
 const maintenanceFile = path.join(selectedDir || root, 'maintenance.json')
 const SMALL = ['integrity.json', 'state.json', 'seqs.json', 'stream.jsonl', 'marks.jsonl', 'personal-workspace.json']
 
@@ -57,7 +58,7 @@ function pruneDir(dir) {
 }
 
 function due() {
-  return duringMaintenance(root, maintenanceFile, process.env.DSH_MAINTENANCE_INTERVAL_HOURS, interval => {
+  return duringMaintenance(lockRoot, maintenanceFile, process.env.DSH_MAINTENANCE_INTERVAL_HOURS, interval => {
     const dirs = ledgerDirs()
     const verify = dirs.map(verifyDir)
     const snapshots = []
@@ -77,6 +78,6 @@ else if (has('verify')) {
   console.log(JSON.stringify(r, null, 2))
   if (r.some((x) => x.status === 'BAD' || x.status === 'OPEN_FAILED')) process.exitCode = 1
 }
-else if (has('backup')) console.log(JSON.stringify(withMaintenanceLock(root, () => ledgerDirs().map((d) => ({ dir: d, snapshot: snapshotDir(d), dropped: retainSnapshots(path.join(d, 'snapshots')) }))), null, 2))
+else if (has('backup')) console.log(JSON.stringify(withMaintenanceLock(lockRoot, () => ledgerDirs().map((d) => ({ dir: d, snapshot: snapshotDir(d), dropped: retainSnapshots(path.join(d, 'snapshots')) }))), null, 2))
 else if (has('prune')) console.log(JSON.stringify(ledgerDirs().map(pruneDir), null, 2))
 else console.log('用法: node tools/maintenance.mjs [--due|--verify|--backup|--prune] [--dir <库目录>] [--apply] [--keep N] [--keep-days N]')
