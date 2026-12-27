@@ -5,13 +5,8 @@
 //   2. 不返回任何权限决定（PreToolUse 里绝不 allow/deny）。
 //   3. 只在 stdout 输出严格 JSON；没有要注入的东西就什么都不输出。
 import { readFileSync, statSync, writeSync } from 'node:fs'
-import { runBackground } from '../lib/background.mjs'
 import { fileURLToPath } from 'node:url'
-import { HOME, STREAM, diag, inScope, loadCfg } from '../lib/config.mjs'
-import { appendBatch } from '../lib/journal.mjs'
-import { assistantRecords, failToolRecords, fields, postToolRecords, preToolRecords, titleRecord, userRecords } from '../lib/events.mjs'
-import { loadSession, saveSession } from '../lib/sessions.mjs'
-import { readPending } from '../lib/pending.mjs'
+import { HOME, STREAM, diag, inScope, loadCfg, wsNameOf, wsOf } from '../lib/config.mjs'
 
 const RULE = [
   '【先分清归属，再开口】',
@@ -22,6 +17,39 @@ const RULE = [
 ].join('\n')
 
 const HINT = '你有一套跨会话的长期记忆（MCP 工具：recall / trace / remember / memory_stats / memory_read）。原始对话会自动落盘，不用你手动记。'
+
+// Keep event normalization local. The large record/evidence module is loaded
+// only for events that actually write or inject memory.
+const pick = (payload, ...names) => {
+  for (const name of names) if (payload[name] !== undefined && payload[name] !== null && payload[name] !== '') return payload[name]
+  return null
+}
+function fields(payload, now = Date.now()) {
+  const hookCwd = pick(payload, 'cwd', 'cwd_path')
+  const cwd = hookCwd || process.cwd()
+  const rawTs = Number(pick(payload, 'timestamp', 'ts'))
+  return {
+    event: pick(payload, 'hook_event_name', 'hookEventName') || '',
+    sid: pick(payload, 'session_id', 'sessionId') || null,
+    cwd,
+    hookCwd,
+    ws: wsOf(cwd),
+    wsName: wsNameOf(cwd),
+    ts: Number.isFinite(rawTs) && rawTs > 0 ? rawTs : now,
+    turn: pick(payload, 'turnId', 'turn_id', 'turnID'),
+    source: pick(payload, 'source'),
+    prompt: pick(payload, 'prompt'),
+    last: pick(payload, 'last_assistant_message', 'lastAssistantMessage', 'responseText', 'responsePreview'),
+    tool: pick(payload, 'tool_name', 'toolName'),
+    input: pick(payload, 'tool_input', 'toolInput'),
+    callId: pick(payload, 'tool_use_id', 'toolUseId', 'toolCallId', 'tool_call_id', 'call_id'),
+    response: pick(payload, 'tool_response', 'toolResponse'),
+    error: pick(payload, 'error'),
+    errorDetails: pick(payload, 'error_details', 'errorDetails'),
+    isInterrupt: Boolean(pick(payload, 'is_interrupt', 'isInterrupt')),
+    model: pick(payload, 'model'),
+  }
+}
 
 function readStdin() {
   try { return readFileSync(0, 'utf8') } catch { return '' }
@@ -44,14 +72,19 @@ async function openLedger(budget) {
   return new Ledger(HOME).open()
 }
 
-function appendAll(records, cfg) {
-  try { appendBatch(records, cfg); return true }
+async function appendAll(records, cfg) {
+  try {
+    const { appendBatch } = await import('../lib/journal.mjs')
+    appendBatch(records, cfg)
+    return true
+  }
   catch (e) { diag('append 失败：' + (e && e.message)); return false }
 }
 
 // 维护子进程：校验、接纳基线、快照、保留。默认 12 小时一次，失败只写 diag。
-function onSessionStart(f) {
+async function onSessionStart(f) {
   if (f.source !== 'compact') return
+  const { loadSession, saveSession } = await import('../lib/sessions.mjs')
   const state = loadSession(f.sid)
   state.compacted = true
   saveSession(f.sid, state)
@@ -116,6 +149,9 @@ async function caseHint(f, state, text) {
 async function onUserPrompt(f, cfg) {
   const text = String(f.prompt || '')
   if (!text.trim()) return
+  const [{ loadSession, saveSession }, { userRecords, titleRecord }] = await Promise.all([
+    import('../lib/sessions.mjs'), import('../lib/events.mjs'),
+  ])
   const state = loadSession(f.sid)
   // The current prompt is about to make the derived index stale.
   const hint = await caseHint(f, state, text)
@@ -125,7 +161,7 @@ async function onUserPrompt(f, cfg) {
     const records = userRecords(f)
     const title = !state.titleWritten && titleRecord(f)
     if (title) records.push(title)
-    if (appendAll(records, cfg) && title) state.titleWritten = true
+    if (await appendAll(records, cfg) && title) state.titleWritten = true
   }
 
   const saved = saveSession(f.sid, state)
@@ -158,6 +194,8 @@ async function main() {
   if (!raw.trim()) return
   let payload
   try { payload = JSON.parse(raw) } catch { diag('debug JSON 解析失败'); return }
+  const eventName = payload.hook_event_name || payload.hookEventName || ''
+  if (!['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop'].includes(eventName)) return
   const cfg = loadCfg()
   if (cfg.enabled === false) return
   const f = fields(payload)
@@ -168,26 +206,34 @@ async function main() {
 
   switch (f.event) {
     case 'SessionStart':
-      onSessionStart(f)
+      await onSessionStart(f)
       break
     case 'UserPromptSubmit':
       await onUserPrompt(f, cfg)
       break
     case 'PreToolUse': {
       if (process.env.MEMORY_CASE_RECALL === 'auto') {
+        const { loadSession, saveSession } = await import('../lib/sessions.mjs')
         const state = loadSession(f.sid)
         if (firstCaseEvent(f, state)) saveSession(f.sid, state)
       }
-      if (cfg.capture !== false) appendAll(preToolRecords(f, cfg), cfg)
+      if (cfg.capture !== false) {
+        const { preToolRecords } = await import('../lib/events.mjs')
+        await appendAll(preToolRecords(f, cfg), cfg)
+      }
       break
     }
     case 'PostToolUse':
     case 'PostToolUseFailure':
-      if (cfg.capture !== false) appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f), cfg)
+      if (cfg.capture !== false) {
+        const { postToolRecords, failToolRecords } = await import('../lib/events.mjs')
+        await appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f), cfg)
+      }
       break
     case 'Stop': {
       if (cfg.capture !== false) {
         if (f.sid && f.turn && f.hookCwd && !f.isInterrupt && ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL)) {
+          const { readPending } = await import('../lib/pending.mjs')
           const entries = Object.values(readPending()).filter(entry => entry?.sid === f.sid &&
             entry.test?.turn === f.turn && entry.evidence && entry.key)
           if (entries.length) {
@@ -197,10 +243,12 @@ async function main() {
             } catch (error) { diag('测试回执核验失败：' + error.message) }
           }
         }
+        const { assistantRecords } = await import('../lib/events.mjs')
         const recs = assistantRecords(f)
         if (!recs.length) diag(`stop 空正文：sid=${f.sid || '?'} turn=${f.turn || '?'}（可用 tools/backfill.mjs 回填）`)
-        appendAll(recs, cfg)
+        await appendAll(recs, cfg)
         if (process.env.ZCODE_DISABLE_MAINTENANCE !== '1') {
+          const { runBackground } = await import('../lib/background.mjs')
           const script = fileURLToPath(new URL('../tools/maintenance.mjs', import.meta.url))
           runBackground(process.execPath, [script, '--due'], diag, '维护')
           const { startCaseSync } = await import('../lib/memory-case-index.mjs')

@@ -1,5 +1,4 @@
 import { createInterface } from 'node:readline'
-import { capture, captureError } from './capture.mjs'
 
 const events = new Set(['UserPromptSubmit', 'Stop', 'PostToolUse'])
 const testEvidence = process.argv.includes('--test-evidence')
@@ -20,6 +19,7 @@ async function dispatch(method, params) {
       thread !== event?.session_id || !events.has(event.hook_event_name)) {
     throw new Error('Invalid Codex memory event')
   }
+  const { capture, captureError } = await import('./capture.mjs')
   const output = await capture(event, { testEvidence, stdio: true }).catch(captureError)
   return { content: [{ type: 'text', text: JSON.stringify(output) }] }
 }

@@ -41,6 +41,7 @@ let hookInput
 if (canonicalHook) {
   try { hookInput = JSON.parse(readStdin()) } catch {}
   if (hookInput?.hook_event_name === 'SessionStart' && hookInput.source !== 'compact') process.exit(0)
+  if (hookInput && !['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SubagentStop', 'Stop'].includes(hookInput.hook_event_name)) process.exit(0)
 }
 
 const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memoryText, { runBackground }, tests] = await Promise.all([

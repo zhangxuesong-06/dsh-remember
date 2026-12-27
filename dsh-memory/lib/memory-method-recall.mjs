@@ -45,7 +45,7 @@ export function methodGuide(context, tool = 'memory_method_find') {
     if (file.startsWith('-') || !/^[\p{L}\p{N} ._:/-]{1,160}$/u.test(file)) return ''
     tool = `node ${file.includes(' ') ? '"' + file + '"' : file} methods find --mechanism "用中文概括代码的操作对象和判断条件"`
   }
-  return `测试意外失败时，修复前分三轮。\n1. 先读相关实现，等结果。\n2. 用实际观察到的代码操作调用 ${tool}。查空则独立排查。\n3. 仅有候选先回读。取得 proof 后，下一次调用必须重读实现（即使刚读过），核对适用与排除条件。`
+  return `失败时先读实现，等结果。再用实际代码调用 ${tool}。空候选表示授权方法已查完，不要重查，独立排查。仅有候选先回读 proof，下一次调用必须重读实现（即使刚读过），核对适用和排除条件。`
 }
 
 // Keep the original FTS spellings for old indexes, but count each concept once.
