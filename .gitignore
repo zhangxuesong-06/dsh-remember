@@ -77,11 +77,14 @@ questions.json
 gs.txt
 ls.txt
 docs/superpowers/
+/.superpowers/
+/archive/
 
 # ——— 依赖 ———
 node_modules/
 
 # ——— 系统 ———
+/Microsoft/
 Thumbs.db
 .DS_Store
 desktop.ini
