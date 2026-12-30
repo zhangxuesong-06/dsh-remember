@@ -260,3 +260,81 @@ test('semantic suggestions use physical refs without mutating evidence, ledger o
   assert.deepEqual(await (await request('/api/atlas?ref=codex:3')).json(), evidence)
   assert.deepEqual(await fs.readFile(log), before)
 })
+
+
+test('nebula API aggregates units across sources including antigravity, supports gzip, reverse-ref lookup and tool promotion', async t => {
+  const { request, root } = await fixture(t)
+  const agDir = path.join(root, 'antigravity')
+  await fs.mkdir(agDir, { recursive: true })
+  await fs.writeFile(path.join(agDir, 'stream.jsonl'), [
+    JSON.stringify({ who: 'he', type: 'user/message', sid: 'ag1', turn: 'step:0', ts: 2000, text: 'Antigravity 主题测试问题' }),
+    JSON.stringify({ who: 'me', type: 'assistant/message', sid: 'ag1', turn: 'step:0', ts: 2001, text: 'Antigravity 主题测试答复' }),
+  ].join('\n') + '\n')
+
+  assert.equal((await request('/formations.mjs')).status, 200)
+  const res = await request('/api/atlas/nebula', { headers: { 'Accept-Encoding': 'gzip' } })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get('content-encoding'), 'gzip')
+  const nebula = await res.json()
+  assert.ok(nebula.revision >= 1)
+  assert.ok(nebula.stats.rawTotal >= 7)
+  assert.ok(nebula.stats.aggregatedTotal >= 3)
+  assert.ok(Array.isArray(nebula.nebulae) && nebula.nebulae.length >= 1)
+  assert.ok(nebula.stars.some(s => s[0] === 'codex:3'))
+  assert.ok(nebula.stars.some(s => s[0] === 'antigravity:2' && s[1] === 'antigravity'))
+  // Raw tool row is excluded from default aggregated stars
+  assert.equal(nebula.stars.some(s => s[0] === 'codex:6'), false)
+
+  // Sampled view=360, macro LOD view, and per-region drill-down (?nebula=0) all work cleanly
+  const sampled = await (await request('/api/atlas/nebula?view=360')).json()
+  assert.equal(sampled.view, '360')
+  assert.ok(sampled.stars.length >= 3)
+
+  const macro = await (await request('/api/atlas/nebula?view=macro')).json()
+  assert.equal(macro.view, 'macro')
+  assert.ok(macro.stars.length >= 3)
+
+  const region = await (await request('/api/atlas/nebula?nebula=0')).json()
+  assert.equal(region.view, 'region')
+  assert.equal(region.nebulaIndex, 0)
+  assert.ok(region.totalInNebula >= 1)
+  assert.ok(region.stars.every(s => s[2] === 0))
+
+  // Search/filter for antigravity records works in /api/records
+  const agRecords = await (await request('/api/records?source=antigravity')).json()
+  assert.equal(agRecords.total, 2)
+  const agTrace = await (await request('/api/records?q=Antigravity&mode=trace')).json()
+  assert.equal(agTrace.total, 2)
+
+  // Reverse-ref lookup: querying the user question ref (codex:1) resolves to the owning Q&A unit (codex:3)
+  const unitRes = await request('/api/atlas/unit?ref=codex:1')
+  assert.equal(unitRes.status, 200)
+  const unit = await unitRes.json()
+  assert.equal(unit.primaryRef, 'codex:3')
+  assert.equal(unit.matchedRef, 'codex:1')
+  assert.equal(unit.promptText, '原始问题')
+  assert.equal(unit.answerText, original)
+  assert.deepEqual(unit.members.map(m => m.ref), ['codex:1', 'codex:3'])
+  assert.ok(unit.nebula && typeof unit.nebula.name === 'string')
+
+  // Antigravity unit detail & raw /api/record readback both work verbatim
+  const agUnit = await (await request('/api/atlas/unit?ref=antigravity:1')).json()
+  assert.equal(agUnit.primaryRef, 'antigravity:2')
+  assert.equal(agUnit.answerText, 'Antigravity 主题测试答复')
+  const agRaw = await (await request('/api/record?ref=antigravity:2')).json()
+  assert.equal(agRaw.text, 'Antigravity 主题测试答复')
+
+  // On-demand promotion of a tool record into nebula coordinates
+  const promoted = await (await request('/api/atlas/nebula?ref=codex:6')).json()
+  assert.equal(promoted.stars.length, 1)
+  assert.equal(promoted.stars[0][0], 'codex:6')
+  assert.ok(promoted.stars[0].slice(4, 7).every(Number.isFinite))
+  const toolUnit = await (await request('/api/atlas/unit?ref=codex:6')).json()
+  assert.equal(toolUnit.primaryRef, 'codex:6')
+  assert.equal(toolUnit.standalone, true)
+  assert.equal(toolUnit.members[0].text, '原始工具')
+
+  // Text-free disk cache check
+  const cacheText = await fs.readFile(path.join(root, 'dashboard', 'nebula-layout.json'), 'utf8')
+  assert.doesNotMatch(cacheText, /原始答复|Antigravity 主题测试/)
+})

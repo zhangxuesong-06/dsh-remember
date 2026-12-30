@@ -1,9 +1,10 @@
 export const sources = {
-  opencode: { label: 'OpenCode', color: '#72e9cb' },
-  dsh: { label: 'DSH', color: '#a68bff' },
-  workbuddy: { label: 'WorkBuddy', color: '#ffb574' },
-  zcode: { label: 'ZCode', color: '#f484bf' },
-  codex: { label: 'Codex', color: '#83baff' },
+  opencode: { label: 'OpenCode', color: '#4fc9ad' },
+  dsh: { label: 'DSH', color: '#8f77db' },
+  workbuddy: { label: 'WorkBuddy', color: '#d89b60' },
+  zcode: { label: 'ZCode', color: '#cf6ea3' },
+  codex: { label: 'Codex', color: '#5f9fe0' },
+  antigravity: { label: 'Antigravity', color: '#78d9f0' },
 }
 
 export const otherEnd = (edge, ref) => edge.source === ref ? edge.target : edge.source

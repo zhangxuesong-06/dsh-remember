@@ -8,11 +8,14 @@ import { gzipSync } from 'node:zlib'
 import { coverage } from '../coverage.mjs'
 import { writeStreams } from '../eval-recall.mjs'
 import { loadAll, parseRef, readAt, recall, refOf, trace } from '../recall.mjs'
-import { repoRoot, streams } from '../repo.mjs'
+import { readStream, repoRoot, streams } from '../repo.mjs'
 import { buildAtlas, galaxyRadius, indexRelations, keepPublishedPositions } from './atlas.mjs'
+import { buildMemoryUnits, cleanTitle, dashboardStamp, loadDashboardRecords } from './memory-units.mjs'
+import { buildNebulaAtlas, readNebulaCache, saveNebulaCache } from './nebula-cluster.mjs'
 import { buildSemanticIndex, EmbeddingCache } from './semantic.mjs'
 import { otherEnd, randomFrom, sources } from './graph-data.mjs'
 import { sha256 } from '../../tools/mem-journal-files.mjs'
+import { speakerOf } from '../../tools/mem-recall.mjs'
 
 const host = '127.0.0.1'
 const staticFiles = new Map([
@@ -23,6 +26,7 @@ const staticFiles = new Map([
   ['/drag-cursor.svg', ['drag-cursor.svg', 'image/svg+xml']],
   ['/app.js', ['app.js', 'text/javascript']],
   ['/graph-data.mjs', ['graph-data.mjs', 'text/javascript']],
+  ['/formations.mjs', ['formations.mjs', 'text/javascript']],
   ['/graph-view.mjs', ['graph-view.mjs', 'text/javascript']],
   ['/gaia-star-shaders.mjs', ['gaia-star-shaders.mjs', 'text/javascript']],
   ['/gaia-sky-MPL-2.0.txt', ['gaia-sky-MPL-2.0.txt', 'text/plain']],
@@ -30,6 +34,8 @@ const staticFiles = new Map([
 const recallLimit = 100
 const neighborhoodLimit = 12
 const sampledLimit = 360
+const macroStarLimit = 1800
+const regionStarLimit = 6000
 
 class RequestError extends Error {
   constructor(status, message) {
@@ -47,7 +53,7 @@ function response(res, status, data, type = 'application/json', headers = {}) {
     'X-Content-Type-Options': 'nosniff',
     ...headers,
   })
-  res.end(type === 'application/json' ? JSON.stringify(data) : data)
+  res.end(type === 'application/json' && !Buffer.isBuffer(data) ? JSON.stringify(data) : data)
 }
 
 function acceptsGzip(header) {
@@ -69,9 +75,36 @@ function recordRef(ref) {
   return info
 }
 
+function readAntigravityAt(line) {
+  const file = path.join(repoRoot(), 'antigravity', 'stream.jsonl')
+  const item = readStream(file).entries.find(candidate => candidate.line === line)
+  if (!item) return null
+  const raw = item.row
+  const type = String(raw.type || '')
+  const kindMap = { 'user/message': 'message', 'assistant/message': 'message', 'tool/call': 'tool', 'tool/result': 'tool', 'session/title': 'note', artifact: 'artifact' }
+  const text = String(raw.text ?? '')
+  if (!text.trim()) return null
+  return {
+    source: 'antigravity',
+    store: file,
+    workspace: raw.ws || '',
+    line,
+    id: raw.id || null,
+    ts: Number(raw.ts || 0),
+    who: speakerOf(raw.who),
+    kind: kindMap[type] || type || 'message',
+    text,
+    sid: raw.sid || null,
+    messageID: raw.messageID || null,
+    turnID: raw.turnID ?? null,
+    turn: raw.turn ?? null,
+    tool: raw.tool || null,
+  }
+}
+
 function getRecord(ref) {
   const { source, workspace, line } = recordRef(ref)
-  const record = readAt(source, line, workspace)
+  const record = source === 'antigravity' ? readAntigravityAt(line) : readAt(source, line, workspace)
   if (!record || refOf(record) !== ref) throw new RequestError(404, '此引用目前无法回读')
   return record
 }
@@ -136,9 +169,49 @@ function overview() {
   }))
 }
 
+function loadAntigravityRecords({ withTools = false } = {}) {
+  const file = path.join(repoRoot(), 'antigravity', 'stream.jsonl')
+  if (!fs.existsSync(file)) return []
+  const kindMap = { 'user/message': 'message', 'assistant/message': 'message', 'tool/call': 'tool', 'tool/result': 'tool', 'session/title': 'note', artifact: 'artifact' }
+  const out = []
+  for (const { line, row: raw } of readStream(file).entries) {
+    const type = String(raw.type || '')
+    const kind = kindMap[type] || type || 'message'
+    if (!withTools && kind === 'tool') continue
+    const text = String(raw.text ?? '')
+    if (!text.trim()) continue
+    out.push({
+      source: 'antigravity', store: file, workspace: raw.ws || '', line,
+      id: raw.id || null, ts: Number(raw.ts || 0), who: speakerOf(raw.who), kind, text,
+      sid: raw.sid || null, messageID: raw.messageID || null,
+      turnID: raw.turnID ?? null, turn: raw.turn ?? null, tool: raw.tool || null,
+    })
+  }
+  return out
+}
+
+function searchAntigravity(query, { mode, withTools }) {
+  const rows = loadAntigravityRecords({ withTools })
+  if (!rows.length) return []
+  if (mode === 'trace') return rows.filter(r => r.text.includes(query)).sort((a, b) => b.ts - a.ts || b.line - a.line)
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!terms.length) return []
+  return rows
+    .map(r => {
+      const lower = r.text.toLowerCase()
+      let hits = 0
+      for (const term of terms) if (lower.includes(term)) hits += 1
+      return { r, hits }
+    })
+    .filter(item => item.hits > 0)
+    .sort((a, b) => b.hits - a.hits || b.r.ts - a.r.ts || b.r.line - a.r.line)
+    .map(item => item.r)
+}
+
 function recent({ source, withTools }) {
-  return loadAll({ withTools }).records.filter(record => !source || record.source === source)
-    .sort((a, b) => b.ts - a.ts || b.line - a.line)
+  const base = source === 'antigravity' ? [] : loadAll({ withTools }).records.filter(record => !source || record.source === source)
+  const ag = !source || source === 'antigravity' ? loadAntigravityRecords({ withTools }) : []
+  return [...base, ...ag].sort((a, b) => b.ts - a.ts || b.line - a.line)
 }
 
 function listRecords(params, file, now) {
@@ -169,10 +242,18 @@ function listRecords(params, file, now) {
       else unavailable.push(ref)
     }
   } else if (reference) {
-    const record = readAt(reference.source, reference.line, reference.workspace)
+    const record = reference.source === 'antigravity'
+      ? readAntigravityAt(reference.line)
+      : readAt(reference.source, reference.line, reference.workspace)
     records = record && refOf(record) === candidate && (!source || source === record.source) ? [record] : []
   } else if (query) {
-    records = mode === 'recall' ? recall(query, { n: recallLimit, source, withTools, now }) : trace(query, { source, withTools })
+    if (source === 'antigravity') {
+      records = searchAntigravity(query, { mode, withTools }).slice(0, recallLimit)
+    } else {
+      const base = mode === 'recall' ? recall(query, { n: recallLimit, source, withTools, now }) : trace(query, { source, withTools })
+      const ag = !source ? searchAntigravity(query, { mode, withTools }) : []
+      records = ag.length ? [...base, ...ag].slice(0, recallLimit) : base
+    }
   } else {
     records = recent({ source, withTools })
   }
@@ -310,6 +391,323 @@ function createAtlasReader(positionFile) {
   return { read, snapshot() { reload(); return { records: index, revision } } }
 }
 
+function createNebulaReader(cacheFile, favoritesFile) {
+  let priorStamp
+  let rawByRef = new Map()
+  let units = []
+  let unitByPrimary = new Map()
+  let rawRefToUnit = new Map()
+  let stats = {}
+  let nebulae = []
+  let positions = new Map()
+  let unitNebula = new Map()
+  let bridges = []
+  let unitNeighbors = new Map()
+  let cachedLayout
+  let revision = 0
+
+  function starTuple(unit, favoriteSet) {
+    const pos = positions.get(unit.primaryRef) || [0, 0, 0]
+    const nebIdx = unitNebula.get(unit.primaryRef) ?? 0
+    const saved = unit.memberRefs.some(ref => favoriteSet.has(ref))
+    const flags = (unit.highDensity || saved ? 1 : 0) | (saved ? 2 : 0)
+    return [unit.primaryRef, unit.source, nebIdx, flags, pos[0], pos[1], pos[2], unit.ts || 0, unit.title]
+  }
+
+  function reload() {
+    const stamp = dashboardStamp()
+    if (stamp === priorStamp) return
+    const loaded = loadDashboardRecords()
+    rawByRef = loaded.byRef
+    const favs = readFavorites(favoritesFile)
+    const favSet = new Set(favs.keys())
+    const builtUnits = buildMemoryUnits(loaded.records, { favoriteRefs: favSet })
+    cachedLayout ??= readNebulaCache(cacheFile)
+    const atlas = buildNebulaAtlas(builtUnits.units, {
+      rawRefToUnit: builtUnits.rawRefToUnit,
+      stamp: loaded.stamp,
+      previousLayout: cachedLayout,
+    })
+    if (!atlas.cacheHit) {
+      cachedLayout = atlas.layoutCache
+      saveNebulaCache(cacheFile, cachedLayout)
+    }
+    units = atlas.units
+    unitByPrimary = builtUnits.unitByPrimaryRef
+    rawRefToUnit = builtUnits.rawRefToUnit
+    stats = builtUnits.stats
+    nebulae = atlas.nebulae
+    positions = atlas.positions
+    unitNebula = atlas.unitNebula
+    bridges = atlas.bridges
+
+    // Precompute fast neighbor list per unit index for drawer jumps
+    unitNeighbors = new Map()
+    for (const [aIdx, bIdx, cross] of bridges) {
+      const a = units[aIdx], b = units[bIdx]
+      if (!a || !b) continue
+      if (!unitNeighbors.has(a.primaryRef)) unitNeighbors.set(a.primaryRef, [])
+      if (!unitNeighbors.has(b.primaryRef)) unitNeighbors.set(b.primaryRef, [])
+      unitNeighbors.get(a.primaryRef).push({ ref: b.primaryRef, cross: Boolean(cross), kind: cross ? 'bridge' : 'cluster' })
+      unitNeighbors.get(b.primaryRef).push({ ref: a.primaryRef, cross: Boolean(cross), kind: cross ? 'bridge' : 'cluster' })
+    }
+    priorStamp = loaded.stamp
+    revision += 1
+  }
+
+  function standalonePlacement(rec) {
+    // Anchor unowned tool/noise row near a same-session unit or nebula 0
+    let anchorRef = null
+    if (rec.sid) {
+      for (const u of units) {
+        if (u.source === rec.source && u.sid === rec.sid) { anchorRef = u.primaryRef; break }
+      }
+    }
+    const nebIdx = anchorRef ? (unitNebula.get(anchorRef) ?? 0) : 0
+    const base = anchorRef ? positions.get(anchorRef) : (nebulae[nebIdx]?.center ?? [0, 0, 0])
+    const rand = randomFrom(rec.ref)
+    const position = base.map(v => Math.round((v + (rand() - 0.5) * 18) * 100) / 100)
+    return { nebIdx, position }
+  }
+
+  function selectFromList(list, limit, favoriteSet) {
+    if (list.length <= limit) return list.map(u => starTuple(u, favoriteSet))
+    const picked = []
+    const chosen = new Set()
+    const push = u => {
+      if (chosen.has(u.primaryRef)) return false
+      chosen.add(u.primaryRef)
+      picked.push(starTuple(u, favoriteSet))
+      return true
+    }
+    // 1. Saved favorites first
+    for (const u of list) {
+      if (u.memberRefs.some(ref => favoriteSet.has(ref))) {
+        push(u)
+        if (picked.length >= limit) return picked
+      }
+    }
+    // 2. Stratified high-density conclusions / QAs
+    const highs = list.filter(u => u.highDensity && !chosen.has(u.primaryRef))
+    const highBudget = Math.min(highs.length, Math.floor((limit - picked.length) * 0.55))
+    if (highBudget > 0) {
+      const step = highs.length / highBudget
+      for (let p = 0; p < highs.length && picked.length < limit; p += step) {
+        push(highs[Math.floor(p)])
+      }
+    }
+    // 3. Evenly strided landmarks across the full cluster span
+    const remaining = list.filter(u => !chosen.has(u.primaryRef))
+    const remBudget = limit - picked.length
+    if (remBudget > 0 && remaining.length > 0) {
+      const step = Math.max(1, remaining.length / remBudget)
+      for (let p = 0; p < remaining.length && picked.length < limit; p += step) {
+        push(remaining[Math.floor(p)])
+      }
+    }
+    return picked
+  }
+
+  function sampleStars(favoriteSet, limit = sampledLimit) {
+    if (units.length <= limit) return units.map(u => starTuple(u, favoriteSet))
+    const byNebula = new Map()
+    for (const u of units) {
+      const ni = unitNebula.get(u.primaryRef) ?? 0
+      if (!byNebula.has(ni)) byNebula.set(ni, [])
+      byNebula.get(ni).push(u)
+    }
+    const nebCount = Math.max(1, byNebula.size)
+    const minPerNeb = Math.min(36, Math.floor(limit / (nebCount * 2)))
+    const picked = []
+    for (const [, list] of byNebula) {
+      const share = Math.max(minPerNeb, Math.round((list.length / units.length) * limit))
+      picked.push(...selectFromList(list, Math.min(list.length, share), favoriteSet))
+    }
+    return picked.slice(0, limit)
+  }
+
+  function readNebula(params) {
+    const refs = [...new Set(params.getAll('ref'))]
+    if (refs.length > 50) throw new RequestError(400, '星图补入引用过多')
+    for (const ref of refs) recordRef(ref)
+    reload()
+    const favoriteSet = new Set(readFavorites(favoritesFile).keys())
+
+    if (refs.length) {
+      const out = []
+      const seen = new Set()
+      for (const ref of refs) {
+        const mapped = rawRefToUnit.get(ref)
+        if (mapped && unitByPrimary.has(mapped)) {
+          if (!seen.has(mapped)) {
+            seen.add(mapped)
+            out.push(starTuple(unitByPrimary.get(mapped), favoriteSet))
+          }
+          continue
+        }
+        const rec = rawByRef.get(ref)
+        if (rec && !seen.has(rec.ref)) {
+          seen.add(rec.ref)
+          const { nebIdx, position } = standalonePlacement(rec)
+          const saved = favoriteSet.has(rec.ref)
+          const flags = 4 | (saved ? 2 : 0)
+          out.push([rec.ref, rec.source, nebIdx, flags, position[0], position[1], position[2], rec.ts || 0, cleanTitle(rec.text)])
+        }
+      }
+      return { revision, stars: out }
+    }
+
+    // Per-region drill-down: return full crisp stars for one chosen nebula
+    if (params.has('nebula')) {
+      const idx = numberParam(params, 'nebula', 0, 0, Math.max(0, nebulae.length - 1))
+      const neb = nebulae[idx]
+      if (!neb) throw new RequestError(404, '未找到对应星云区域')
+      const members = units.filter(u => (unitNebula.get(u.primaryRef) ?? 0) === idx)
+      const stars = selectFromList(members, regionStarLimit, favoriteSet)
+      return {
+        revision,
+        view: 'region',
+        nebulaIndex: idx,
+        nebula: { index: idx, ...neb },
+        totalInNebula: members.length,
+        truncated: members.length > stars.length,
+        stats: { ...stats, nebulaCount: nebulae.length },
+        nebulae,
+        stars,
+      }
+    }
+
+    const rawView = params.get('view')
+    const view = rawView === '360' ? '360' : rawView === 'macro' ? 'macro' : 'all'
+    const stars = view === '360'
+      ? sampleStars(favoriteSet, sampledLimit)
+      : view === 'macro'
+        ? sampleStars(favoriteSet, macroStarLimit)
+        : units.map(u => starTuple(u, favoriteSet))
+    return {
+      revision,
+      view,
+      truncated: stars.length < units.length,
+      stats: { ...stats, nebulaCount: nebulae.length },
+      nebulae,
+      stars,
+      bridges: view === 'all' ? bridges : [],
+    }
+  }
+
+  function readUnit(ref) {
+    recordRef(ref)
+    reload()
+    const favorites = readFavorites(favoritesFile)
+    const primaryRef = rawRefToUnit.get(ref)
+    const unit = primaryRef ? unitByPrimary.get(primaryRef) : null
+
+    if (!unit) {
+      const rec = rawByRef.get(ref) || { ...getRecord(ref), ref }
+      const { nebIdx, position } = standalonePlacement(rec)
+      const favRev = fingerprint(rec)
+      const neb = nebulae[nebIdx] || null
+      return {
+        revision,
+        standalone: true,
+        matchedRef: ref,
+        primaryRef: rec.ref,
+        source: rec.source,
+        workspace: rec.workspace || '',
+        kind: rec.kind,
+        highDensity: false,
+        saved: favorites.get(rec.ref) === favRev,
+        favoriteRevision: favRev,
+        ts: rec.ts || 0,
+        title: cleanTitle(rec.text),
+        preview: rec.text.slice(0, 160),
+        promptText: rec.who === 'user' ? rec.text : '',
+        answerText: rec.who === 'user' ? '' : rec.text,
+        duplicateCount: 1,
+        nebula: neb ? { index: nebIdx, ...neb } : null,
+        position,
+        members: [projectRecord(rec, true)],
+        foldedRefs: [],
+        related: [],
+      }
+    }
+
+    const primaryRecord = rawByRef.get(unit.primaryRef) || getRecord(unit.primaryRef)
+    const favRev = fingerprint(primaryRecord)
+    const saved = unit.memberRefs.some(mRef => {
+      const expected = favorites.get(mRef)
+      if (!expected) return false
+      const mRec = rawByRef.get(mRef)
+      return mRec ? fingerprint(mRec) === expected : false
+    })
+    const nebIdx = unitNebula.get(unit.primaryRef) ?? 0
+    const neb = nebulae[nebIdx] || null
+    const members = unit.memberRefs.map(mRef => rawByRef.get(mRef)).filter(Boolean).map(r => projectRecord(r, true))
+
+    // Gather related units: explicit references + bridged neighbors + closest same-nebula peers
+    const related = []
+    const added = new Set([unit.primaryRef])
+    const pushRel = (targetRef, kind, cross = false) => {
+      const mapped = rawRefToUnit.get(targetRef) || targetRef
+      if (added.has(mapped)) return
+      const target = unitByPrimary.get(mapped)
+      if (!target) return
+      added.add(mapped)
+      const tNebIdx = unitNebula.get(target.primaryRef) ?? 0
+      related.push({
+        ref: target.primaryRef,
+        kind,
+        cross: cross || tNebIdx !== nebIdx,
+        source: target.source,
+        title: target.title,
+        preview: target.preview,
+        nebulaIndex: tNebIdx,
+        nebulaName: nebulae[tNebIdx]?.name || '',
+      })
+    }
+    for (const rRef of unit.references) pushRel(rRef, 'reference')
+    for (const nb of unitNeighbors.get(unit.primaryRef) || []) pushRel(nb.ref, nb.kind, nb.cross)
+    if (related.length < 6) {
+      const originPos = positions.get(unit.primaryRef) || [0, 0, 0]
+      const peers = units
+        .filter(u => !added.has(u.primaryRef) && unitNebula.get(u.primaryRef) === nebIdx)
+        .map(u => {
+          const p = positions.get(u.primaryRef) || [0, 0, 0]
+          return { u, d: Math.hypot(p[0] - originPos[0], p[1] - originPos[1], p[2] - originPos[2]) }
+        })
+        .sort((a, b) => a.d - b.d)
+        .slice(0, 6 - related.length)
+      for (const { u } of peers) pushRel(u.primaryRef, 'cluster', false)
+    }
+
+    return {
+      revision,
+      standalone: false,
+      matchedRef: ref,
+      primaryRef: unit.primaryRef,
+      source: unit.source,
+      workspace: unit.workspace || '',
+      kind: unit.kind,
+      highDensity: unit.highDensity,
+      saved,
+      favoriteRevision: favRev,
+      ts: unit.ts,
+      title: unit.title,
+      preview: unit.preview,
+      promptText: unit.promptText,
+      answerText: unit.answerText,
+      duplicateCount: unit.duplicateCount,
+      nebula: neb ? { index: nebIdx, ...neb } : null,
+      position: positions.get(unit.primaryRef) || [0, 0, 0],
+      members,
+      foldedRefs: unit.foldedRefs,
+      related,
+    }
+  }
+
+  return { readNebula, readUnit }
+}
+
 function createSemanticReader(atlas, cache) {
   let pending
   return async ref => {
@@ -354,6 +752,7 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
   const directory = path.join(repoRoot(), 'dashboard')
   const file = path.join(directory, 'favorites.json')
   const atlas = createAtlasReader(path.join(directory, 'galaxy-positions.json'))
+  const nebula = createNebulaReader(path.join(directory, 'nebula-layout.json'), file)
   const readSemantic = createSemanticReader(atlas, semanticCache)
   const assets = new Map([...staticFiles].map(([route, [name, type]]) => [
     route, { body: fs.readFileSync(new URL(name, import.meta.url)), type },
@@ -373,6 +772,8 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
     ['/api/records', params => ({ ...listRecords(params, file, now), demo, semanticEnabled: Boolean(semanticCache) })],
     ['/api/atlas/points', params => atlas.read(params, true)],
     ['/api/atlas', params => atlas.read(params)],
+    ['/api/atlas/nebula', params => nebula.readNebula(params)],
+    ['/api/atlas/unit', params => nebula.readUnit(params.get('ref'))],
     ['/api/atlas/semantic', async params => {
       try { return await readSemantic(params.get('ref')) }
       catch (error) {
@@ -409,7 +810,14 @@ export function createDashboard({ demo = false, now, semanticCache } = {}) {
           return response(res, 200, asset.gzip, asset.type, { ...headers, 'Content-Encoding': 'gzip' })
         }
         const read = get.get(url.pathname)
-        if (read) return response(res, 200, await read(params))
+        if (read) {
+          const payload = await read(params)
+          if (url.pathname === '/api/atlas/nebula' && acceptsGzip(req.headers['accept-encoding'])) {
+            const zipped = gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'))
+            return response(res, 200, zipped, 'application/json', { Vary: 'Accept-Encoding', 'Content-Encoding': 'gzip' })
+          }
+          return response(res, 200, payload)
+        }
       }
       if (method === 'POST' && url.pathname === '/api/favorites') {
         if (req.headers.origin !== origin || req.headers['x-memory-dashboard'] !== '1'

@@ -3,76 +3,190 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>记忆星图</title>
+  <title>记忆星图 · 三维记忆星云</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" type="module"></script>
 </head>
 <body>
-  <div class="atlas">
-    <main class="stage" aria-label="三维记忆星图">
-      <div id="graph" aria-label="可旋转的记忆星图" aria-describedby="graph-help"></div>
+  <div class="atlas" id="atlas">
+    <main class="stage" aria-label="三维记忆星云">
+      <div id="graph" aria-label="可旋转的记忆星云" aria-describedby="graph-help"></div>
       <span id="marker" class="marker" hidden aria-hidden="true"><i></i></span>
-      <header class="masthead">
-        <span class="brand-mark" aria-hidden="true">✦</span>
-        <h1>记忆星图</h1>
-        <span class="demo-tag" id="demo-label" hidden>合成演示</span>
-      </header>
-      <div class="map-empty" id="map-message" hidden role="status"></div>
-      <div class="graph-key">
-        <div class="scene-count" id="scene-count" role="status">正在读取星图…</div>
-        <p id="graph-help">拖动旋转 · 滚轮缩放 · 点击星点</p>
-        <div class="legend" id="legend" aria-label="星点按来源分色"></div>
+
+      <!-- Top-Left: Minimal Brand + Capsule Search & On-Demand Browse Popover -->
+      <div class="top-left">
+        <header class="masthead">
+          <span class="brand-mark" aria-hidden="true">✦</span>
+          <div class="brand-text">
+            <h1>记忆星图</h1>
+            <span class="demo-tag" id="demo-label" hidden>合成演示</span>
+          </div>
+        </header>
+
+        <div class="search-shell">
+          <form id="search" class="search-bar" role="search">
+            <input id="query" type="search" maxlength="300" autocomplete="off" placeholder="搜索记忆、原话或引用…" aria-label="搜索记忆">
+            <button class="search-submit" type="submit">定位</button>
+            <button class="search-browse" type="button" id="toggle-regions" aria-expanded="false" aria-controls="region-panel" title="按主题星域浏览并进入展开">星域</button>
+            <button class="search-browse" type="button" id="toggle-search-panel" aria-expanded="false" aria-controls="search-panel" title="展开近期记忆与收藏">列表</button>
+          </form>
+
+          <section class="region-panel" id="region-panel" hidden aria-label="主题星域目录">
+            <div class="region-panel-head">
+              <span id="region-panel-title">选择一片星云进入展开</span>
+              <button type="button" id="region-exit-inline" class="region-exit-mini" hidden>返回全景</button>
+            </div>
+            <ul class="region-list" id="region-list"></ul>
+          </section>
+
+          <section class="search-panel" id="search-panel" hidden aria-label="检索与记忆列表">
+            <div class="filters">
+              <select id="mode" aria-label="检索方式">
+                <option value="recall">关键词召回</option>
+                <option value="trace">逐字匹配</option>
+              </select>
+              <select id="source" aria-label="筛选来源">
+                <option value="">全部来源</option>
+              </select>
+              <label class="tools-toggle"><input id="tools" type="checkbox">工具</label>
+            </div>
+
+            <p class="feedback" id="message" role="alert" hidden></p>
+
+            <div class="panel-tabs" role="group" aria-label="记录列表">
+              <button type="button" class="tab" id="results-tab" aria-pressed="true"><span id="results-label">近期记忆</span></button>
+              <button type="button" class="tab" id="saved-tab" aria-pressed="false"><span aria-hidden="true">☆</span> 收藏</button>
+              <span id="count" role="status"></span>
+              <button type="button" id="refresh" class="refresh" title="重新扫描本地账本">刷新</button>
+            </div>
+
+            <div class="panel-body">
+              <ul id="items" class="items"></ul>
+            </div>
+
+            <footer class="panel-footer" id="pages" hidden>
+              <button type="button" id="previous" aria-label="上一页">‹</button>
+              <span id="page" role="status"></span>
+              <button type="button" id="next" aria-label="下一页">›</button>
+            </footer>
+          </section>
+        </div>
       </div>
-      <div class="controls" role="group" aria-label="镜头控制">
+
+      <!-- Top-Center Active Region Breadcrumb (shown only when drilled into a nebula region) -->
+      <div class="region-banner" id="region-banner" hidden role="status">
+        <span class="region-banner-dot" id="region-banner-dot" aria-hidden="true"></span>
+        <span class="region-banner-name" id="region-banner-name"></span>
+        <span class="region-banner-count" id="region-banner-count"></span>
+        <button type="button" id="exit-region" class="region-back-btn">← 返回全景星海</button>
+      </div>
+
+      <div class="map-empty" id="map-message" hidden role="status"></div>
+
+      <!-- Hover Preview Card (instant 0ms tooltip for stars & nebula regions) -->
+      <div class="hover-card" id="hover-card" hidden aria-hidden="true">
+        <div class="hover-meta">
+          <span class="hover-source" id="hover-source"></span>
+          <span class="hover-nebula" id="hover-nebula"></span>
+        </div>
+        <div class="hover-title" id="hover-title"></div>
+        <div class="hover-hint" id="hover-hint">点击展开高密度记忆与逐字原话</div>
+      </div>
+
+      <!-- Bottom-Left: Real Stats & Interactive Source Spotlight Legend -->
+      <div class="graph-key">
+        <div class="scene-count" id="scene-count" role="status">正在聚合成片星云…</div>
+        <p id="graph-help">拖动旋转 · 滚轮缩放 · 划过扰动星尘 · 双击星云进入展开 · 点击星点读详情</p>
+        <div class="legend" id="legend" aria-label="按来源聚焦（所有来源平等共处星云）"></div>
+      </div>
+
+      <!-- Bottom-Center: Continuous Morphing & Pin-Formation Pill Dock -->
+      <nav class="morph-dock" id="morph-dock" aria-label="星图形态控制">
+        <button type="button" class="morph-btn is-active" data-mode="auto" aria-pressed="true">
+          <span class="morph-dot" aria-hidden="true"></span>
+          <span id="morph-auto-label">连续流变 · 星云</span>
+        </button>
+        <span class="morph-sep" aria-hidden="true"></span>
+        <button type="button" class="morph-btn" data-mode="nebula" aria-pressed="false">星云</button>
+        <button type="button" class="morph-btn" data-mode="spiral" aria-pressed="false">旋臂</button>
+        <button type="button" class="morph-btn" data-mode="sphere" aria-pressed="false">星穹</button>
+        <button type="button" class="morph-btn" data-mode="stream" aria-pressed="false">流光</button>
+      </nav>
+
+      <!-- Bottom-Right: Compact View & Overlay Controls -->
+      <div class="controls" role="group" aria-label="视图与镜头控制">
         <button type="button" id="zoom-in" title="放大" aria-label="放大">+</button>
         <button type="button" id="zoom-out" title="缩小" aria-label="缩小">−</button>
         <button type="button" id="reset" class="fit" title="回到全景" aria-label="回到全景"><span aria-hidden="true">⌾</span></button>
-        <label class="links"><input id="rotation" type="checkbox">自转</label>
-        <label class="links"><input id="full-map" type="checkbox" checked>全量星点</label>
-        <label class="links" title="选中记忆时显示该条记录的证据线"><input id="links" type="checkbox" checked>证据线</label>
+        <label class="toggle-chip" title="显示或隐藏星云主题区域标签"><input id="toggle-labels" type="checkbox">标签</label>
+        <label class="toggle-chip" title="显示星河光流拖尾"><input id="toggle-flow" type="checkbox" checked>光流</label>
+        <label class="toggle-chip" title="切换星云主题色与 Agent 来源色"><input id="color-by-source" type="checkbox">来源色</label>
+        <label class="toggle-chip" title="显示全量聚合星点"><input id="full-map" type="checkbox" checked>全量</label>
       </div>
     </main>
-    <aside class="dock" aria-label="检索与管理">
-      <form id="search" class="search">
-        <label for="query">搜索记忆</label>
-        <div class="search-input">
-          <input id="query" type="search" maxlength="300" autocomplete="off" placeholder="输入关键词、原话或来源引用">
-          <button class="primary" type="submit">定位</button>
+
+    <!-- Right-Side On-Demand Glassmorphic Memory Reader Drawer -->
+    <aside class="drawer" id="drawer" aria-label="记忆详情抽屉" hidden>
+      <div class="drawer-header">
+        <div class="drawer-badges">
+          <span class="record-source" id="detail-source"></span>
+          <span class="kind-pill" id="detail-kind" hidden></span>
+          <span class="detail-time" id="detail-time"></span>
         </div>
-        <div class="filters">
-          <select id="mode" aria-label="检索方式"><option value="recall">关键词召回</option><option value="trace">逐字匹配</option></select>
-          <select id="source" aria-label="筛选来源"><option value="">全部来源</option></select>
-          <label><input id="tools" type="checkbox">工具</label>
-        </div>
-      </form>
-      <p class="feedback" id="message" role="alert" hidden></p>
-      <div class="dock-tabs" role="group" aria-label="记录列表">
-        <button type="button" class="tab" id="results-tab" aria-pressed="true"><span id="results-label">近期记忆</span></button>
-        <button type="button" class="tab" id="saved-tab" aria-pressed="false"><span aria-hidden="true">☆</span> 收藏</button>
-        <span id="count" role="status"></span>
+        <button type="button" class="close" id="close-detail" aria-label="关闭详情">×</button>
       </div>
-      <div class="dock-body">
-        <section class="details" id="details" aria-label="选中记录的原话" hidden>
-          <div class="details-top"><p id="detail-source"></p><button type="button" class="close" id="close-detail" aria-label="关闭原话">×</button></div>
-          <p id="detail-message" class="detail-message" role="status" hidden></p>
-          <pre id="original" tabindex="0"></pre>
-          <dl id="metadata"></dl>
-          <div class="detail-actions">
-            <button type="button" id="favorite" class="primary">收藏</button>
-            <button type="button" id="copy">复制引用</button>
-            <button type="button" id="focus">重新定位</button>
+
+      <div class="drawer-body">
+        <h2 class="detail-title" id="detail-title"></h2>
+
+        <div class="nebula-banner" id="detail-nebula" hidden>
+          <div class="nebula-banner-info">
+            <span class="nebula-banner-dot" id="detail-nebula-dot"></span>
+            <div>
+              <div class="nebula-banner-name" id="detail-nebula-name"></div>
+              <div class="nebula-banner-kw" id="detail-nebula-kw"></div>
+            </div>
           </div>
-          <div id="related" class="related" hidden><h2>账本证据</h2><ul id="related-items"></ul></div>
-          <div id="semantic" class="related" hidden><h2>语义近邻 · 推断</h2><p id="semantic-status" class="detail-message" role="status" hidden></p><ul id="semantic-items"></ul></div>
-        </section>
-        <ul id="items" class="items"></ul>
-      </div>
-      <footer class="dock-footer">
-        <div class="pages" id="pages" hidden>
-          <button type="button" id="previous" aria-label="上一页">‹</button><span id="page" role="status"></span><button type="button" id="next" aria-label="下一页">›</button>
+          <button type="button" id="fly-nebula" class="nebula-fly-btn">进入星域展开</button>
         </div>
-        <button type="button" id="refresh" class="refresh">刷新账本</button>
-      </footer>
+
+        <p id="detail-message" class="detail-message" role="status" hidden></p>
+
+        <div class="unit-blocks" id="unit-blocks">
+          <section class="unit-card unit-prompt" id="block-prompt" hidden>
+            <h3>提问 / 触发</h3>
+            <p id="detail-prompt"></p>
+          </section>
+          <section class="unit-card unit-answer" id="block-answer" hidden>
+            <h3 id="answer-heading">核心内容 / 回复要点</h3>
+            <p id="detail-answer"></p>
+          </section>
+        </div>
+
+        <div class="folded-note" id="folded-note" hidden></div>
+
+        <div class="detail-actions">
+          <button type="button" id="favorite" class="primary">收藏</button>
+          <button type="button" id="copy">复制引用</button>
+          <button type="button" id="focus">重新定位</button>
+        </div>
+
+        <details class="raw-details" id="raw-details">
+          <summary id="raw-summary">展开底层逐字原话与账本引用</summary>
+          <div class="raw-list" id="raw-list"></div>
+        </details>
+
+        <section id="related" class="related" hidden>
+          <h3>关联记忆星点</h3>
+          <ul id="related-items"></ul>
+        </section>
+
+        <section id="semantic" class="related" hidden>
+          <h3>语义近邻 · 推断</h3>
+          <p id="semantic-status" class="detail-message" role="status" hidden></p>
+          <ul id="semantic-items"></ul>
+        </section>
+      </div>
     </aside>
   </div>
 </body>
