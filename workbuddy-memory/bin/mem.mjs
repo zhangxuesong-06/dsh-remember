@@ -41,7 +41,7 @@ let hookInput
 if (canonicalHook) {
   try { hookInput = JSON.parse(readStdin()) } catch {}
   if (hookInput?.hook_event_name === 'SessionStart' && hookInput.source !== 'compact') process.exit(0)
-  if (hookInput && !['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'SubagentStop', 'Stop'].includes(hookInput.hook_event_name)) process.exit(0)
+  if (hookInput && !['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'SubagentStop', 'Stop'].includes(hookInput.hook_event_name)) process.exit(0)
 }
 
 const [evidence, evidenceFiles, artifacts, records, index, recall, tokens, memoryText, { runBackground }, tests] = await Promise.all([
@@ -473,18 +473,22 @@ function recordToolResult(p, cwd, sid) {
   const response = p.tool_response !== undefined ? p.tool_response
     : p.tool_result !== undefined ? p.tool_result : (p.error !== undefined ? p.error : '')
   const text = stringifyToolPayload(response)
-  const isError = !!(p.is_error || p.error || (response && typeof response === 'object' && response.is_error))
+  const exit = response?.exitCode ?? response?.exit_code
+  const nonzero = Number.isInteger(exit) && exit !== 0
+  const toolError = !!(p.is_error || p.error || response?.is_error)
   const paths = (entry && entry.paths) || artifactPaths(name, args, cwd)
   const files = snapshotVersions(ROOT, paths, entry?.before)
   // 轻工具的大结果不落全文，只留摘要；出错一律留全文，否则查不了原因。
   const size = Buffer.byteLength(text || '', 'utf8')
   const light = isLightTool(name)
-  const keepBlob = !!text && (!light || isError || size <= LIGHT_BLOB_MAX || isAgentTool(name))
+  const keepBlob = !!text && (!light || toolError || nonzero || size <= LIGHT_BLOB_MAX || isAgentTool(name))
   const evidence = keepBlob ? saveEvidence(text) : null
-  const test = evidence && !isError && tests?.finishTest(entry?.test, {
+  const test = evidence && !toolError && tests?.finishTest(entry?.test, {
     tool: name, input: p.tool_input ?? p.tool_args, cwd: p.cwd, turn: p.turn_id, response,
   })
   const flat = String(text || '').replace(/\s+/g, ' ').trim()
+  // A complete failing TAP run is still a completed test observation.
+  const isError = toolError || (nonzero && !test)
   const summary = isError ? squeeze(text, 240) + '（报错了）'
     : /^(write|edit|patch|multiedit|multi_edit|apply_patch|ops_replace)$/i.test(name) ? `我处理了 ${name}：结果已存为证据`
     : light ? (squeeze(flat, 140) || '(无输出)') + (evidence ? '' : `（结果 ${Math.max(1, Math.round(size / 1024))} KB，未存全文）`)
@@ -523,6 +527,7 @@ function recordToolResult(p, cwd, sid) {
     })
   }
   if (saved === 0) projectArtifacts(cwd, result)
+  return saved === 0 && (toolError || nonzero)
 }
 
 const evidenceKey = (sid, callId, turn) => sha256(JSON.stringify([sid, callId, turn]))
@@ -657,7 +662,7 @@ async function runHook(p) {
   if (!canonicalHook) try { p = JSON.parse(readStdin()) } catch {}
   if (p === undefined) { diag('hook 输入不是 JSON'); return }
   const ev = p.hook_event_name || ''
-  if (!cfg.captureTools && ['PreToolUse', 'PostToolUse', 'SubagentStop'].includes(ev)) return
+  if (!cfg.captureTools && ['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'SubagentStop'].includes(ev)) return
   const cwd = p.cwd || process.env.CODEBUDDY_PROJECT_DIR || process.cwd()
   const sid = p.session_id || null
   if (typeof p.generation_id === 'string' && p.generation_id.trim()) p.turn_id ??= p.generation_id
@@ -698,8 +703,14 @@ async function runHook(p) {
     return
   }
 
-  if (ev === 'PostToolUse') {
-    recordToolResult(p, cwd, sid)
+  if (ev === 'PostToolUse' || ev === 'PostToolUseFailure') {
+    const failed = recordToolResult(ev === 'PostToolUseFailure' ? { ...p, is_error: true } : p, cwd, sid)
+    if (failed && p.cwd && sid && process.env.MEMORY_CASE_RECALL === 'auto' && process.env.MEMORY_CASE_SOURCES) {
+      try {
+        const hint = (await import('./memory-method-recall.mjs')).methodGuide({ cwd }, new URL(import.meta.url))
+        if (hint) writeOut({ hookSpecificOutput: { hookEventName: ev, additionalContext: '上一工具失败。' + hint } })
+      } catch (error) { diag('失败后方法提示失败：' + error.message) }
+    }
     return
   }
 

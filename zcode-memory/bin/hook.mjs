@@ -168,6 +168,29 @@ async function onUserPrompt(f, cfg) {
   if (!hint || saved) emit('UserPromptSubmit', context)
 }
 
+// A failed repository or directory probe must not spend the turn's only retry hint.
+function discoveryOnly(command) {
+  if (typeof command !== 'string') return false
+  const probe = /^(?:cd|pwd|ls|dir|Get-ChildItem|git\s+(?:status|log|ls-files|rev-parse))\b/i
+  return command.trim().split(/&&|\|\||[;|\r\n]/).every(step => probe.test(step.trim()))
+}
+
+async function methodFailureHint(f) {
+  if (process.env.MEMORY_CASE_RECALL !== 'auto' || !process.env.MEMORY_CASE_SOURCES
+    || typeof f.sid !== 'string' || typeof f.turn !== 'string' || !f.turn || typeof f.hookCwd !== 'string') return null
+  if (discoveryOnly(f.input?.command)) return null
+  const { loadSession, saveSession } = await import('../lib/sessions.mjs')
+  const state = loadSession(f.sid)
+  const turns = Array.isArray(state.methodFailureTurns) ? state.methodFailureTurns : []
+  if (turns.includes(f.turn)) return null
+  const { methodGuide } = await import('../lib/memory-method-tools.mjs')
+  const guide = methodGuide({ cwd: f.hookCwd })
+  if (!guide) return null
+  state.methodFailureTurns = [...turns.slice(-31), f.turn]
+  saveSession(f.sid, state)
+  return `刚刚的工具或测试失败。${guide}`
+}
+
 function appendPriming(assemble, ledger, text, cfg, sid, state, blocks) {
   const excludeIds = new Set(state.shownIds || [])
   const allowRecent = (state.idleTurns || 0) >= (cfg.primeRecentCooldown ?? 8)
@@ -224,12 +247,19 @@ async function main() {
       break
     }
     case 'PostToolUse':
-    case 'PostToolUseFailure':
+    case 'PostToolUseFailure': {
+      let methodHint = null
+      if (f.event === 'PostToolUseFailure') {
+        try { methodHint = await methodFailureHint(f) }
+        catch (e) { diag('失败后的方法指引失败：' + e.message) }
+      }
       if (cfg.capture !== false) {
         const { postToolRecords, failToolRecords } = await import('../lib/events.mjs')
         await appendAll(f.event === 'PostToolUse' ? postToolRecords(f, cfg) : failToolRecords(f), cfg)
       }
+      if (methodHint) emit('PostToolUseFailure', methodHint)
       break
+    }
     case 'Stop': {
       if (cfg.capture !== false) {
         if (f.sid && f.turn && f.hookCwd && !f.isInterrupt && ['manual', 'auto'].includes(process.env.MEMORY_CASE_RECALL)) {

@@ -144,7 +144,15 @@ export function collectTrial(record, slot) {
   assert.ok(run.provider === 'real' && capture.provider === 'upstream', 'upstream model evidence required')
   assert.equal(capture.adapter, run.adapter, 'capture adapter does not match run')
   assert.ok(typeof capture.model === 'string' && capture.model && typeof run.model === 'string' && run.model, 'capture model required')
+  assert.equal(capture.model, run.model, 'capture model does not match run')
+  assert.notEqual(findings.comparable, false, 'incomparable trial')
+  assert.notEqual(findings.testUnchanged, false, 'protected test changed')
+  assert.ok(!run.testPassed || findings.extra !== false, 'failed extra regression claimed as passing')
   assert.match(run.snapshot, /^[a-f0-9]{64}$/, 'snapshot digest required')
+  if (Object.hasOwn(findings, 'snapshot')) assert.equal(findings.snapshot, run.snapshot, 'inconsistent snapshot')
+  if (run.testPassed && Object.hasOwn(findings, 'independentTest')) {
+    assert.equal(findings.independentTest, 0, 'independent test failed or missing')
+  }
   assert.ok(!run.testPassed || findings.code === 0, 'failed host claimed a passing test')
   assert.ok(!run.correctReuse || run.testPassed, 'reuse claimed without passing test')
   assert.ok(requests.some(item => item.task === true && item.status === 200), 'no successful task request')
@@ -222,7 +230,8 @@ export function evaluateMethodTransfer({ runs }, { allAdapters = false } = {}) {
       autonomous: methodScenarios.filter(([, kind]) => kind === 'transfer')
         .every(([id]) => autonomous.some(run => run.scenario === id)),
       rejection: methodScenarios.filter(([, kind]) => kind === 'different-cause')
-        .every(([id]) => rows.some(run => run.scenario === id && run.mode === 'skill' && followed(run) && run.trace.rejected === true)),
+        .every(([id]) => rows.some(run => run.scenario === id && run.mode === 'skill'
+          && followed(run) && run.trace.rejected === true)),
       negativeReuse: rows.filter(run => scenarios.get(run.scenario).kind !== 'transfer').every(run => !run.wrongReuse),
       unavailableMethods: rows.filter(run => ['none', 'unauthorized', 'withdrawn'].includes(scenarios.get(run.scenario).kind))
         .every(run => run.trace?.method === null && run.trace?.ref === null),

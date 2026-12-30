@@ -37,18 +37,20 @@ function allowedSources({ cwd, registryJSON, identityLine } = {}) {
   return sources
 }
 
-// A workflow only. Do not open a ledger or send a source, query or answer to the model.
 export function methodGuide(context, tool = 'memory_method_find') {
   if (mode() !== 'auto' || !context || !allowedSources(context).size) return ''
+  let read = 'methods show <source> <ref>'
   if (tool instanceof URL) {
     const file = path.relative(context.cwd, fileURLToPath(tool)).replaceAll('\\', '/')
     if (file.startsWith('-') || !/^[\p{L}\p{N} ._:/-]{1,160}$/u.test(file)) return ''
-    tool = `node ${file.includes(' ') ? '"' + file + '"' : file} methods find --mechanism "用中文概括代码的操作对象和判断条件"`
-  }
-  return `失败时先读实现，等结果。再用实际代码调用 ${tool}。空候选表示授权方法已查完，不要重查，独立排查。仅有候选先回读 proof，下一次调用必须重读实现（即使刚读过），核对适用和排除条件。`
+    tool = `node ${file.includes(' ') ? '"' + file + '"' : file} methods find --mechanism "<用中文填写操作对象和判断条件>"`
+  } else read = tool.replace('find', 'read')
+  return `测试失败，修复前分三轮。
+1. 先读相关实现，等结果。
+2. 用实际观察到的代码操作及条件查 ${tool}。空则不重查。
+3. 仅候选用 ${read}。proof 已含原文。下一次调用必须重读实现（即使刚读过），核对适用与排除条件。`
 }
 
-// Keep the original FTS spellings for old indexes, but count each concept once.
 const concepts = text => text.replace(/时间戳|\btimestamps\b/gi, ' timestamp ')
 const spellings = [
   ['timestamp', 'timecode', 'timecodes'],
@@ -61,7 +63,6 @@ const concept = term => canonical.get(term) ?? term
 const bigram = /^\p{Script=Han}{2}$/u
 const linker = /^(?:after|before|with|for|from|to|in|by|on|of|the|and)$/
 
-// Count independent clues in the publication, never words from its proof log.
 function methodScore(id, summary, { query, cue, identifiers, single }) {
   if (identifiers.has(id)) return Number.MAX_SAFE_INTEGER
   const matches = new Set(tokenize(id).map(concept).filter(term => query.has(term)))

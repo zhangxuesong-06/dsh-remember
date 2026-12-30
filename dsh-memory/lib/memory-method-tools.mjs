@@ -5,7 +5,7 @@ export { methodGuide } from './memory-method-recall.mjs'
 
 const field = { type: 'string', maxLength: 256 }
 export const methodTools = [
-  { name: 'find', description: '意外失败时，修改前查已授权方法。用中文概括操作对象和判断条件，保留关键原词或错误码。核对适用和排除条件。返回空候选表示已查完，不要重复查询。',
+  { name: 'find', description: '查授权方法。用原词概括代码操作与条件。仅候选才调 read，空则不重查。',
     properties: { mechanism: field, symptom: field }, required: ['mechanism'], execute: findPublishedMethods },
   { name: 'read', description: '逐字回读已授权方法的证据及出处。',
     properties: { source: field, ref: field }, required: ['source', 'ref'], execute: readPublishedMethod },

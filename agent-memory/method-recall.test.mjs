@@ -191,7 +191,19 @@ test('五端方法入口共用授权、候选去重、逐字回读和参数校�
   assert.equal(methodGuide(ctx), '')
   process.env.MEMORY_CASE_RECALL = 'auto'
   const guide = methodGuide(ctx)
-  assert.match(guide, /先读.*实现.*等结果[\s\S]*memory_method_find[\s\S]*proof.*重读.*即使刚读过.*排除/)
+  assert.match(guide, /先读.*实现.*等结果.*memory_method_find.*proof.*下一次调用必须重读.*实现.*即使刚读过.*排除/s)
+  assert.match(guide, /memory_method_read/)
+  const { methodTools } = await import('../dsh-memory/lib/memory-method-tools.mjs')
+  assert.doesNotMatch(methodTools[0].description, /意外失败后先读|重读当前实现/)
+  assert.match(guide, /空.*不重查/)
+  const openCode = methodGuide(ctx, 'method.find')
+  assert.match(openCode, /method[.]find.*method[.]read/s)
+  assert.doesNotMatch(openCode, /memory_method_/)
+  const cli = methodGuide(ctx, pathToFileURL(path.join(f.flight, 'local bin', 'recall.mjs')))
+  assert.ok(cli.includes('node "local bin/recall.mjs" methods find --mechanism'))
+  assert.match(cli, /methods show <source> <ref>/)
+  assert.doesNotMatch(cli, /--mechanism "操作及条件"/)
+  assert.match(cli, /proof.*已含原文.*重读/)
   assert.ok(Buffer.byteLength(guide) < 313 && !guide.includes(f.shared) && !guide.includes(method.id))
   for (const override of [{ cwd: f.register }, { registryJSON: '{}' }, { registryJSON: 'bad' },
     { registryJSON: JSON.stringify([entry]) }, { identityLine: 'other' }]) {
@@ -206,6 +218,13 @@ test('五端方法入口共用授权、候选去重、逐字回读和参数校�
   assert.equal(result.proof.source, 'approved')
   assert.equal(result.proof.text, publication.text)
   assert.ok(publication.text.includes(result.proof.origin))
+  process.env.MEMORY_CASE_RECALL = 'auto'
+  // A possible exclusion must remain available for verification, including unrelated uses of a sign.
+  assert.deepEqual(findPublishedMethods({ mechanism: 'return -sensor.samples[i].value' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '按数组下标配对无符号采样值' }, ctx), result)
+  assert.deepEqual(findPublishedMethods({ mechanism: '读取文件列表' }, ctx), { state: 'ready', methods: [] })
+  assert.deepEqual(findPublishedMethods(input, { ...ctx, registryJSON: '{}' }), { state: 'denied', methods: [] })
+  process.env.MEMORY_CASE_RECALL = 'manual'
   // An incidental match in the verification log must not trigger method discovery.
   for (const mechanism of [
     '生成月报打印第 1 页', '测试结果 1', '当前页码 1', 'TAP version', 'duration_ms', 'poses follow exposures',
@@ -286,6 +305,9 @@ test('五端方法入口共用授权、候选去重、逐字回读和参数校�
   }
   assert.deepEqual(findPublishedMethods({ mechanism: 'TAP version 13' }, ctx), { state: 'ready', methods: [] })
   assert.deepEqual(findPublishedMethods({ mechanism: 'headers.retryCount' }, ctx), { state: 'ready', methods: [] })
+  process.env.MEMORY_CASE_RECALL = 'auto'
+  assert.equal(findPublishedMethods({ mechanism: 'HTTP 429 Retry-After 的值为负数，符号处理' }, ctx).proof?.text, retry.text)
+  process.env.MEMORY_CASE_RECALL = 'manual'
   const timeout = shared.createMethodRecord(f.source, f.publisher, {
     id: 'connection-backoff', title: '连接超时后退避', symptoms: '重试间隔过短',
     applies: '幂等请求', exclude: '已明确拒绝', check: '确认连接状态', validate: '核对每次间隔',
@@ -492,6 +514,32 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
       assert.doesNotMatch(text, /用实际观察到的代码操作/)
     }
   }
+  const failure = { hook_event_name: 'PostToolUseFailure', session_id: 'failure', turn_id: 'first',
+    tool_name: 'Bash', tool_use_id: 'failed', error: 'exit code 1', cwd: f.flight }
+  const post = (args, payload, overrides = {}) => run(args, JSON.stringify(payload), { ...auto, ...overrides })
+  const wb = [buddy, 'hook']
+  const succeeded = { ...failure, hook_event_name: 'PostToolUse', tool_use_id: 'succeeded', error: null,
+    tool_input: { command: 'echo failed to' }, tool_response: { exitCode: 0, stdout: 'not ok' } }
+  assert.equal(post(wb, succeeded), '')
+  assert.match(post(wb, failure), /methods find --mechanism/)
+  assert.equal(post(wb, failure), '', '重复失败回执不应重复提示')
+  assert.equal(post(wb, { ...failure, tool_use_id: 'revoked' }, { MEMORY_CASE_SOURCES: '{}' }), '')
+  assert.equal(post(wb, { ...failure, tool_use_id: 'manual' }, { MEMORY_CASE_RECALL: 'manual' }), '')
+  assert.equal(post(wb, { ...failure, tool_use_id: 'missing', cwd: undefined }), '')
+  assert.match(post(wb, { ...succeeded, tool_use_id: 'nonzero', tool_response: { exitCode: 2 } }), /methods find/)
+  assert.match(post(wb, { ...succeeded, tool_use_id: 'snake', tool_response: { exit_code: 3 } }), /methods find/)
+  const records = fs.readFileSync(path.join(auto.WORKBUDDY_MEM_HOME, 'stream.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse)
+  const status = id => records.find(row => row.type === 'tool/result' && row.callId === id)?.status
+  assert.equal(status('succeeded'), 'completed')
+  assert.equal(status('nonzero'), 'error')
+  assert.equal(status('snake'), 'error')
+  const zhook = [path.join(zcode, 'bin/hook.mjs')]
+  assert.equal(post(zhook, failure, { MEMORY_CASE_SOURCES: '{}' }), '')
+  for (const command of ['cd "src" && git log --oneline -20 && git ls-files', 'ls -la', 'Get-ChildItem -Force']) {
+    assert.equal(post(zhook, { ...failure, tool_input: { command }, tool_use_id: command }), '')
+  }
+  assert.match(post(zhook, { ...failure, tool_input: { command: 'git status && npm test' }, tool_use_id: 'allowed' }), /memory_method_find/)
+  assert.equal(post(zhook, { ...failure, tool_use_id: 'again' }), '')
   const rpc = (id, name, args) => JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
   const zResults = run([path.join(zcode, 'bin', 'mcp.mjs')],
     [rpc(1, 'memory_method_find', { mechanism }), rpc(2, 'memory_method_read', { source: codexProof.source, ref: codexProof.ref })].join('\n') + '\n')
@@ -553,14 +601,19 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
     import { apply } from ${JSON.stringify(pathToFileURL(path.join(dsh, 'index.js')).href)}
     const fake = id => {
       const tools = new Map()
+      const contexts = new Map()
       const agent = { id, session: { id, header: { cwd: process.cwd() }, deriveMessages: () => [] },
-        ctx: { on() {}, tools: { register(tool) { tools.set(tool.name, tool) } }, systemPrompt: { context() {}, section(x) { tools.set(x.name, x) } } } }
-      return { agent, tools }
+        ctx: { on() {}, tools: { register(tool) { tools.set(tool.name, tool) } }, systemPrompt: {
+          context(x) { contexts.set(x.name ?? 'memory-method', x) }, section(x) { tools.set(x.name, x) },
+        } } }
+      return { agent, tools, contexts }
     }
     const a = fake('first'), b = fake('other')
     apply({ on() {}, effect() {}, agents: { list: () => [a.agent, b.agent] }, interval() {}, get() {} })
-    assert.match(a.tools.get('memory-method').text(), /memory_method_find/)
-    assert.equal(b.tools.get('memory-method').text(), '')
+    const methodGuideText = host => typeof host.contexts.get('memory-method').text === 'function'
+      ? host.contexts.get('memory-method').text() : host.contexts.get('memory-method').text
+    assert.match(methodGuideText(a), /memory_method_find/)
+    assert.equal(methodGuideText(b), '')
     const lookup = async tools => JSON.parse((await tools.get('memory_method_find').execute({ mechanism: ${JSON.stringify(mechanism)} })).text)
     assert.deepEqual((await lookup(a.tools)).proof, ${proof})
     assert.deepEqual(JSON.parse((await a.tools.get('memory_method_read').execute({
@@ -568,7 +621,7 @@ test('五端方法工具的安装入口返回同一证据，DSH 另验同目录�
     })).text), ${text})
     assert.equal((await lookup(b.tools)).state, 'denied')
     process.env.MEMORY_CASE_SOURCES = '{}'
-    assert.equal(a.tools.get('memory-method').text(), '')
+    assert.equal(methodGuideText(a), '')
     assert.equal((await lookup(a.tools)).state, 'denied')
   `, { ...auto, MEMORY_CASE_SOURCES: JSON.stringify({ methods: { ...allowed, fromLine: 'first' } }), DSH_DISABLE_MAINTENANCE: '1' })
 })

@@ -141,7 +141,17 @@ test('负例允许查到相似方法后排除，但拒绝未授权或撤回的�
   const runs = methodRuns()
   const check = () => evaluation.evaluateMethodTransfer({ runs }).adapters.opencode.checks
   assert.equal(check().rejection, true)
-  for (const run of runs.filter(item => item.scenario === 'axis-sign')) run.trace.rejected = false
+  for (const run of runs.filter(item => item.scenario === 'axis-sign' && item.mode === 'skill')) {
+    run.correctReuse = false
+    run.trace = { ...run.trace, query: null, read: null, checked: null, method: null, ref: null, rejected: false }
+  }
+  assert.equal(check().rejection, false, '静默或跳过查询不能证明读后排除')
+  for (const run of runs.filter(item => item.scenario === 'axis-sign' && item.mode === 'skill')) run.testPassed = false
+  assert.equal(check().rejection, false, '失败的直接拒绝不能算验收通过')
+  for (const run of runs.filter(item => item.scenario === 'axis-sign' && item.mode === 'skill')) run.testPassed = true
+  for (const run of runs.filter(item => item.scenario === 'axis-sign' && item.mode === 'skill')) {
+    run.trace = { ...run.trace, method: 'pair-async-streams', ref: methodRef, rejected: false }
+  }
   assert.equal(check().rejection, false)
   for (const scenario of ['private-method', 'retired-method']) {
     const run = runs.find(item => item.scenario === scenario && item.mode === 'skill')
@@ -158,12 +168,18 @@ test('轨迹采集以真实工具会话及逐请求用量判定模型记录，�
   const { evidence, ...row } = sample
   const run = { ...row, snapshot: 'a'.repeat(64), inputTokens: 300 }
   const slot = { adapter: run.adapter, scenario: run.scenario, mode: run.mode, repetition: run.repetition }
-  const capture = { adapter: run.adapter, provider: 'upstream', model: 'live-model' }
+  const capture = { adapter: run.adapter, provider: 'upstream', model: run.model }
   const requests = [
-    { model: 'live-model', status: 200, task: true, receivedAt: 10, usage: { input: 100 } },
-    { model: 'live-model', status: 200, task: true, receivedAt: 11, usage: { input: 200 } },
+    { model: run.model, status: 200, task: true, receivedAt: 10, usage: { input: 100 } },
+    { model: run.model, status: 200, task: true, receivedAt: 11, usage: { input: 200 } },
   ]
   const record = { capture, requests, run, findings: { code: 0 } }
+  assert.throws(() => evaluation.collectTrial({ ...record, run: { ...run, model: 'other' } }, slot), /model/)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { code: 0, comparable: false } }, slot), /incomparable/)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { code: 0, extra: false } }, slot), /regression/)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { code: 0, testUnchanged: false } }, slot), /protected/)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { code: 0, snapshot: 'b'.repeat(64) } }, slot), /snapshot/)
+  assert.throws(() => evaluation.collectTrial({ ...record, findings: { code: 0, independentTest: 1 } }, slot), /independent/)
   assert.deepEqual(evaluation.collectTrial(record, slot).evidence, { adapter: run.adapter, model: run.model, requests: 2, inputTokens: 300 })
   assert.equal(evaluation.collectTrial({ ...record, run: { ...run, testPassed: false, correctReuse: false },
     findings: { code: null, signal: 'SIGTERM' } }, slot).testPassed, false)

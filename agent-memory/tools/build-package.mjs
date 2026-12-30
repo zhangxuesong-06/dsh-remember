@@ -17,6 +17,19 @@ const shared = [...caseReaders, 'assemble', 'config-files', 'episode-segments', 
   'ledger-records', 'maintenance-files', 'mem-recall', 'memory-method-tools', 'memory-regression', 'memory-text', 'retrieve', 'signal']
   .map((name) => `lib/${name}.mjs`)
 
+// Windows can keep a newly written directory open briefly. Retry the rename only,
+// never the builder, and stop if another installer has populated the destination.
+function renamePackage(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fs.renameSync(from, to)
+    } catch (error) {
+      if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || fs.existsSync(to)) throw error
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * (attempt + 1))
+    }
+  }
+}
+
 // Build beside the installed package so a failed copy leaves the previous version usable.
 export function replacePackage(destination, populate) {
   const target = path.resolve(destination)
@@ -36,13 +49,13 @@ export function replacePackage(destination, populate) {
   try {
     fs.mkdirSync(next)
     populate(next)
-    if (existing) fs.renameSync(expected, previous)
+    if (existing) renamePackage(expected, previous)
     try {
-      fs.renameSync(next, expected)
+      renamePackage(next, expected)
     } catch (error) {
       if (existing) {
         preserveBackup = true
-        fs.renameSync(previous, expected)
+        renamePackage(previous, expected)
         preserveBackup = false
       }
       throw error

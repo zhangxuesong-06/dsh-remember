@@ -8,7 +8,8 @@
 - 完成代码、配置、测试或接口改动后，更新 `HANDOFF.md`：日期、改动、实际执行的验证命令和结果、未验证项、待办及提交或部署状态。
 - `HANDOFF.md` 是各 harness 共用的本地工作报告，已配置 `.gitignore`；仍被跟踪时，须先用 `git rm --cached -- HANDOFF.md` 取消跟踪并保留本地文件。持续维护但不提交报告正文，不要用 `git add -f` 强行加入。`AGENTS.md` 继续作为版本管理中的项目协作规则。
 - 修改与 kgnav 的接口时，同时更新对方的 `kgnav-handoff.md`；无法同步时明确记录待办，不声称已经完成。
-- 有效项目目录为 `C:\Users\HUAWEI\Desktop\work\记忆` 和 `D:\DSH WorkSpace\tool\kgnav`。旧临时工作树已作废，不再写入代码或报告；不能因原始目录无权限就换回旧工作树交付。
+- 记忆项目主工作区为 `E:\记忆`，kgnav 使用 `E:\kgnav`。从旧会话接手时先核对 Git 根目录，后续源码、报告和验收证据均写入 E 盘。
+- 本机通过 `./memory/run-memory-test.ps1` 运行测试，临时目录使用 `E:\memory-test-sandboxes`，DSH 真实宿主使用 `E:\DSH WorkSpace\memory-test-sandboxes`。每次只清理本次创建并核对过路径的沙箱。
 - 各 harness 接手后都应持续维护报告。源码、导出快照与已安装副本分别核对，不把源码更新或文档提醒当作已经部署或通知了运行中的其他会话。
 - 本次方法词表任务只用合成数据验证。更新工作报告不需要读取、写入或提交私人记忆，也不因此调用真实记忆库的维护命令。
 

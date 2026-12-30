@@ -619,9 +619,11 @@ export function apply(ctx) {
       ? Object.keys(localMethodSources(cfg)).length > 0 : process.env.MEMORY_CASE_SOURCES !== undefined
     if (hasMethodSources) {
       const authorizedMethods = () => sameWorkspace(session.header?.cwd, cwd) && methodContext(cwd, sid, line.name)
-      if (process.env.MEMORY_CASE_RECALL === 'auto') push(() => agent.ctx.systemPrompt.section({
+      // DSH 桌面宿主会注册 section，但当前消息组装路径不把 section 带进模型请求。
+      // 方法指导属于本轮上下文，挂到 context 才能在真实桌面宿主中到达模型。
+      if (process.env.MEMORY_CASE_RECALL === 'auto') context({
         name: 'memory-method', order: ORDER_RULE + 1, text: () => methodGuide(authorizedMethods()),
-      }))
+      })
       for (const { name, description, properties, required, execute } of methodTools) {
         push(() => agent.ctx.tools.register({
           name: 'memory_method_' + name, description,

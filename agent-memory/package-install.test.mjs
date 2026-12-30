@@ -23,6 +23,30 @@ function run(binary, args, env) {
   return result.stdout
 }
 
+test('安装遇到短暂占用时完成切换，持续失败时恢复旧包', async t => {
+  const { replacePackage } = await import('./tools/build-package.mjs')
+  const { dir } = fixture(t)
+  const target = path.join(dir, 'package')
+  const install = version => replacePackage(target, staging => fs.writeFileSync(path.join(staging, 'version'), version))
+  const installed = () => fs.readFileSync(path.join(target, 'version'), 'utf8')
+  install('one')
+  const rename = fs.renameSync
+  let blocked = 2
+  t.mock.method(fs, 'renameSync', (from, to) => {
+    if (path.basename(from) === 'next' && to === target && blocked > 0) {
+      blocked--
+      throw Object.assign(new Error('busy package'), { code: 'EPERM' })
+    }
+    rename(from, to)
+  })
+  install('two')
+  assert.equal(installed(), 'two')
+  blocked = Infinity
+  assert.throws(() => install('three'), { code: 'EPERM' })
+  assert.equal(installed(), 'two')
+  assert.deepEqual(fs.readdirSync(dir), ['package'])
+})
+
 test('五端显式 --from-repo 直连仓库，常规重装恢复独立入口', async t => {
   const { dir, env } = fixture(t)
   const { planInstall, parseArgs } = await import('./install.mjs')
