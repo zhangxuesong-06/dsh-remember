@@ -85,7 +85,19 @@ function extractQueryFromInput(toolInput) {
 }
 
 const EXIT_CODE_LINE_RE = /^(?:Process exited with code (\d+)|Exit code(?::\s*|\s+)(\d+)|\[exit code:\s*(\d+)\])(?=\s|$)/im
+const CODEX_TERMINAL_OUTPUT_RE = /^Chunk ID:[^\r\n]*\r?\nWall time:[^\r\n]*\r?\nProcess exited with code \d+[^\r\n]*(?:\r?\nOriginal token count:[^\r\n]*)?\r?\nOutput:\r?\n([\s\S]*)$/i
 const SAFE_STDERR_REDIR_RE = /^(?:&1|\s*(?:\/dev\/null|\$null|nul))(?=$|[\s;|&])/i
+
+function unwrapFailureBody(text) {
+  const codexBody = text.match(CODEX_TERMINAL_OUTPUT_RE)
+  if (codexBody && codexBody[1].trim()) return codexBody[1].trim()
+  const lines = text.trim().split(/\r?\n/)
+  if (lines.length > 1 && EXIT_CODE_LINE_RE.test(lines[0].trim())) {
+    const rest = lines.slice(1).join('\n').trim()
+    if (rest) return rest
+  }
+  return text.trim()
+}
 
 function parseFailureText(text, { readOnly = false } = {}) {
   if (typeof text !== 'string' || !text.trim()) return { failed: false }
@@ -94,7 +106,7 @@ function parseFailureText(text, { readOnly = false } = {}) {
     const code = Number(exitMatch[1] ?? exitMatch[2] ?? exitMatch[3])
     if (code === 0) return { failed: false }
     if (Number.isFinite(code) && code > 0) {
-      return { failed: true, exitCode: code, errorText: clipError(text) }
+      return { failed: true, exitCode: code, errorText: clipError(unwrapFailureBody(text)) }
     }
   }
   const trimmed = text.trim()
@@ -312,6 +324,12 @@ function analyzeShellCommand(command) {
           }
           continue
         }
+        if (!args[i].quoted && (lower.startsWith('-path:') || lower.startsWith('-literalpath:'))) {
+          const colonIdx = val.indexOf(':')
+          const inlinePaths = val.slice(colonIdx + 1)
+          for (const item of inlinePaths.split(',')) if (looksLikePath(item)) paths.push(item.trim())
+          continue
+        }
         const takesValue = !args[i].quoted && (
           ((cmdName === 'head' || cmdName === 'tail') && HEAD_TAIL_VALUE_FLAGS.has(val)) ||
           ((cmdName === 'get-content' || cmdName === 'gc') && GC_VALUE_FLAGS.has(lower)) ||
@@ -400,6 +418,12 @@ function analyzeShellCommand(command) {
             }
             continue
           }
+          if (lower.startsWith('-path:') || lower.startsWith('-literalpath:') || lower.startsWith('--path=')) {
+            const sepIdx = lower.startsWith('--path=') ? val.indexOf('=') : val.indexOf(':')
+            const inlinePaths = val.slice(sepIdx + 1)
+            for (const item of inlinePaths.split(',')) if (looksLikePath(item)) paths.push(item.trim())
+            continue
+          }
           if (SEARCHER_SHORT_VALUE_FLAGS.has(val) || SEARCHER_LONG_VALUE_FLAGS.has(lower)) {
             i++
             continue
@@ -469,10 +493,10 @@ function analyzeShellCommand(command) {
       const writesOutput = args.some(a => (
         a.value === '-o' ||
         a.value.startsWith('-o') ||
-        /^-[bdfgiMhnRrVuzc]+o$/.test(a.value) ||
+        /^-[bdfgiMhnRrVuzc]+o/.test(a.value) ||
         a.value === '--output' ||
         a.value.startsWith('--output=') ||
-        /^\/o(?:utput)?$/i.test(a.value)
+        /^\/o(?:utput)?(?::|$)/i.test(a.value)
       ))
       if (writesOutput) hasWriteSegment = true
       continue

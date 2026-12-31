@@ -1630,8 +1630,15 @@ export async function runRealCodexCliPilot(opts = {}) {
     const coexistNextPayload = JSON.stringify(scenario.requests[1]?.input ?? '')
     const coexistDelivered = coexistNextPayload.includes(`[记忆索书单 #${cardB.id}`) &&
       coexistNextPayload.includes(`library_read("${cardB.id}")`)
+    const legacyStreamPath = path.join(coexistHome, 'legacy-ledger', 'stream.jsonl')
+    const legacyCaptured = fs.existsSync(legacyStreamPath) &&
+      fs.readFileSync(legacyStreamPath, 'utf8').includes('Dual-plugin coexistence check.')
+    const exposedToolsJson = JSON.stringify(scenario.requests[0]?.tools ?? [])
+    const hookServersHidden = !exposedToolsJson.includes('codex_library_events') &&
+      !exposedToolsJson.includes('codex_memory_events')
     const hasConflictError = /conflict|duplicate.*server|failed to start mcp/i.test(coexistRun.stderr)
-    coexistenceOk = !scenario.providerError && legacyTrusted && libraryTrusted && coexistDelivered && !hasConflictError
+    coexistenceOk = !scenario.providerError && legacyTrusted && libraryTrusted &&
+      coexistDelivered && legacyCaptured && hookServersHidden && !hasConflictError
 
     const passed = (
       coldStartDeltaP95Ms <= 150 &&

@@ -102,8 +102,19 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
   const existingStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false })
   if (existingStat?.isDirectory() && fs.readdirSync(pluginDir).length > 0) {
     const marker = path.join(pluginDir, '.codex-plugin', 'plugin.json')
-    if (!fs.existsSync(marker) || JSON.parse(fs.readFileSync(marker, 'utf8')).name !== pluginName) {
+    let existingName = null
+    try { existingName = JSON.parse(fs.readFileSync(marker, 'utf8')).name } catch {}
+    if (existingName !== pluginName) {
       throw new Error(`Refusing to overwrite unrelated directory: ${pluginDir}`)
+    }
+  }
+
+  const marketplacePath = path.join(resolvedRoot, '.agents', 'plugins', 'marketplace.json')
+  if (fs.existsSync(marketplacePath)) {
+    let existingMarketName = null
+    try { existingMarketName = JSON.parse(fs.readFileSync(marketplacePath, 'utf8')).name } catch {}
+    if (existingMarketName !== marketplaceName) {
+      throw new Error(`Refusing to overwrite unrelated marketplace manifest: ${marketplacePath}`)
     }
   }
 
@@ -142,7 +153,6 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
     files.push(relPath)
   }
 
-  const marketplacePath = path.join(resolvedRoot, '.agents', 'plugins', 'marketplace.json')
   fs.mkdirSync(path.dirname(marketplacePath), { recursive: true })
   fs.writeFileSync(marketplacePath, JSON.stringify({
     name: marketplaceName,

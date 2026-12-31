@@ -1013,3 +1013,53 @@ test('sdk & codex: fail-open on throwing onError, circular/BigInt output, undefi
   assert.equal(epipeResult.code, 0, `Expected exit 0 on EPIPE, got code=${epipeResult.code} signal=${epipeResult.signal} stderr=${epipeResult.stderr}`)
   assert.equal(epipeResult.stderr, '')
 })
+
+test('audit fixes: Codex Chunk-ID failure unwrapping, PowerShell -Path:/sort -uo, and marketplace name guard', () => {
+  // 1. Real Codex exec_command failure envelope must unwrap Output: body so line 1 is the actual error (not "Chunk ID: ...")
+  const codexEnvelope = [
+    'Chunk ID: 9a0f12',
+    'Wall time: 0.12 seconds',
+    'Process exited with code 1',
+    'Original token count: 42',
+    'Output:',
+    'TypeError: Cannot read properties of undefined (reading "bar")',
+    '    at foo (src/app.mjs:10:5)',
+  ].join('\n')
+  const envFail = classifyCodexTool('exec_command', { cmd: 'node src/app.mjs' }, codexEnvelope, 'E:/repo')
+  assert.equal(envFail.eventType, 'tool_fail')
+  assert.equal(envFail.tool.exitCode, 1)
+  assert.ok(
+    envFail.tool.errorText.startsWith('TypeError: Cannot read properties of undefined'),
+    `Expected unwrapped error line first, got: ${envFail.tool.errorText}`,
+  )
+
+  // Leading "Exit code 1\n<error>" header also unwraps to actual error line
+  const headerFail = classifyCodexTool('Bash', { command: 'node a.mjs' }, 'Exit code 1\nEPERM: operation not permitted', 'E:/repo')
+  assert.equal(headerFail.eventType, 'tool_fail')
+  assert.equal(headerFail.tool.exitCode, 1)
+  assert.ok(headerFail.tool.errorText.startsWith('EPERM: operation not permitted'), headerFail.tool.errorText)
+
+  // 2. PowerShell colon -Path: syntax & sort -uofile mutation guard
+  const psColon = classifyCodexTool('Bash', { command: 'Get-Content -Path:src/app.mjs' }, 'export const x = 1', 'E:/repo')
+  assert.equal(psColon.eventType, 'tool_read')
+  assert.deepEqual(psColon.tool.paths, ['src/app.mjs'])
+
+  const slsColon = classifyCodexTool('Bash', { command: 'Select-String -Pattern:hello -Path:src/app.mjs' }, '1:hello', 'E:/repo')
+  assert.equal(slsColon.eventType, 'tool_read')
+  assert.equal(slsColon.tool.query, 'hello')
+  assert.deepEqual(slsColon.tool.paths, ['src/app.mjs'])
+
+  const sortAttached = classifyCodexTool('Bash', { command: 'cat src/a.mjs | sort -uoout.txt' }, '', 'E:/repo')
+  assert.equal(sortAttached.eventType, 'tool_write')
+
+  // 3. buildCodexLibraryPlugin refuses to clobber a different existing marketplace.json
+  using box = sandbox()
+  const marketRoot = path.join(box.root, 'existing-market')
+  const marketFile = path.join(marketRoot, '.agents', 'plugins', 'marketplace.json')
+  fs.mkdirSync(path.dirname(marketFile), { recursive: true })
+  fs.writeFileSync(marketFile, JSON.stringify({ name: 'local-agent-memory', plugins: [] }), 'utf8')
+  assert.throws(
+    () => buildCodexLibraryPlugin(marketRoot),
+    /marketplace/i,
+  )
+})
