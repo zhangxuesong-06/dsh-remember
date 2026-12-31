@@ -84,16 +84,25 @@ function extractQueryFromInput(toolInput) {
   return undefined
 }
 
-function parseFailureText(text) {
+const EXIT_CODE_LINE_RE = /^(?:Process exited with code (\d+)|Exit code(?::\s*|\s+)(\d+)|\[exit code:\s*(\d+)\])(?=\s|$)/im
+const SAFE_STDERR_REDIR_RE = /^(?:&1|\s*(?:\/dev\/null|\$null|nul))(?=$|[\s;|&])/i
+
+function parseFailureText(text, { readOnly = false } = {}) {
   if (typeof text !== 'string' || !text.trim()) return { failed: false }
-  const m1 = text.match(/Process exited with code ([1-9]\d*)/i)
-  const m2 = text.match(/\bExit code[: ]+([1-9]\d*)/i)
-  const m3 = text.match(/\[exit code:\s*([1-9]\d*)\]/i)
-  const exitCode = m1 ? Number(m1[1]) : m2 ? Number(m2[1]) : m3 ? Number(m3[1]) : undefined
+  const exitMatch = text.match(EXIT_CODE_LINE_RE)
+  if (exitMatch) {
+    const code = Number(exitMatch[1] ?? exitMatch[2] ?? exitMatch[3])
+    if (code === 0) return { failed: false }
+    if (Number.isFinite(code) && code > 0) {
+      return { failed: true, exitCode: code, errorText: clipError(text) }
+    }
+  }
   const trimmed = text.trim()
-  const hasMarker = trimmed.startsWith('Error:') || /ERR_ASSERTION/.test(text) || /\bnot ok \d+ -/.test(text)
-  if (exitCode !== undefined || hasMarker) {
-    return { failed: true, exitCode, errorText: clipError(trimmed) }
+  if (trimmed.startsWith('Error:')) {
+    return { failed: true, errorText: clipError(trimmed) }
+  }
+  if (!readOnly && (/ERR_ASSERTION/.test(text) || /\bnot ok \d+ -/.test(text))) {
+    return { failed: true, errorText: clipError(trimmed) }
   }
   return { failed: false }
 }
@@ -105,9 +114,9 @@ function numericExitCode(obj) {
   return null
 }
 
-function inspectToolFailure(toolResponse) {
+function inspectToolFailure(toolResponse, { readOnly = false } = {}) {
   if (toolResponse === null || toolResponse === undefined) return { failed: false }
-  if (typeof toolResponse === 'string') return parseFailureText(toolResponse)
+  if (typeof toolResponse === 'string') return parseFailureText(toolResponse, { readOnly })
   if (typeof toolResponse === 'object') {
     const code = numericExitCode(toolResponse)
     const explicitError = (
@@ -129,7 +138,7 @@ function inspectToolFailure(toolResponse) {
       return { failed: true, exitCode: code, errorText: clipError(text || JSON.stringify(toolResponse)) }
     }
     if (explicitError) {
-      const fromText = parseFailureText(text)
+      const fromText = parseFailureText(text, { readOnly: false })
       return {
         failed: true,
         exitCode: code ?? fromText.exitCode,
@@ -137,7 +146,7 @@ function inspectToolFailure(toolResponse) {
       }
     }
     if (code === 0) return { failed: false }
-    return parseFailureText(text)
+    return parseFailureText(text, { readOnly })
   }
   return { failed: false }
 }
@@ -160,7 +169,7 @@ function splitShellCommand(command) {
   let inToken = false
   let quoted = false
   let quoteChar = ''
-  let hasUnsafeRedir = false
+  let hasUnsafeSyntax = false
 
   const flushToken = () => {
     if (inToken) {
@@ -181,12 +190,19 @@ function splitShellCommand(command) {
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]
     if (quoteChar) {
-      if (quoteChar === '"' && ch === '\\' && (command[i + 1] === '"' || command[i + 1] === '\\')) {
+      if (
+        quoteChar === '"' &&
+        ch === '\\' &&
+        (command[i + 1] === '"' || command[i + 1] === '\\' || command[i + 1] === '$' || command[i + 1] === '`')
+      ) {
         token += command[i + 1]
         i++
       } else if (ch === quoteChar) {
         quoteChar = ''
       } else {
+        if (quoteChar === '"' && ((ch === '$' && command[i + 1] === '(') || ch === '`')) {
+          hasUnsafeSyntax = true
+        }
         token += ch
       }
       continue
@@ -208,21 +224,27 @@ function splitShellCommand(command) {
       flushSegment()
       continue
     }
-    if (ch === '&' && command[i + 1] === '&') {
-      i++
+    if (ch === '&') {
+      if (command[i + 1] === '&') i++
       flushSegment()
+      continue
+    }
+    if ((ch === '$' && command[i + 1] === '(') || ch === '`' || (ch === '<' && command[i + 1] === '(')) {
+      hasUnsafeSyntax = true
+      token += ch
+      inToken = true
       continue
     }
     if (ch === '>') {
       const rest = command.slice(i + 1)
       const isStderrFd = !quoted && token === '2'
-      const safeStderrMatch = isStderrFd && /^(?:&1\b|\s*(?:\/dev\/null|\$null|nul)\b)/i.test(rest)
-      if (safeStderrMatch) {
+      const safeMatch = isStderrFd ? rest.match(SAFE_STDERR_REDIR_RE) : null
+      if (safeMatch) {
         token = ''
         inToken = false
-        i += rest.match(/^(?:&1|\s*(?:\/dev\/null|\$null|nul))/i)[0].length
+        i += safeMatch[0].length
       } else {
-        hasUnsafeRedir = true
+        hasUnsafeSyntax = true
         if (command[i + 1] === '>') i++
         flushToken()
       }
@@ -238,7 +260,7 @@ function splitShellCommand(command) {
   }
   flushSegment()
 
-  return { segments, hasUnsafeRedir }
+  return { segments, hasUnsafeSyntax }
 }
 
 function stripEnvAssignments(tokens) {
@@ -266,7 +288,7 @@ function collectFallbackPaths(segments) {
 }
 
 function analyzeShellCommand(command) {
-  const { segments, hasUnsafeRedir } = splitShellCommand(command)
+  const { segments, hasUnsafeSyntax } = splitShellCommand(command)
   let hasPrimaryRead = false
   let hasWriteSegment = false
   const paths = []
@@ -443,6 +465,19 @@ function analyzeShellCommand(command) {
       continue
     }
 
+    if (cmdName === 'sort') {
+      const writesOutput = args.some(a => (
+        a.value === '-o' ||
+        a.value.startsWith('-o') ||
+        /^-[bdfgiMhnRrVuzc]+o$/.test(a.value) ||
+        a.value === '--output' ||
+        a.value.startsWith('--output=') ||
+        /^\/o(?:utput)?$/i.test(a.value)
+      ))
+      if (writesOutput) hasWriteSegment = true
+      continue
+    }
+
     if (SAFE_PIPELINE_FILTERS.has(cmdName)) {
       continue
     }
@@ -451,7 +486,7 @@ function analyzeShellCommand(command) {
   }
 
   const uniquePaths = unique(paths)
-  const isReadOnly = !hasUnsafeRedir && hasPrimaryRead && !hasWriteSegment && (uniquePaths.length > 0 || Boolean(query))
+  const isReadOnly = !hasUnsafeSyntax && hasPrimaryRead && !hasWriteSegment && (uniquePaths.length > 0 || Boolean(query))
   return {
     isReadOnly,
     paths: isReadOnly ? uniquePaths : collectFallbackPaths(segments),
@@ -478,8 +513,8 @@ export function classifyCodexTool(toolName, toolInput, toolResponse, _cwd) {
 
   if (SHELL_TOOLS.has(lower)) {
     const command = String(toolInput?.command ?? toolInput?.cmd ?? '')
-    const failure = inspectToolFailure(toolResponse)
     const analyzed = analyzeShellCommand(command)
+    const failure = inspectToolFailure(toolResponse, { readOnly: analyzed.isReadOnly })
     if (failure.failed) {
       return {
         eventType: 'tool_fail',
@@ -633,42 +668,56 @@ export const codexAdapter = createAdapter({
 
 export function createCodexStdioServer(opts = {}) {
   async function handleMessage(msg) {
-    const { id, method, params = {} } = msg ?? {}
-    const reply = result => ({ jsonrpc: '2.0', id, result })
-    const fail = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
-
-    if (typeof method !== 'string') return fail(-32600, 'Invalid request')
-    if (id === undefined || method.startsWith('notifications/')) return null
-
-    switch (method) {
-      case 'initialize':
-        return reply({
-          protocolVersion: typeof params?.protocolVersion === 'string' && params.protocolVersion
-            ? params.protocolVersion
-            : '2025-11-25',
-          capabilities: { tools: {} },
-          serverInfo: { name: 'codex_library_events', version: '0.1.0' },
-        })
-      case 'tools/list':
-        return reply({ tools: [] })
-      case 'ping':
-        return reply({})
-      case 'tools/call': {
-        const threadId = params?._meta?.threadId
-        const event = params?.arguments
-        if (
-          params?.name !== 'dispatch' ||
-          typeof threadId !== 'string' ||
-          threadId.length === 0 ||
-          threadId !== event?.session_id
-        ) {
-          return fail(-32602, 'Invalid Codex library hook event')
-        }
-        const output = await codexAdapter.runPayload(event, opts)
-        return reply({ content: [{ type: 'text', text: JSON.stringify(output) }] })
+    let safeId = null
+    try {
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+        return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } }
       }
-      default:
-        return fail(-32601, 'Method not found: ' + method)
+      const { id, method, params = {} } = msg
+      if (id !== undefined) safeId = id
+      const reply = result => ({ jsonrpc: '2.0', id, result })
+      const fail = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } })
+
+      if (typeof method !== 'string') return fail(-32600, 'Invalid request')
+      if (id === undefined || method.startsWith('notifications/')) return null
+
+      switch (method) {
+        case 'initialize':
+          return reply({
+            protocolVersion: typeof params?.protocolVersion === 'string' && params.protocolVersion
+              ? params.protocolVersion
+              : '2025-11-25',
+            capabilities: { tools: {} },
+            serverInfo: { name: 'codex_library_events', version: '0.1.0' },
+          })
+        case 'tools/list':
+          return reply({ tools: [] })
+        case 'ping':
+          return reply({})
+        case 'tools/call': {
+          const threadId = params?._meta?.threadId
+          const event = params?.arguments
+          if (
+            params?.name !== 'dispatch' ||
+            typeof threadId !== 'string' ||
+            threadId.length === 0 ||
+            threadId !== event?.session_id
+          ) {
+            return fail(-32602, 'Invalid Codex library hook event')
+          }
+          const output = await codexAdapter.runPayload(event, opts)
+          let text = '{}'
+          try {
+            const serialized = JSON.stringify(output)
+            if (typeof serialized === 'string') text = serialized
+          } catch {}
+          return reply({ content: [{ type: 'text', text }] })
+        }
+        default:
+          return fail(-32601, 'Method not found: ' + method)
+      }
+    } catch {
+      return { jsonrpc: '2.0', id: safeId, error: { code: -32603, message: 'Internal error' } }
     }
   }
 
@@ -676,34 +725,72 @@ export function createCodexStdioServer(opts = {}) {
 }
 
 function writeLine(text) {
-  const buf = Buffer.from(text, 'utf8')
-  let sent = 0
-  while (sent < buf.length) {
-    sent += writeSync(1, buf, sent, buf.length - sent)
+  try {
+    const buf = Buffer.from(String(text), 'utf8')
+    let sent = 0
+    while (sent < buf.length) {
+      const written = writeSync(1, buf, sent, buf.length - sent)
+      if (written <= 0) break
+      sent += written
+    }
+    return true
+  } catch {
+    return false
   }
 }
 
 async function runStdioLoop() {
+  process.stdin.on('error', () => {})
+  process.stdout.on('error', () => {})
   const server = createCodexStdioServer()
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-  for await (const line of lines) {
-    if (!line.trim()) continue
-    let msg
-    try {
-      msg = JSON.parse(line)
-    } catch {
-      writeLine('{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n')
-      continue
+  lines.on('error', () => {})
+  try {
+    for await (const line of lines) {
+      if (!line.trim()) continue
+      let msg
+      try {
+        msg = JSON.parse(line)
+      } catch {
+        if (!writeLine('{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n')) break
+        continue
+      }
+      let reply
+      try {
+        reply = await server.handleMessage(msg)
+      } catch {
+        const safeId = msg && typeof msg === 'object' && !Array.isArray(msg) && msg.id !== undefined ? msg.id : null
+        reply = { jsonrpc: '2.0', id: safeId, error: { code: -32603, message: 'Internal error' } }
+      }
+      if (reply) {
+        let serialized
+        try {
+          serialized = JSON.stringify(reply)
+        } catch {
+          serialized = '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}'
+        }
+        if (!writeLine(serialized + '\n')) break
+      }
     }
-    const reply = await server.handleMessage(msg)
-    if (reply) writeLine(JSON.stringify(reply) + '\n')
+  } catch {
+    // Fail-open on stdio shutdown/pipe errors
+  } finally {
+    try { lines.close() } catch {}
   }
 }
 
 if (import.meta.main) {
-  if (process.argv.includes('--stdio')) {
-    await runStdioLoop()
-  } else {
-    await codexAdapter.runStdioCommand()
+  process.stdin.on('error', () => {})
+  process.stdout.on('error', () => {})
+  try {
+    if (process.argv.includes('--stdio')) {
+      await runStdioLoop()
+    } else {
+      await codexAdapter.runStdioCommand()
+    }
+  } catch {
+    if (!process.argv.includes('--stdio')) {
+      writeLine('{}\n')
+    }
   }
 }

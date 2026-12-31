@@ -7,11 +7,40 @@ function sha256(text) {
 }
 
 function writeAllStdout(text) {
-  const buf = Buffer.from(text, 'utf8')
-  let sent = 0
-  while (sent < buf.length) {
-    sent += fs.writeSync(1, buf, sent, buf.length - sent)
+  try {
+    const buf = Buffer.from(String(text), 'utf8')
+    let sent = 0
+    while (sent < buf.length) {
+      const written = fs.writeSync(1, buf, sent, buf.length - sent)
+      if (written <= 0) break
+      sent += written
+    }
+    return true
+  } catch {
+    return false
   }
+}
+
+function notifyError(opts, error) {
+  try {
+    opts?.onError?.(error)
+  } catch {}
+}
+
+function safeSerialize(value, fallback, opts) {
+  try {
+    const json = JSON.stringify(value)
+    if (typeof json === 'string') return json
+  } catch (error) {
+    notifyError(opts, error)
+  }
+  try {
+    const fallbackJson = JSON.stringify(fallback)
+    if (typeof fallbackJson === 'string') return fallbackJson
+  } catch (error) {
+    notifyError(opts, error)
+  }
+  return '{}'
 }
 
 function isValidStandardEvent(event) {
@@ -42,10 +71,12 @@ export function createAdapter({ name, toStandardEvent, fromCoreResult, emptyOutp
 
   const safeEmpty = () => {
     try {
-      return emptyOutput()
-    } catch {
-      return {}
-    }
+      const value = emptyOutput()
+      if (value !== undefined && value !== null && typeof JSON.stringify(value) === 'string') {
+        return value
+      }
+    } catch {}
+    return {}
   }
 
   async function runPayload(raw, opts = {}) {
@@ -57,41 +88,47 @@ export function createAdapter({ name, toStandardEvent, fromCoreResult, emptyOutp
       const handleFn = callOpts.handleHookEvent ?? handler ?? (await import('../hook-core.mjs')).handleHookEvent
       const coreResult = await handleFn(normalizedEvent, callOpts)
       const output = fromCoreResult(coreResult, raw, normalizedEvent)
-      return output ?? safeEmpty()
+      const resolved = output === undefined || output === null ? safeEmpty() : output
+      if (typeof JSON.stringify(resolved) !== 'string') {
+        throw new TypeError('Adapter output is not JSON-serializable')
+      }
+      return resolved
     } catch (error) {
-      callOpts.onError?.(error)
+      notifyError(callOpts, error)
       return safeEmpty()
     }
   }
 
   async function runStdioCommand(opts = {}) {
+    const callOpts = opts && typeof opts === 'object' ? opts : {}
+    const emit = value => {
+      const fallback = safeEmpty()
+      const resolved = value === undefined || value === null ? fallback : value
+      const line = safeSerialize(resolved, fallback, callOpts) + '\n'
+      writeAllStdout(line)
+      return resolved
+    }
+
     let rawText = ''
     try {
       rawText = fs.readFileSync(0, 'utf8')
     } catch (error) {
-      opts?.onError?.(error)
-      const empty = safeEmpty()
-      writeAllStdout(JSON.stringify(empty) + '\n')
-      return empty
+      notifyError(callOpts, error)
+      return emit(safeEmpty())
     }
     const trimmed = rawText.trim()
     if (!trimmed) {
-      const empty = safeEmpty()
-      writeAllStdout(JSON.stringify(empty) + '\n')
-      return empty
+      return emit(safeEmpty())
     }
     let parsed
     try {
       parsed = JSON.parse(trimmed)
     } catch (error) {
-      opts?.onError?.(error)
-      const empty = safeEmpty()
-      writeAllStdout(JSON.stringify(empty) + '\n')
-      return empty
+      notifyError(callOpts, error)
+      return emit(safeEmpty())
     }
-    const output = await runPayload(parsed, opts)
-    writeAllStdout(JSON.stringify(output ?? safeEmpty()) + '\n')
-    return output
+    const output = await runPayload(parsed, callOpts)
+    return emit(output)
   }
 
   return { name, runPayload, runStdioCommand }
@@ -128,22 +165,60 @@ export function writePendingSlip(scratchDir, { sid, injectText, cards = [], ttlM
   return target
 }
 
+function acquireClaimLock(lockFile) {
+  try {
+    return fs.openSync(lockFile, 'wx')
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return null
+    try {
+      const stat = fs.statSync(lockFile)
+      if (Date.now() - stat.mtimeMs > 5000) {
+        try { fs.unlinkSync(lockFile) } catch {}
+        return fs.openSync(lockFile, 'wx')
+      }
+    } catch {}
+    return null
+  }
+}
+
 export function popPendingSlip(scratchDir, sid, { now = Date.now() } = {}) {
   if (typeof scratchDir !== 'string' || !scratchDir.trim() || sid === undefined || sid === null || String(sid) === '') {
     return null
   }
   const file = pendingFilePath(scratchDir, sid)
-  let raw
   try {
-    raw = fs.readFileSync(file, 'utf8')
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null
-    try { fs.unlinkSync(file) } catch {}
+    fs.accessSync(file)
+  } catch {
     return null
   }
+
+  // Guard fs.renameSync with an exclusive lock file because Windows MoveFileExW opens
+  // the source with FILE_SHARE_DELETE, allowing racing renames on the same inode to both succeed.
+  const lockFile = `${file}.lock`
+  const lockFd = acquireClaimLock(lockFile)
+  if (lockFd === null) return null
+
+  const claimed = `${file}.claim-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  let claimedOk = false
   try {
-    fs.unlinkSync(file)
-  } catch {}
+    fs.renameSync(file, claimed)
+    claimedOk = true
+  } catch {
+    claimedOk = false
+  } finally {
+    try { fs.closeSync(lockFd) } catch {}
+    try { fs.unlinkSync(lockFile) } catch {}
+  }
+  if (!claimedOk) return null
+
+  let raw
+  try {
+    raw = fs.readFileSync(claimed, 'utf8')
+  } catch {
+    return null
+  } finally {
+    try { fs.unlinkSync(claimed) } catch {}
+  }
 
   let data
   try {
@@ -154,9 +229,10 @@ export function popPendingSlip(scratchDir, sid, { now = Date.now() } = {}) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null
   if (data.sid !== String(sid)) return null
   if (typeof data.injectText !== 'string' || !data.injectText) return null
-  const ts = Number(data.ts)
+  if (typeof data.ts !== 'number' || !Number.isFinite(data.ts)) return null
+  const ts = data.ts
   const ttlMs = typeof data.ttlMs === 'number' && Number.isFinite(data.ttlMs) ? data.ttlMs : 30000
-  if (!Number.isFinite(ts) || now - ts > ttlMs) return null
+  if (now - ts > ttlMs) return null
   return {
     sid: data.sid,
     injectText: data.injectText,

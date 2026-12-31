@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 
 import { archiveCard, createMcpHandler, getCard, openLibraryDb, resolvePaths } from '../index.mjs'
 import { createAdapter, pendingFilePath, popPendingSlip, writePendingSlip } from './sdk.mjs'
@@ -690,4 +692,324 @@ test('codex-plugin: mergeCodexConfig preserves legacy codex-memory and is idempo
   // Works on empty config
   const fresh = mergeCodexConfig('')
   assert.equal(fresh, '[plugins."codex-memory-library@local-agent-memory-library"]\nenabled = true\n')
+})
+
+// ---------------------------------------------------------------------------
+// 5. Fix Round 1 TDD regressions (Findings 1–4)
+// ---------------------------------------------------------------------------
+
+test('codex: shell failure detection respects exit code 0 headers and avoids read-only stdout false positives', () => {
+  const cwd = 'E:/repo'
+
+  // Raw stdout from reading a test/source file containing ERR_ASSERTION, not ok, and quoted exit-code strings
+  const testFileBody = [
+    "import assert from 'node:assert/strict'",
+    "const fail1 = 'Process exited with code 1\\nError: Z_DATA_ERROR'",
+    'assert.ok(err.code === "ERR_ASSERTION")',
+    "const tap = 'not ok 1 - expected failure text inside source'",
+  ].join('\n')
+  const readTestFile = classifyCodexTool(
+    'Bash',
+    { command: 'Get-Content agent-memory/library/adapters/codex-adapter.test.mjs' },
+    testFileBody,
+    cwd,
+  )
+  assert.equal(readTestFile.eventType, 'tool_read')
+  assert.deepEqual(readTestFile.tool.paths, ['agent-memory/library/adapters/codex-adapter.test.mjs'])
+
+  const rgErr = classifyCodexTool(
+    'Bash',
+    { command: 'rg -n "ERR_ASSERTION" agent-memory/library/adapters/codex.mjs' },
+    '93:  const hasMarker = /ERR_ASSERTION/.test(text) || /\\bnot ok 1 -/.test(text)',
+    cwd,
+  )
+  assert.equal(rgErr.eventType, 'tool_read')
+  assert.equal(rgErr.tool.query, 'ERR_ASSERTION')
+
+  // Explicit exit code 0 headers must short-circuit as non-failed even when stdout contains Error: / ERR_ASSERTION / not ok
+  for (const response of [
+    'Process exited with code 0\nError: expected test log\nERR_ASSERTION\nnot ok 1 - fixture',
+    'Exit code: 0\nError: sample\nERR_ASSERTION',
+    '[exit code: 0]\nnot ok 2 - sample',
+    'Chunk ID: abc\nWall time: 0.05 seconds\nProcess exited with code 0\nOutput:\nProcess exited with code 1\nError: Z_DATA_ERROR',
+  ]) {
+    const readWithZero = classifyCodexTool('Bash', { command: 'cat src/a.mjs' }, response, cwd)
+    assert.equal(readWithZero.eventType, 'tool_read', `Expected tool_read for code 0 response: ${response}`)
+
+    const writeWithZero = classifyCodexTool('Bash', { command: 'node --test a.test.mjs' }, response, cwd)
+    assert.equal(writeWithZero.eventType, 'tool_write', `Expected tool_write for code 0 response: ${response}`)
+  }
+
+  // Real failures on read-only commands (explicit non-zero header or leading Error:) still classify as tool_fail
+  const readNonZero = classifyCodexTool('Bash', { command: 'cat src/missing.mjs' }, 'Process exited with code 1\ncat: src/missing.mjs: No such file', cwd)
+  assert.equal(readNonZero.eventType, 'tool_fail')
+  assert.equal(readNonZero.tool.exitCode, 1)
+
+  const readLeadingErr = classifyCodexTool('Bash', { command: 'Get-Content src/missing.mjs' }, 'Error: ENOENT: no such file or directory', cwd)
+  assert.equal(readLeadingErr.eventType, 'tool_fail')
+
+  // Non-read-only commands without exit code header still detect ERR_ASSERTION / not ok
+  const rawTestFail = classifyCodexTool('Bash', { command: 'node --test a.test.mjs' }, 'AssertionError [ERR_ASSERTION]: 1 !== 2', cwd)
+  assert.equal(rawTestFail.eventType, 'tool_fail')
+})
+
+test('codex: mutating shell commands with &, suffix redirects, command substitution, and sort -o classify as tool_write', () => {
+  const cwd = 'E:/repo'
+
+  for (const command of [
+    'type src\\a.mjs & del src\\b.mjs',
+    'cat src/a.mjs & rm src/b.mjs',
+    'cat src/a.mjs 2>nul.txt',
+    'cat src/a.mjs 2>/dev/null.log',
+    'Get-Content src/a.mjs 2>$null.bak',
+    'cat src/a.mjs 2>&10',
+    'cat $(rm src/b.mjs && echo src/a.mjs)',
+    'cat $(rm src/b.mjs) src/a.mjs',
+    'cat "$(rm src/b.mjs) src/a.mjs"',
+    'cat `npm install` src/a.mjs',
+    'cat `whoami` src/a.mjs',
+    'cat "`whoami`" src/a.mjs',
+    'cat <(rm src/b.mjs && echo src/a.mjs)',
+    'cat src/a.mjs | sort -o src/a.mjs',
+    'cat src/a.mjs | sort -osrc/a.mjs',
+    'cat src/a.mjs | sort -uo src/a.mjs',
+    'cat src/a.mjs | sort --output src/a.mjs',
+    'cat src/a.mjs | sort --output=src/a.mjs',
+  ]) {
+    const res = classifyCodexTool('Bash', { command }, 'ok', cwd)
+    assert.equal(res.eventType, 'tool_write', `Expected tool_write for mutating command: ${command}`)
+  }
+
+  // Legitimate read-only variants must remain tool_read
+  for (const command of [
+    'cat src/a.mjs 2>/dev/null',
+    'cat src/a.mjs 2>nul',
+    'Get-Content src/a.mjs 2>$null',
+    'cat src/a.mjs 2>&1 | sort -u',
+    'Get-Content src/a.mjs | sort -Property Length',
+    "rg '$(foo)' src/a.mjs",
+    'rg "\\$(foo)" src/a.mjs',
+  ]) {
+    const res = classifyCodexTool('Bash', { command }, 'ok', cwd)
+    assert.equal(res.eventType, 'tool_read', `Expected tool_read for safe command: ${command}`)
+  }
+})
+
+test('sdk: popPendingSlip rejects non-numeric ts and claims atomically via rename with zero leftovers', async () => {
+  using box = sandbox()
+  const scratchDir = path.join(box.root, 'scratch-atomic')
+  fs.mkdirSync(scratchDir, { recursive: true })
+  const sid = 'atomic-sid-1'
+  const file = pendingFilePath(scratchDir, sid)
+
+  // Non-numeric ts (null, empty string, string) must return null and unlink cleanly (even when now < ttlMs!)
+  for (const badTs of [null, '', '1000']) {
+    fs.writeFileSync(file, JSON.stringify({ sid, injectText: 'should-reject', ts: badTs, ttlMs: 30000 }), 'utf8')
+    assert.equal(popPendingSlip(scratchDir, sid, { now: 1500 }), null, `Expected null for ts=${JSON.stringify(badTs)}`)
+    assert.deepEqual(fs.readdirSync(scratchDir), [])
+  }
+
+  // Atomic rename-claim must read from a .claim-* path and never unlink a newly written slip
+  writePendingSlip(scratchDir, { sid, injectText: 'older-slip', ts: 1000, ttlMs: 30000 })
+  const origReadFileSync = fs.readFileSync
+  let readTarget = null
+  fs.readFileSync = function patchedRead(target, ...rest) {
+    if (typeof target === 'string' && target.startsWith(file)) {
+      readTarget = target
+      writePendingSlip(scratchDir, { sid, injectText: 'newer-slip', ts: 2000, ttlMs: 30000 })
+    }
+    return origReadFileSync.call(this, target, ...rest)
+  }
+  let first
+  try {
+    first = popPendingSlip(scratchDir, sid, { now: 5000 })
+  } finally {
+    fs.readFileSync = origReadFileSync
+  }
+  assert.equal(first?.injectText, 'older-slip')
+  assert.ok(readTarget && readTarget.includes('.claim-'), `Expected read from claimed path, got: ${readTarget}`)
+  const second = popPendingSlip(scratchDir, sid, { now: 5000 })
+  assert.equal(second?.injectText, 'newer-slip')
+  assert.deepEqual(fs.readdirSync(scratchDir), [])
+
+  // Concurrent popPendingSlip calls across worker threads return the slip at most once (and exactly once per round) with zero .claim-* leftovers
+  const sdkUrl = pathToFileURL(path.join(import.meta.dirname, 'sdk.mjs')).href
+  const rounds = 8
+  const workerCount = 4
+  const sab = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 4)
+  const ctrl = new Int32Array(sab)
+  const workerCode = `
+    import { parentPort, workerData } from 'node:worker_threads'
+    const { popPendingSlip } = await import(workerData.sdkUrl)
+    const ctrl = new Int32Array(workerData.sab)
+    const hits = []
+    for (let r = 1; r <= workerData.rounds; r++) {
+      Atomics.add(ctrl, 1, 1)
+      Atomics.notify(ctrl, 1)
+      while (Atomics.load(ctrl, 0) < r) {
+        Atomics.wait(ctrl, 0, r - 1, 50)
+      }
+      const res = popPendingSlip(workerData.scratchDir, workerData.sid + '-' + r, { now: 5000 })
+      hits.push(res ? res.injectText : null)
+    }
+    parentPort.postMessage(hits)
+  `
+  const workers = Array.from({ length: workerCount }, () => new Worker(workerCode, {
+    eval: true,
+    workerData: { sdkUrl, sab, rounds, scratchDir, sid: 'race-sid' },
+  }))
+  const resultsPromise = Promise.all(workers.map(w => new Promise((resolve, reject) => {
+    w.once('message', resolve)
+    w.once('error', reject)
+  })))
+  for (let r = 1; r <= rounds; r++) {
+    while (Atomics.load(ctrl, 1) < r * workerCount) {
+      Atomics.wait(ctrl, 1, Atomics.load(ctrl, 1), 20)
+    }
+    writePendingSlip(scratchDir, { sid: `race-sid-${r}`, injectText: `slip-${r}`, ts: 1000, ttlMs: 30000 })
+    Atomics.store(ctrl, 0, r)
+    Atomics.notify(ctrl, 0)
+  }
+  const allWorkerHits = await resultsPromise
+  for (let r = 0; r < rounds; r++) {
+    const roundHits = allWorkerHits.map(w => w[r]).filter(Boolean)
+    assert.equal(roundHits.length, 1, `Round ${r + 1} expected exactly 1 winner, got ${JSON.stringify(roundHits)}`)
+    assert.equal(roundHits[0], `slip-${r + 1}`)
+  }
+  assert.deepEqual(fs.readdirSync(scratchDir), [])
+})
+
+test('sdk & codex: fail-open on throwing onError, circular/BigInt output, undefined emptyOutput, hostile stdio messages, and EPIPE', async () => {
+  const sdkUrl = pathToFileURL(path.join(import.meta.dirname, 'sdk.mjs')).href
+
+  // 1. sdk.mjs in-process: throwing onError, undefined emptyOutput, circular & BigInt fromCoreResult
+  const throwingObserver = () => { throw new Error('observer crashed') }
+
+  const undefEmpty = createAdapter({
+    name: 'undef-empty',
+    toStandardEvent: () => null,
+    fromCoreResult: () => ({}),
+    emptyOutput: () => undefined,
+  })
+  assert.deepEqual(await undefEmpty.runPayload({}, { onError: throwingObserver }), {})
+
+  const circularAdapter = createAdapter({
+    name: 'circular-out',
+    toStandardEvent: () => ({ eventType: 'prompt', sid: 's1', cwd: '/repo', text: 'hi' }),
+    fromCoreResult: () => {
+      const obj = {}
+      obj.self = obj
+      return obj
+    },
+    emptyOutput: () => undefined,
+    handler: async () => ({ injectText: 'ok' }),
+  })
+  assert.deepEqual(await circularAdapter.runPayload({}, { onError: throwingObserver }), {})
+
+  const bigintAdapter = createAdapter({
+    name: 'bigint-out',
+    toStandardEvent: () => ({ eventType: 'prompt', sid: 's1', cwd: '/repo', text: 'hi' }),
+    fromCoreResult: () => ({ n: 1n }),
+    handler: async () => ({ injectText: 'ok' }),
+  })
+  assert.deepEqual(await bigintAdapter.runPayload({}, { onError: throwingObserver }), {})
+
+  const throwingMap = createAdapter({
+    name: 'throw-map',
+    toStandardEvent: () => { throw new Error('map boom') },
+    fromCoreResult: () => ({}),
+    emptyOutput: () => undefined,
+  })
+  assert.deepEqual(await throwingMap.runPayload({}, { onError: throwingObserver }), {})
+
+  // 2. sdk.mjs runStdioCommand in child process: circular output, undefined emptyOutput, throwing onError -> valid {} + exit 0
+  const stdioScript = `
+    import { createAdapter } from ${JSON.stringify(sdkUrl)}
+    const adapter = createAdapter({
+      name: 'hostile-cli',
+      toStandardEvent: () => ({ eventType: 'prompt', sid: 's1', cwd: '/repo', text: 'hi' }),
+      fromCoreResult: () => { const c = {}; c.self = c; return c },
+      emptyOutput: () => undefined,
+      handler: async () => ({ injectText: 'ok' }),
+    })
+    await adapter.runStdioCommand({ onError: () => { throw new Error('onError boom') } })
+  `
+  const sdkChild = spawnSync(process.execPath, ['--input-type=module', '-e', stdioScript], {
+    input: JSON.stringify({ ok: true }),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 8000,
+  })
+  assert.equal(sdkChild.status, 0, sdkChild.stderr)
+  assert.equal(sdkChild.stderr, '')
+  assert.deepEqual(JSON.parse(sdkChild.stdout), {})
+
+  // Also test runStdioCommand on bad JSON with throwing onError and undefined emptyOutput
+  const sdkBadJson = spawnSync(process.execPath, ['--input-type=module', '-e', stdioScript], {
+    input: '{corrupt',
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 8000,
+  })
+  assert.equal(sdkBadJson.status, 0, sdkBadJson.stderr)
+  assert.equal(sdkBadJson.stderr, '')
+  assert.deepEqual(JSON.parse(sdkBadJson.stdout), {})
+
+  // 3. codex.mjs createCodexStdioServer handles hostile messages without throwing
+  const server = createCodexStdioServer()
+  const hostileGetter = {}
+  Object.defineProperty(hostileGetter, 'method', { get() { throw new Error('hostile getter') } })
+  for (const msg of [null, 42, 'bad', [], { id: 1, method: 'tools/call', params: null }, hostileGetter]) {
+    const res = await server.handleMessage(msg)
+    assert.ok(res && res.error && typeof res.error.code === 'number')
+  }
+
+  // 4. codex.mjs --stdio child process survives hostile JSON lines and keeps serving
+  using box = sandbox()
+  const env = isolatedEnv(box, { AGENT_MEMORY_INJECT_MODE: 'auto' })
+  const hostileLines = [
+    'null',
+    '42',
+    '[]',
+    '"just a string"',
+    JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: null }),
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: null }),
+    '{broken-json',
+    JSON.stringify(rpc('ping', {}, 99)),
+  ].join('\n') + '\n'
+  const stdioHostile = spawnSync(process.execPath, [CODEX_ENTRY, '--stdio'], {
+    input: hostileLines,
+    encoding: 'utf8',
+    env,
+    windowsHide: true,
+    timeout: 8000,
+  })
+  assert.equal(stdioHostile.status, 0, stdioHostile.stderr)
+  assert.equal(stdioHostile.stderr, '')
+  const hostileReplies = stdioHostile.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l))
+  assert.deepEqual(hostileReplies.at(-1), { jsonrpc: '2.0', id: 99, result: {} })
+
+  // 5. codex.mjs --stdio exits 0 with empty stderr on EPIPE (closed stdout)
+  const epipeResult = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CODEX_ENTRY, '--stdio'], {
+      env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let stderr = ''
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', chunk => { stderr += chunk })
+    child.on('error', reject)
+    child.once('close', (code, signal) => resolve({ code, signal, stderr }))
+
+    // Destroy stdout immediately after first chunk so subsequent writes hit EPIPE
+    child.stdout.once('data', () => {
+      child.stdout.destroy()
+      const burst = Array.from({ length: 200 }, (_, i) => JSON.stringify(rpc('ping', {}, i + 10))).join('\n') + '\n'
+      child.stdin.end(burst)
+    })
+    child.stdin.write(JSON.stringify(rpc('ping', {}, 1)) + '\n')
+  })
+  assert.equal(epipeResult.code, 0, `Expected exit 0 on EPIPE, got code=${epipeResult.code} signal=${epipeResult.signal} stderr=${epipeResult.stderr}`)
+  assert.equal(epipeResult.stderr, '')
 })
