@@ -105,6 +105,13 @@ test('config.loadConfig enforces env > config.json > defaults and safe fallbacks
   assert.equal(fromEnv.mode, 'off')
   assert.equal(fromEnv.onnxModelDir, 'E:/onnx/local')
 
+  // Programmatic null in env disables onnxModelDir rather than stringifying to 'null'
+  const nullEnvOnnx = loadConfig({
+    repoRoot,
+    env: { AGENT_MEMORY_ONNX_MODEL_DIR: null },
+  })
+  assert.equal(nullEnvOnnx.onnxModelDir, null)
+
   // Invalid mode in env falls back to 'shadow' (does not leak 'auto' from file)
   const invalidEnvMode = loadConfig({
     repoRoot,
@@ -204,6 +211,17 @@ test('sources.loadRegistry and registerAgent validate names, persist atomically,
   // Corrupt registry JSON never throws
   fs.writeFileSync(registryPath, '{not valid json', 'utf8')
   assert.deepEqual(loadRegistry(registryPath), { version: 1, agents: {} })
+
+  // Hand-edited registry with invalid/prototype-polluting keys skips unsafe entries safely
+  fs.writeFileSync(
+    registryPath,
+    '{"version":1,"agents":{"__proto__":{"name":"__proto__","ledgerDir":"/evil"},"constructor":{"name":"constructor","ledgerDir":"/evil2"},"bad:colon":{"name":"bad:colon","ledgerDir":"/evil3"},"../escape":{"ledgerDir":"/evil4"},"Good-Agent":{"name":"Good-Agent","ledgerDir":"/ok"}}}',
+    'utf8',
+  )
+  const sanitized = loadRegistry(registryPath)
+  assert.deepEqual(Object.keys(sanitized.agents), ['good-agent'])
+  assert.equal(sanitized.agents['good-agent'].ledgerDir, '/ok')
+  assert.equal(({}).ledgerDir, undefined)
 })
 
 test('sources.discoverSources dynamically discovers agents, dsh, cards, registry, isolates from OS home, and skips broken registry paths', (t) => {
@@ -468,6 +486,21 @@ test('reader.readIncremental handles missing file, BOM, CRLF, corrupt middle lin
   assert.equal(r7.lineCount, 2)
   assert.deepEqual(r7.rows.map((x) => x.line), [1, 2])
   assert.equal(r7.rows[0].raw.text, '小文件被完全改写且更长了-1')
+
+  // Single JSONL line larger than the 64 KiB read chunk boundary
+  const bigLineFile = path.join(tmp, 'big-line.jsonl')
+  const hugePayload = '超长日志片段-'.repeat(4200) // > 70 KiB UTF-8
+  assert.ok(Buffer.byteLength(hugePayload, 'utf8') > 65536)
+  writeJsonl(bigLineFile, [
+    { who: 'user', text: 'before-big', ts: 1 },
+    { who: 'assistant', text: hugePayload, ts: 2 },
+    { who: 'user', text: 'after-big', ts: 3 },
+  ])
+  const rBig = readIncremental(bigLineFile)
+  assert.equal(rBig.rows.length, 3)
+  assert.deepEqual(rBig.rows.map((x) => x.line), [1, 2, 3])
+  assert.equal(rBig.rows[1].raw.text, hugePayload)
+  assert.equal(rBig.rows[2].raw.text, 'after-big')
 })
 
 test('reader.normalizeRecord maps speaker, kind, workspace, text fallback, and preserves tool/provenance meta', () => {
@@ -553,6 +586,16 @@ test('reader.normalizeRecord maps speaker, kind, workspace, text fallback, and p
   assert.equal(cardRec.ref, 'library:cards:2')
   assert.equal(cardRec.who, 'meta')
   assert.equal(cardRec.kind, 'card_log')
+
+  // Empty/whitespace who falls back to role; whitespace-only workspace falls back to sourceDesc.workspace
+  const fallbackRec = normalizeRecord(
+    { source: 'dsh', kind: 'stream', workspace: 'proj-b' },
+    11,
+    { who: '   ', role: 'user', workspace: '   ', text: 'fallback check', ts: 40 },
+  )
+  assert.equal(fallbackRec.who, 'user')
+  assert.equal(fallbackRec.workspace, 'proj-b')
+  assert.equal(fallbackRec.wsName, 'proj-b')
 })
 
 test('reader.readByRef resolves stream, dsh, tools, and library:cards refs accurately', (t) => {
@@ -722,6 +765,31 @@ test('cards-log.appendCardEvent and readCardEvents are strictly append-only with
     [
       { line: 1, ref: 'library:cards:1', op: 'create' },
       { line: 3, ref: 'library:cards:3', op: 'status_change' },
+    ],
+  )
+
+  // appendCardEvent recovers cleanly when existing cards.jsonl lacks a trailing newline
+  const noEolCardsPath = path.join(tmp, 'library', 'no-eol-cards.jsonl')
+  fs.writeFileSync(
+    noEolCardsPath,
+    JSON.stringify({ v: 1, op: 'create', cardId: 'C-first', ts: 100, payload: { title: 'unterminated' } }),
+    'utf8',
+  )
+  const recovered = appendCardEvent(noEolCardsPath, {
+    op: 'append_evidence',
+    cardId: 'C-first',
+    ts: 200,
+    payload: { evidenceRefs: ['opencode:1'] },
+  })
+  assert.equal(recovered.line, 2)
+  assert.equal(recovered.ref, 'library:cards:2')
+  const recoveredReplay = readCardEvents(noEolCardsPath)
+  assert.equal(recoveredReplay.length, 2)
+  assert.deepEqual(
+    recoveredReplay.map((x) => ({ line: x.line, ref: x.ref, op: x.event.op })),
+    [
+      { line: 1, ref: 'library:cards:1', op: 'create' },
+      { line: 2, ref: 'library:cards:2', op: 'append_evidence' },
     ],
   )
 })

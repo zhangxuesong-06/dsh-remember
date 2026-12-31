@@ -6,6 +6,7 @@ import path from 'node:path'
 import { resolvePaths } from '../config.mjs'
 
 const AGENT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+const FORBIDDEN_AGENT_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
 const RESERVED_REPO_DIRS = new Set(['dsh', 'library'])
 
 function trimString(value) {
@@ -85,8 +86,9 @@ export function loadRegistry(registryPath) {
     for (const [key, item] of Object.entries(rawAgents)) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue
       const candidateName = trimString(item.name) || trimString(key)
-      if (!candidateName) continue
+      if (!candidateName || !AGENT_NAME_RE.test(candidateName)) continue
       const name = candidateName.toLowerCase()
+      if (FORBIDDEN_AGENT_NAMES.has(name)) continue
       const normalized = { name }
       const ledgerDir = trimString(item.ledgerDir)
       if (ledgerDir) normalized.ledgerDir = ledgerDir
@@ -95,7 +97,12 @@ export function loadRegistry(registryPath) {
       if (typeof item.registeredAt === 'string' && item.registeredAt.trim()) {
         normalized.registeredAt = item.registeredAt.trim()
       }
-      agents[name] = normalized
+      Object.defineProperty(agents, name, {
+        value: normalized,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
     }
 
     return { version: 1, agents }
@@ -117,6 +124,9 @@ export function registerAgent(registryPath, entry) {
   }
 
   const name = entry.name.toLowerCase()
+  if (FORBIDDEN_AGENT_NAMES.has(name)) {
+    throw new Error(`Invalid agent name: ${String(entry.name)}`)
+  }
   const current = loadRegistry(target)
 
   const record = { name }

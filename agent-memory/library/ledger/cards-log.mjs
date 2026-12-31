@@ -9,11 +9,11 @@ const COUNT_CHUNK_BYTES = 65536
 function inspectExistingLines(filePath) {
   let fd
   try {
-    const stat = fs.statSync(filePath)
+    fd = fs.openSync(filePath, 'r')
+    const stat = fs.fstatSync(fd)
     if (!stat.isFile() || stat.size === 0) {
       return { lineCount: 0, needsLeadingNewline: false }
     }
-    fd = fs.openSync(filePath, 'r')
     const chunk = Buffer.allocUnsafe(COUNT_CHUNK_BYTES)
     let readPos = 0
     let nlCount = 0

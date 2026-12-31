@@ -91,7 +91,8 @@ export function loadConfig(opts = {}) {
 
   let onnxModelDir = DEFAULT_CONFIG.onnxModelDir
   if (hasEnvOnnx) {
-    const envDir = String(env.AGENT_MEMORY_ONNX_MODEL_DIR).trim()
+    const rawEnvDir = env.AGENT_MEMORY_ONNX_MODEL_DIR
+    const envDir = typeof rawEnvDir === 'string' ? rawEnvDir.trim() : ''
     onnxModelDir = envDir || null
   } else if (typeof fileCfg.onnxModelDir === 'string' && fileCfg.onnxModelDir.trim()) {
     onnxModelDir = fileCfg.onnxModelDir.trim()

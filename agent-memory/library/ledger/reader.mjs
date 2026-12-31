@@ -69,7 +69,9 @@ function parseJsonObjectLine(lineBuf, isFirstLine) {
 }
 
 function mapSpeaker(raw) {
-  const who = typeof raw?.who === 'string' ? raw.who.trim().toLowerCase() : typeof raw?.role === 'string' ? raw.role.trim().toLowerCase() : ''
+  const rawWho = typeof raw?.who === 'string' ? raw.who.trim() : ''
+  const rawRole = typeof raw?.role === 'string' ? raw.role.trim() : ''
+  const who = (rawWho || rawRole).toLowerCase()
   if (who === 'user' || who === 'he') return 'user'
   if (who === 'assistant' || who === 'me') return 'assistant'
   if (who === 'tool' || who === 'act') return 'tool'
@@ -112,9 +114,9 @@ function normalizeTimestamp(rawTs) {
 function readExactLine(filePath, targetLine) {
   let fd
   try {
-    const stat = fs.statSync(filePath)
-    if (!stat.isFile()) return null
     fd = fs.openSync(filePath, 'r')
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) return null
 
     const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES)
     let readPos = 0
@@ -246,15 +248,6 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
     return missingResult
   }
 
-  let stat
-  try {
-    stat = fs.statSync(filePath)
-    if (!stat.isFile()) return missingResult
-  } catch {
-    return missingResult
-  }
-
-  const fileIdentity = `${stat.dev}:${stat.ino}:${Math.trunc(stat.birthtimeMs || 0)}`
   const hasCursor = Boolean(cursor && typeof cursor === 'object')
   const prevOffset = hasCursor && Number.isInteger(cursor.byteOffset) && cursor.byteOffset >= 0 ? cursor.byteOffset : 0
   const prevLineCount = hasCursor && Number.isInteger(cursor.lineCount) && cursor.lineCount >= 0 ? cursor.lineCount : 0
@@ -264,6 +257,10 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
   let fd
   try {
     fd = fs.openSync(filePath, 'r')
+    const stat = fs.fstatSync(fd)
+    if (!stat.isFile()) return missingResult
+
+    const fileIdentity = `${stat.dev}:${stat.ino}:${Math.trunc(stat.birthtimeMs || 0)}`
 
     let reset = false
     if (hasCursor && prevOffset > 0) {
@@ -369,7 +366,10 @@ export function normalizeRecord(sourceDesc, line, raw) {
   const descWorkspace = desc.workspace || ''
 
   const ref = refOf({ source, workspace: descWorkspace, kind: descKind, line })
-  const ws = workspaceInfo(record.workspace || descWorkspace || record.ws || '')
+  const rawWorkspace = typeof record.workspace === 'string' ? record.workspace.trim() : ''
+  const fallbackDescWorkspace = typeof descWorkspace === 'string' ? descWorkspace.trim() : ''
+  const rawWs = typeof record.ws === 'string' ? record.ws.trim() : ''
+  const ws = workspaceInfo(rawWorkspace || fallbackDescWorkspace || rawWs)
   const sid = String(record.sid ?? record.sessionId ?? record.session_id ?? '')
   const turnKey = String(record.turnKey ?? record.turn_key ?? record.turn ?? '')
   const who = mapSpeaker(record)
