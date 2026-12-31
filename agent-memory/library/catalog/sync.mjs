@@ -6,6 +6,7 @@ import { discoverSources } from '../ledger/sources.mjs'
 import { normalizeRecord, readIncremental } from '../ledger/reader.mjs'
 import { openLibraryDb, withTransaction } from './db.mjs'
 import { applyCardEvent } from './cards.mjs'
+import { runIngestTree } from '../trees/ingest-tree.mjs'
 
 const MAX_LINE = 2 * 1024 * 1024
 
@@ -106,10 +107,12 @@ function indexBatch(db, source, batch, stats, opts) {
     }
     const result = insert.run(row.ref, source.storeKey, row.source, row.workspace, row.wsHash,
       row.wsName, row.sid, row.turnKey, row.who, row.kind, row.ts, row.text, JSON.stringify(row.meta))
+    row.chunkId = result.lastInsertRowid
     index.run(result.lastInsertRowid, row.ref, tok(row.text).join(' '))
   }
-  if (rows.length && typeof opts.runIngest === 'function') {
-    opts.runIngest(db, rows, { mode: opts.mode ?? 'incremental' })
+  if (rows.length && opts.runIngest !== false) {
+    const ingest = typeof opts.runIngest === 'function' ? opts.runIngest : runIngestTree
+    ingest(db, rows, { mode: opts.mode ?? 'incremental' })
   }
 }
 

@@ -388,9 +388,16 @@ export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, status
   }
   const query = ftsQuery(text)
   if (query) {
-    const rows = db.prepare(`SELECT c.id, rank FROM cards_fts f JOIN cards c ON c.id=f.card_id
+    const rows = db.prepare(`SELECT c.id, rank, f.tokens FROM cards_fts f JOIN cards c ON c.id=f.card_id
       WHERE cards_fts MATCH ? AND ${where} ORDER BY rank LIMIT 64`).all(query, ...args)
-    for (const row of rows) candidate(row).fts = row.rank / rows[0].rank
+    // A single common word can be the best result of a sparse query. Scale
+    // relative BM25 by query coverage so that it cannot receive a perfect 1.
+    const terms = unique(tok(text)).filter(term => term.length <= 128).slice(0, 32)
+    for (const row of rows) {
+      const words = new Set(row.tokens.split(' '))
+      const coverage = terms.filter(t => words.has(t)).length / terms.length
+      candidate(row).fts = row.rank / rows[0].rank * coverage
+    }
   }
   return [...matches.values()]
 }
