@@ -68,14 +68,54 @@ function parseJsonObjectLine(lineBuf, isFirstLine) {
   return { blank: false, valid: false, value: null }
 }
 
-function mapSpeaker(raw) {
+const INPUT_PATH_KEYS = Object.freeze(['path', 'file_path', 'filePath', 'Path', 'TargetFile'])
+
+function mapSpeaker(raw, descKind = 'stream') {
   const rawWho = typeof raw?.who === 'string' ? raw.who.trim() : ''
   const rawRole = typeof raw?.role === 'string' ? raw.role.trim() : ''
   const who = (rawWho || rawRole).toLowerCase()
   if (who === 'user' || who === 'he') return 'user'
   if (who === 'assistant' || who === 'me') return 'assistant'
   if (who === 'tool' || who === 'act') return 'tool'
+  if (!who) {
+    const rawKind = typeof raw?.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
+    const rawType = typeof raw?.type === 'string' ? raw.type.trim().toLowerCase() : ''
+    if (descKind === 'tools' || rawKind === 'tool' || rawType === 'tool/call' || rawType === 'tool/result') {
+      return 'tool'
+    }
+  }
   return 'meta'
+}
+
+function derivePathsFromRecord(record) {
+  const seen = new Set()
+  const addPath = (candidate) => {
+    if (typeof candidate !== 'string') return
+    const trimmed = candidate.trim()
+    if (trimmed) seen.add(trimmed)
+  }
+
+  if (Array.isArray(record.files)) {
+    for (const entry of record.files) {
+      if (typeof entry === 'string') {
+        addPath(entry)
+      } else if (entry && typeof entry === 'object') {
+        addPath(entry.path)
+      }
+    }
+  }
+
+  if (record.input && typeof record.input === 'object' && !Array.isArray(record.input)) {
+    for (const key of INPUT_PATH_KEYS) {
+      addPath(record.input[key])
+    }
+  }
+
+  if (typeof record.path === 'string') {
+    addPath(record.path)
+  }
+
+  return seen.size > 0 ? [...seen] : undefined
 }
 
 function mapKind(sourceDesc, raw) {
@@ -266,14 +306,14 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
     if (hasCursor && prevOffset > 0) {
       if (stat.size < prevOffset) {
         reset = true
+      } else if (typeof cursor.fileIdentity === 'string' && cursor.fileIdentity && cursor.fileIdentity !== fileIdentity) {
+        reset = true
       } else if (prevPrefix) {
         const checkLen = Math.min(prevOffset, PREFIX_BYTES)
         const actualPrefix = hashPrefix(fd, checkLen)
         if (actualPrefix !== prevPrefix) {
           reset = true
         }
-      } else if (typeof cursor.fileIdentity === 'string' && cursor.fileIdentity && cursor.fileIdentity !== fileIdentity) {
-        reset = true
       }
     }
 
@@ -369,13 +409,23 @@ export function normalizeRecord(sourceDesc, line, raw) {
   const rawWorkspace = typeof record.workspace === 'string' ? record.workspace.trim() : ''
   const fallbackDescWorkspace = typeof descWorkspace === 'string' ? descWorkspace.trim() : ''
   const rawWs = typeof record.ws === 'string' ? record.ws.trim() : ''
-  const ws = workspaceInfo(rawWorkspace || fallbackDescWorkspace || rawWs)
+  const rawWsName = typeof record.wsName === 'string' ? record.wsName.trim() : ''
+  const ws = workspaceInfo(rawWorkspace || fallbackDescWorkspace || rawWs || rawWsName)
+  const wsName =
+    !rawWorkspace && !fallbackDescWorkspace && !ws.wsHash && rawWsName
+      ? workspaceInfo(rawWsName).wsName
+      : ws.wsName
   const sid = String(record.sid ?? record.sessionId ?? record.session_id ?? '')
-  const turnKey = String(record.turnKey ?? record.turn_key ?? record.turn ?? '')
-  const who = mapSpeaker(record)
+  const turnKey = String(record.turnKey ?? record.turn_key ?? record.turnID ?? record.turnId ?? record.turn ?? '')
+  const who = mapSpeaker(record, descKind)
   const kind = mapKind(desc, record)
   const ts = normalizeTimestamp(record.ts)
   const text = String(record.text ?? record.summary ?? record.error ?? record.command ?? '')
+  const command =
+    record.command ??
+    record.testCommand ??
+    (typeof record.input?.command === 'string' ? record.input.command : undefined)
+  const paths = Array.isArray(record.paths) ? record.paths : derivePathsFromRecord(record)
 
   const meta = {}
   const metaPairs = [
@@ -383,11 +433,21 @@ export function normalizeRecord(sourceDesc, line, raw) {
     ['id', record.id],
     ['tool', record.tool],
     ['phase', record.phase],
-    ['callId', record.callId ?? record.call_id],
-    ['command', record.command],
-    ['paths', Array.isArray(record.paths) ? record.paths : undefined],
+    ['status', record.status],
+    ['callId', record.callId ?? record.callID ?? record.call_id],
+    ['command', command],
+    ['input', record.input],
+    ['paths', paths],
+    ['files', Array.isArray(record.files) ? record.files : undefined],
+    ['evidence', record.evidence],
     ['exitCode', record.exitCode ?? record.exit_code],
     ['error', record.error],
+    ['testPath', record.testPath],
+    ['testCommand', record.testCommand],
+    ['eventKey', record.eventKey],
+    ['messageID', record.messageID ?? record.messageId],
+    ['sourceIDs', Array.isArray(record.sourceIDs) ? record.sourceIDs : undefined],
+    ['coverage', record.coverage],
     ['completion', record.completion],
     ['ordinal', record.ordinal],
     ['pinned', record.pinned],
@@ -405,7 +465,7 @@ export function normalizeRecord(sourceDesc, line, raw) {
     source,
     workspace: ws.workspace,
     wsHash: ws.wsHash,
-    wsName: ws.wsName,
+    wsName,
     sid,
     turnKey,
     who,

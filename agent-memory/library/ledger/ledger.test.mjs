@@ -1,13 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { loadConfig, resolvePaths, workspaceInfo } from '../config.mjs'
 import { discoverSources, loadRegistry, registerAgent } from './sources.mjs'
 import { normalizeRecord, parseRef, readByRef, readIncremental, refOf } from './reader.mjs'
 import { appendCardEvent, readCardEvents } from './cards-log.mjs'
+import { pause, withOwnerLock } from './lock.mjs'
 
 function makeTempDir(t, prefix = 'mem-lib-task1-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -64,8 +67,13 @@ test('config.loadConfig enforces env > config.json > defaults and safe fallbacks
     maxSlipsPerTurn: 2,
     maxSlipBytes: 320,
     dedupeWindowMs: 60000,
+    hookBusyTimeoutMs: 0,
+    writeBusyTimeoutMs: 1500,
     busyTimeoutMs: 1500,
+    stopSyncBudgetMs: 120,
+    stopSyncMaxRows: 200,
     syncBatchLimit: 200,
+    stopSyncMaxBytes: 262144,
   })
 
   // config.json values
@@ -690,8 +698,12 @@ test('cards-log.appendCardEvent and readCardEvents are strictly append-only with
   })
   assert.equal(e1.line, 1)
   assert.equal(e1.ref, 'library:cards:1')
+  assert.equal(e1.deduplicated, false)
+  assert.equal(typeof e1.record.eventId, 'string')
+  assert.ok(e1.record.eventId.length > 0)
   assert.deepEqual(e1.record, {
     v: 1,
+    eventId: e1.record.eventId,
     op: 'create',
     cardId: 'C-aaaa1111',
     ts: 1001,
@@ -792,4 +804,639 @@ test('cards-log.appendCardEvent and readCardEvents are strictly append-only with
       { line: 2, ref: 'library:cards:2', op: 'append_evidence' },
     ],
   )
+})
+
+// ============================================================================
+// 5. Task 1-Fix P0 Hardening Tests
+// ============================================================================
+
+test('cards-log multi-process concurrency (6 processes x 60 cards = 360 writes) produces 0 misreferences', async (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-conc-')
+  const repoRoot = path.join(tmp, 'repo')
+  const { cardsLogPath } = resolvePaths({ repoRoot, env: {} })
+  const cardsLogModuleUrl = pathToFileURL(path.resolve(import.meta.dirname, './cards-log.mjs')).href
+
+  const workerCode = `
+    import { appendCardEvent } from ${JSON.stringify(cardsLogModuleUrl)}
+    const cardsLogPath = process.argv[1]
+    const procIdx = Number(process.argv[2])
+    const count = Number(process.argv[3])
+    const results = []
+    for (let i = 0; i < count; i++) {
+      const cardId = \`C-p\${procIdx}-\${i}\`
+      const out = appendCardEvent(cardsLogPath, {
+        op: 'create',
+        cardId,
+        ts: 1700000000000 + procIdx * 1000 + i,
+        payload: { proc: procIdx, seq: i },
+      }, { lockTimeoutMs: 15000 })
+      results.push({
+        line: out.line,
+        ref: out.ref,
+        cardId,
+        eventId: out.record.eventId,
+        deduplicated: out.deduplicated,
+      })
+    }
+    process.stdout.write(JSON.stringify(results))
+  `
+
+  const procCount = 6
+  const cardsPerProc = 60
+  const totalExpected = procCount * cardsPerProc
+
+  const runWorker = (procIdx) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', workerCode, cardsLogPath, String(procIdx), String(cardsPerProc)],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (chunk) => {
+        stdout += chunk.toString('utf8')
+      })
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8')
+      })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(`Worker ${procIdx} exited with code ${code}: ${stderr}`))
+          return
+        }
+        try {
+          resolve(JSON.parse(stdout))
+        } catch (err) {
+          reject(new Error(`Worker ${procIdx} produced invalid JSON: ${err.message}; stdout=${stdout}; stderr=${stderr}`))
+        }
+      })
+    })
+
+  const batches = await Promise.all(Array.from({ length: procCount }, (_, procIdx) => runWorker(procIdx)))
+  const allResults = batches.flat()
+  assert.equal(allResults.length, totalExpected)
+
+  const onDisk = readCardEvents(cardsLogPath)
+  assert.equal(onDisk.length, totalExpected, `expected ${totalExpected} lines on disk, got ${onDisk.length}`)
+
+  const returnedLines = allResults.map((r) => r.line)
+  const uniqueLines = new Set(returnedLines)
+  const expectedLineSet = Array.from({ length: totalExpected }, (_, idx) => idx + 1)
+  assert.equal(uniqueLines.size, totalExpected, `expected ${totalExpected} unique lines, got ${uniqueLines.size}`)
+  assert.deepEqual([...uniqueLines].sort((a, b) => a - b), expectedLineSet)
+
+  const diskByLine = new Map(onDisk.map((row) => [row.line, row]))
+  let misreferences = 0
+  for (const r of allResults) {
+    assert.equal(r.deduplicated, false)
+    assert.equal(typeof r.eventId, 'string')
+    assert.ok(r.eventId.length > 0)
+    const actual = diskByLine.get(r.line)
+    if (
+      !actual ||
+      actual.ref !== r.ref ||
+      actual.event.cardId !== r.cardId ||
+      actual.event.eventId !== r.eventId
+    ) {
+      misreferences += 1
+    }
+  }
+  assert.equal(misreferences, 0, `Detected ${misreferences}/${totalExpected} concurrent misreferences`)
+
+  // Spot-check readByRef across the full range (first, every 30th, and last)
+  for (let i = 0; i < allResults.length; i += 30) {
+    const r = allResults[i]
+    const resolved = readByRef(r.ref, { repoRoot, env: {} })
+    assert.equal(resolved?.raw.cardId, r.cardId)
+    assert.equal(resolved?.raw.eventId, r.eventId)
+  }
+  const last = allResults[allResults.length - 1]
+  const resolvedLast = readByRef(last.ref, { repoRoot, env: {} })
+  assert.equal(resolvedLast?.raw.cardId, last.cardId)
+  assert.equal(resolvedLast?.raw.eventId, last.eventId)
+
+  // No stale lock artifacts left behind
+  const libDir = path.dirname(cardsLogPath)
+  assert.equal(fs.existsSync(path.join(libDir, '.cards-log.lock')), false)
+  assert.equal(fs.existsSync(path.join(libDir, '.cards-log.lock.waiting')), false)
+  assert.equal(fs.existsSync(path.join(libDir, '.cards-log.lock.reclaim')), false)
+})
+
+test('cards-log retry idempotency (eventId & dedupeKey) and feedback_snapshot op', (t) => {
+  const tmp = makeTempDir(t)
+  const cardsLogPath = path.join(tmp, 'library', 'cards.jsonl')
+
+  const first = appendCardEvent(cardsLogPath, {
+    eventId: 'evt-idempotent-1',
+    op: 'create',
+    cardId: 'C-idem-1',
+    ts: 2001,
+    payload: { title: 'Idempotent Card' },
+  })
+  assert.equal(first.line, 1)
+  assert.equal(first.ref, 'library:cards:1')
+  assert.equal(first.deduplicated, false)
+  assert.equal(first.record.eventId, 'evt-idempotent-1')
+
+  // Retry with identical eventId must NOT append a second line
+  const retryByEventId = appendCardEvent(cardsLogPath, {
+    eventId: 'evt-idempotent-1',
+    op: 'create',
+    cardId: 'C-idem-1',
+    ts: 2002,
+    payload: { title: 'Idempotent Card Retry' },
+  })
+  assert.equal(retryByEventId.line, 1)
+  assert.equal(retryByEventId.ref, 'library:cards:1')
+  assert.equal(retryByEventId.deduplicated, true)
+  assert.equal(retryByEventId.record.eventId, 'evt-idempotent-1')
+  assert.equal(retryByEventId.record.payload.title, 'Idempotent Card')
+  assert.equal(readCardEvents(cardsLogPath).length, 1)
+
+  // Append with dedupeKey
+  const byDedupeFirst = appendCardEvent(cardsLogPath, {
+    dedupeKey: 'dk:C-idem-1:evidence:1',
+    op: 'append_evidence',
+    cardId: 'C-idem-1',
+    ts: 2003,
+    payload: { evidenceRefs: ['codex:1'] },
+  })
+  assert.equal(byDedupeFirst.line, 2)
+  assert.equal(byDedupeFirst.ref, 'library:cards:2')
+  assert.equal(byDedupeFirst.deduplicated, false)
+  assert.equal(byDedupeFirst.record.dedupeKey, 'dk:C-idem-1:evidence:1')
+  assert.equal(typeof byDedupeFirst.record.eventId, 'string')
+  assert.ok(byDedupeFirst.record.eventId.length > 0)
+
+  // Retry with identical dedupeKey (even with a different eventId) deduplicates
+  const byDedupeRetry = appendCardEvent(cardsLogPath, {
+    eventId: 'evt-different-id',
+    dedupeKey: 'dk:C-idem-1:evidence:1',
+    op: 'append_evidence',
+    cardId: 'C-idem-1',
+    ts: 2004,
+    payload: { evidenceRefs: ['codex:1'] },
+  })
+  assert.equal(byDedupeRetry.line, 2)
+  assert.equal(byDedupeRetry.ref, 'library:cards:2')
+  assert.equal(byDedupeRetry.deduplicated, true)
+  assert.equal(byDedupeRetry.record.eventId, byDedupeFirst.record.eventId)
+  assert.equal(readCardEvents(cardsLogPath).length, 2)
+
+  // feedback_snapshot op is valid and round-trips cleanly
+  const fb = appendCardEvent(cardsLogPath, {
+    op: 'feedback_snapshot',
+    cardId: 'C-idem-1',
+    ts: 2005,
+    payload: { helpful: 4, harmful: 0, neutral: 1 },
+  })
+  assert.equal(fb.line, 3)
+  assert.equal(fb.ref, 'library:cards:3')
+  assert.equal(fb.deduplicated, false)
+  assert.equal(fb.record.op, 'feedback_snapshot')
+
+  const replayed = readCardEvents(cardsLogPath)
+  assert.equal(replayed.length, 3)
+  assert.equal(replayed[2].line, 3)
+  assert.equal(replayed[2].ref, 'library:cards:3')
+  assert.equal(replayed[2].event.op, 'feedback_snapshot')
+  assert.deepEqual(replayed[2].event.payload, { helpful: 4, harmful: 0, neutral: 1 })
+
+  // Invalid non-empty string checks for optional eventId / dedupeKey
+  assert.throws(() =>
+    appendCardEvent(cardsLogPath, { eventId: '   ', op: 'create', cardId: 'C-bad', payload: {} }),
+  )
+  assert.throws(() =>
+    appendCardEvent(cardsLogPath, { dedupeKey: '', op: 'create', cardId: 'C-bad', payload: {} }),
+  )
+})
+
+test('reader.readIncremental resets when file is replaced by a new file sharing the exact same first 4 KiB prefix', (t) => {
+  const tmp = makeTempDir(t)
+  const streamPath = path.join(tmp, 'stream.jsonl')
+  const replacementPath = path.join(tmp, 'stream.replacement.jsonl')
+
+  const sharedPrefixRows = []
+  for (let i = 0; i < 45; i++) {
+    sharedPrefixRows.push({
+      who: 'user',
+      text: `shared-prefix-row-${String(i).padStart(2, '0')}-${'a'.repeat(90)}`,
+      ts: 1000 + i,
+    })
+  }
+  const sharedPrefixText = sharedPrefixRows.map((r) => JSON.stringify(r)).join('\n') + '\n'
+  assert.ok(Buffer.byteLength(sharedPrefixText, 'utf8') > 5120, 'precondition: shared prefix exceeds 5 KiB')
+
+  const oldTail =
+    JSON.stringify({ who: 'assistant', text: 'old-tail-1', ts: 2001 }) + '\n' +
+    JSON.stringify({ who: 'assistant', text: 'old-tail-2', ts: 2002 }) + '\n'
+  fs.writeFileSync(streamPath, sharedPrefixText + oldTail, 'utf8')
+
+  const cursor = readIncremental(streamPath)
+  assert.equal(cursor.missing, false)
+  assert.equal(cursor.reset, false)
+  assert.ok(cursor.byteOffset > 4096)
+  assert.ok(cursor.fileIdentity.length > 0)
+  assert.equal(cursor.rows.length, 47)
+
+  const newTail =
+    JSON.stringify({ who: 'assistant', text: 'new-tail-1', ts: 3001 }) + '\n' +
+    JSON.stringify({ who: 'assistant', text: 'new-tail-2', ts: 3002 }) + '\n' +
+    JSON.stringify({ who: 'assistant', text: 'new-tail-3', ts: 3003 }) + '\n'
+  fs.writeFileSync(replacementPath, sharedPrefixText + newTail, 'utf8')
+
+  // Replace original file atomically via rename (changes inode / fileIdentity while keeping identical >4 KiB prefix)
+  fs.renameSync(replacementPath, streamPath)
+
+  const statAfter = fs.statSync(streamPath)
+  const newIdentity = `${statAfter.dev}:${statAfter.ino}:${Math.trunc(statAfter.birthtimeMs || 0)}`
+  assert.notEqual(newIdentity, cursor.fileIdentity, 'precondition: replaced file must have a new fileIdentity')
+
+  const afterReplace = readIncremental(streamPath, cursor)
+  assert.equal(afterReplace.missing, false)
+  assert.equal(afterReplace.reset, true, 'must detect replacement via fileIdentity even when first 4 KiB prefix matches')
+  assert.equal(afterReplace.fileIdentity, newIdentity)
+  assert.equal(afterReplace.rows.length, 48)
+  assert.equal(afterReplace.rows[0].line, 1)
+  assert.equal(afterReplace.rows[45].raw.text, 'new-tail-1')
+  assert.equal(afterReplace.rows[46].raw.text, 'new-tail-2')
+  assert.equal(afterReplace.rows[47].raw.text, 'new-tail-3')
+})
+
+test('reader.normalizeRecord preserves full six-harness real-format fields', () => {
+  // 1. Codex tools.jsonl (no `who`, uses `turnID`, `callID`, `input`)
+  const codexTool = normalizeRecord(
+    { source: 'codex', kind: 'tools', workspace: '' },
+    12,
+    {
+      type: 'tool/result',
+      phase: 'completed',
+      ts: 1735600001000,
+      sid: 'codex-s1',
+      turnID: 'turn-codex-1',
+      ws: 'E:\\记忆',
+      callID: 'call_codex_99',
+      tool: 'Bash',
+      input: {
+        command: 'node --test agent-memory/library/ledger/ledger.test.mjs',
+        file_path: 'agent-memory/library/config.mjs',
+      },
+      text: 'ok',
+      source: { type: 'codex.hook', hook: 'PostToolUse' },
+    },
+  )
+  assert.equal(codexTool.ref, 'codex:tools:12')
+  assert.equal(codexTool.who, 'tool')
+  assert.equal(codexTool.kind, 'tool')
+  assert.equal(codexTool.turnKey, 'turn-codex-1')
+  assert.equal(codexTool.wsName, '记忆')
+  assert.equal(codexTool.meta.callId, 'call_codex_99')
+  assert.deepEqual(codexTool.meta.input, {
+    command: 'node --test agent-memory/library/ledger/ledger.test.mjs',
+    file_path: 'agent-memory/library/config.mjs',
+  })
+  assert.equal(codexTool.meta.command, 'node --test agent-memory/library/ledger/ledger.test.mjs')
+  assert.deepEqual(codexTool.meta.paths, ['agent-memory/library/config.mjs'])
+
+  // 2. ZCode stream.jsonl (`status`, `evidence`, `callId`, `eventKey`)
+  const zcodeTool = normalizeRecord(
+    { source: 'zcode', kind: 'stream', workspace: '' },
+    23,
+    {
+      id: 'zc-23',
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735600002000,
+      sid: 'zc-s1',
+      turn: 'turn-zc-2',
+      workspace: 'E:\\记忆',
+      ws: 'hash-zc',
+      wsName: '记忆',
+      tool: 'Bash',
+      callId: 'call-zc-1',
+      status: 'completed',
+      eventKey: 'tool:zc-s1:call-zc-1:result',
+      evidence: { sha256: 'deadbeef', bytes: 128 },
+      text: 'ok',
+    },
+  )
+  assert.equal(zcodeTool.who, 'tool')
+  assert.equal(zcodeTool.kind, 'tool')
+  assert.equal(zcodeTool.turnKey, 'turn-zc-2')
+  assert.equal(zcodeTool.wsName, '记忆')
+  assert.equal(zcodeTool.meta.callId, 'call-zc-1')
+  assert.equal(zcodeTool.meta.status, 'completed')
+  assert.equal(zcodeTool.meta.eventKey, 'tool:zc-s1:call-zc-1:result')
+  assert.deepEqual(zcodeTool.meta.evidence, { sha256: 'deadbeef', bytes: 128 })
+
+  // 3. Antigravity stream.jsonl (`status`, `files`, `evidence`, `callId`, `eventKey`)
+  const agTool = normalizeRecord(
+    { source: 'antigravity', kind: 'stream', workspace: '' },
+    34,
+    {
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735600003000,
+      sid: 'ag-s1',
+      turn: 'step:4',
+      workspace: 'E:\\记忆',
+      ws: 'hash-ag',
+      wsName: '记忆',
+      tool: 'edit_file',
+      callId: 'call-ag-7',
+      status: 'completed',
+      eventKey: 'tool:ag-s1:call-ag-7:result',
+      files: [
+        { path: 'e:\\记忆\\agent-memory\\library\\config.mjs', after: { sha256: '222' } },
+      ],
+      evidence: { sha256: 'cafebabe', bytes: 64 },
+      text: 'snapshot verified',
+    },
+  )
+  assert.equal(agTool.who, 'tool')
+  assert.equal(agTool.kind, 'tool')
+  assert.equal(agTool.turnKey, 'step:4')
+  assert.equal(agTool.wsName, '记忆')
+  assert.equal(agTool.meta.callId, 'call-ag-7')
+  assert.equal(agTool.meta.status, 'completed')
+  assert.deepEqual(agTool.meta.files, [
+    { path: 'e:\\记忆\\agent-memory\\library\\config.mjs', after: { sha256: '222' } },
+  ])
+  assert.deepEqual(agTool.meta.paths, ['e:\\记忆\\agent-memory\\library\\config.mjs'])
+  assert.deepEqual(agTool.meta.evidence, { sha256: 'cafebabe', bytes: 64 })
+  assert.equal(agTool.meta.eventKey, 'tool:ag-s1:call-ag-7:result')
+
+  // 4. OpenCode tools.jsonl & stream.jsonl (`turnID`, `callID`, `messageID`, `testPath`, `testCommand`, `sourceIDs`, `coverage`, `completion`)
+  const ocTool = normalizeRecord(
+    { source: 'opencode', kind: 'tools', workspace: '' },
+    45,
+    {
+      ts: 1735600004000,
+      sid: 'oc-s1',
+      turnID: 'turn-oc-3',
+      callID: 'call-oc-88',
+      messageID: 'msg-oc-9',
+      ws: '记忆',
+      tool: 'bash',
+      status: 'passed',
+      testPath: 'tools/tests/memory.test.mjs',
+      testCommand: 'node --test tools/tests/memory.test.mjs',
+      sourceIDs: ['src-1', 'src-2'],
+      coverage: 'full',
+      completion: 'completed',
+      text: 'passed',
+    },
+  )
+  assert.equal(ocTool.who, 'tool')
+  assert.equal(ocTool.kind, 'tool')
+  assert.equal(ocTool.turnKey, 'turn-oc-3')
+  assert.equal(ocTool.wsName, '记忆')
+  assert.equal(ocTool.meta.callId, 'call-oc-88')
+  assert.equal(ocTool.meta.messageID, 'msg-oc-9')
+  assert.equal(ocTool.meta.status, 'passed')
+  assert.equal(ocTool.meta.testPath, 'tools/tests/memory.test.mjs')
+  assert.equal(ocTool.meta.testCommand, 'node --test tools/tests/memory.test.mjs')
+  assert.equal(ocTool.meta.command, 'node --test tools/tests/memory.test.mjs')
+  assert.deepEqual(ocTool.meta.sourceIDs, ['src-1', 'src-2'])
+  assert.equal(ocTool.meta.coverage, 'full')
+  assert.equal(ocTool.meta.completion, 'completed')
+
+  // OpenCode stream.jsonl tool/call without explicit who also maps to 'tool'
+  const ocStreamTool = normalizeRecord(
+    { source: 'opencode', kind: 'stream', workspace: '' },
+    46,
+    {
+      kind: 'tool',
+      type: 'tool/call',
+      ts: 1735600004500,
+      sid: 'oc-s1',
+      turnId: 'turn-oc-4',
+      ws: '记忆',
+      tool: 'read',
+      input: { Path: 'README.md' },
+    },
+  )
+  assert.equal(ocStreamTool.who, 'tool')
+  assert.equal(ocStreamTool.kind, 'tool')
+  assert.equal(ocStreamTool.turnKey, 'turn-oc-4')
+  assert.deepEqual(ocStreamTool.meta.paths, ['README.md'])
+
+  // 5. DSH stream.jsonl (`status`, `exitCode`, `files`)
+  const dshTool = normalizeRecord(
+    { source: 'dsh', kind: 'stream', workspace: 'proj-alpha' },
+    56,
+    {
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735600005000,
+      sid: 'dsh-s1',
+      turnID: 'turn-dsh-5',
+      status: 'failed',
+      exitCode: 1,
+      files: [{ path: 'src/main.mjs' }],
+      error: 'TypeError: boom',
+    },
+  )
+  assert.equal(dshTool.ref, 'dsh:proj-alpha:56')
+  assert.equal(dshTool.who, 'tool')
+  assert.equal(dshTool.kind, 'tool')
+  assert.equal(dshTool.turnKey, 'turn-dsh-5')
+  assert.equal(dshTool.wsName, 'proj-alpha')
+  assert.equal(dshTool.meta.status, 'failed')
+  assert.equal(dshTool.meta.exitCode, 1)
+  assert.deepEqual(dshTool.meta.files, [{ path: 'src/main.mjs' }])
+  assert.deepEqual(dshTool.meta.paths, ['src/main.mjs'])
+
+  // 6. WorkBuddy stream.jsonl (short `ws` slug + `status` + `evidence` + `input.TargetFile`)
+  const wbTool = normalizeRecord(
+    { source: 'workbuddy', kind: 'stream', workspace: '' },
+    67,
+    {
+      id: 'wb-67',
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735600006000,
+      sid: 'wb-s1',
+      turn: 'turn-wb-6',
+      ws: '记忆',
+      tool: 'Write',
+      status: 'completed',
+      eventKey: 'wb:evt:67',
+      evidence: { sha256: '01234567', bytes: 42 },
+      input: { TargetFile: 'notes/plan.md' },
+      coverage: 'sample',
+      text: 'wrote plan',
+    },
+  )
+  assert.equal(wbTool.who, 'tool')
+  assert.equal(wbTool.kind, 'tool')
+  assert.equal(wbTool.turnKey, 'turn-wb-6')
+  assert.equal(wbTool.wsName, '记忆')
+  assert.equal(wbTool.wsHash, '')
+  assert.equal(wbTool.meta.status, 'completed')
+  assert.deepEqual(wbTool.meta.evidence, { sha256: '01234567', bytes: 42 })
+  assert.deepEqual(wbTool.meta.input, { TargetFile: 'notes/plan.md' })
+  assert.deepEqual(wbTool.meta.paths, ['notes/plan.md'])
+  assert.equal(wbTool.meta.coverage, 'sample')
+})
+
+test('config.loadConfig supports dual busyTimeout and global stop-sync budget settings with env > config.json > defaults', (t) => {
+  const tmp = makeTempDir(t)
+  const repoRoot = path.join(tmp, 'repo')
+  const { configPath } = resolvePaths({ repoRoot, env: {} })
+
+  // Defaults
+  const def = loadConfig({ repoRoot, env: {} })
+  assert.equal(def.hookBusyTimeoutMs, 0)
+  assert.equal(def.writeBusyTimeoutMs, 1500)
+  assert.equal(def.busyTimeoutMs, 1500)
+  assert.equal(def.stopSyncBudgetMs, 120)
+  assert.equal(def.stopSyncMaxRows, 200)
+  assert.equal(def.syncBatchLimit, 200)
+  assert.equal(def.stopSyncMaxBytes, 262144)
+
+  // Legacy config.json keys (`busyTimeoutMs`, `syncBatchLimit`) map into new fields and aliases
+  fs.mkdirSync(path.dirname(configPath), { recursive: true })
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      busyTimeoutMs: 2200,
+      syncBatchLimit: 350,
+    }),
+    'utf8',
+  )
+  const fromLegacyFile = loadConfig({ repoRoot, env: {} })
+  assert.equal(fromLegacyFile.writeBusyTimeoutMs, 2200)
+  assert.equal(fromLegacyFile.busyTimeoutMs, 2200)
+  assert.equal(fromLegacyFile.stopSyncMaxRows, 350)
+  assert.equal(fromLegacyFile.syncBatchLimit, 350)
+
+  // Explicit new config.json keys override legacy aliases
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      hookBusyTimeoutMs: 40,
+      writeBusyTimeoutMs: 3000,
+      busyTimeoutMs: 9999,
+      stopSyncBudgetMs: 250,
+      stopSyncMaxRows: 400,
+      syncBatchLimit: 888,
+      stopSyncMaxBytes: 524288,
+    }),
+    'utf8',
+  )
+  const fromFile = loadConfig({ repoRoot, env: {} })
+  assert.equal(fromFile.hookBusyTimeoutMs, 40)
+  assert.equal(fromFile.writeBusyTimeoutMs, 3000)
+  assert.equal(fromFile.busyTimeoutMs, 3000)
+  assert.equal(fromFile.stopSyncBudgetMs, 250)
+  assert.equal(fromFile.stopSyncMaxRows, 400)
+  assert.equal(fromFile.syncBatchLimit, 400)
+  assert.equal(fromFile.stopSyncMaxBytes, 524288)
+
+  // Environment variables override config.json (including 0 for hookBusyTimeoutMs)
+  const fromEnv = loadConfig({
+    repoRoot,
+    env: {
+      AGENT_MEMORY_HOOK_BUSY_TIMEOUT_MS: '0',
+      AGENT_MEMORY_WRITE_BUSY_TIMEOUT_MS: '4500',
+      AGENT_MEMORY_STOP_SYNC_BUDGET_MS: '300',
+      AGENT_MEMORY_STOP_SYNC_MAX_ROWS: '500',
+      AGENT_MEMORY_STOP_SYNC_MAX_BYTES: '131072',
+    },
+  })
+  assert.equal(fromEnv.hookBusyTimeoutMs, 0)
+  assert.equal(fromEnv.writeBusyTimeoutMs, 4500)
+  assert.equal(fromEnv.busyTimeoutMs, 4500)
+  assert.equal(fromEnv.stopSyncBudgetMs, 300)
+  assert.equal(fromEnv.stopSyncMaxRows, 500)
+  assert.equal(fromEnv.syncBatchLimit, 500)
+  assert.equal(fromEnv.stopSyncMaxBytes, 131072)
+
+  // Invalid env values fall back safely to defaults (never leak file values)
+  const fromBadEnv = loadConfig({
+    repoRoot,
+    env: {
+      AGENT_MEMORY_HOOK_BUSY_TIMEOUT_MS: '-5',
+      AGENT_MEMORY_WRITE_BUSY_TIMEOUT_MS: '0',
+      AGENT_MEMORY_STOP_SYNC_BUDGET_MS: 'not-int',
+      AGENT_MEMORY_STOP_SYNC_MAX_ROWS: '1.5',
+      AGENT_MEMORY_STOP_SYNC_MAX_BYTES: '-1',
+    },
+  })
+  assert.equal(fromBadEnv.hookBusyTimeoutMs, 0)
+  assert.equal(fromBadEnv.writeBusyTimeoutMs, 1500)
+  assert.equal(fromBadEnv.busyTimeoutMs, 1500)
+  assert.equal(fromBadEnv.stopSyncBudgetMs, 120)
+  assert.equal(fromBadEnv.stopSyncMaxRows, 200)
+  assert.equal(fromBadEnv.syncBatchLimit, 200)
+  assert.equal(fromBadEnv.stopSyncMaxBytes, 262144)
+})
+
+test('lock.withOwnerLock reclaims dead-PID and stale-corrupt locks and throws ELOCKED when held by live owner', async (t) => {
+  assert.equal(typeof pause, 'function')
+  assert.equal(typeof withOwnerLock, 'function')
+
+  const tmp = makeTempDir(t)
+
+  // Obtain a guaranteed dead PID
+  let deadPid = 999999
+  try {
+    process.kill(deadPid, 0)
+    // If 999999 somehow exists, spawn a short-lived process and use its exited PID
+    deadPid = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+      child.on('error', reject)
+      child.on('close', () => resolve(child.pid))
+    })
+  } catch (err) {
+    if (err?.code !== 'ESRCH') {
+      deadPid = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+        child.on('error', reject)
+        child.on('close', () => resolve(child.pid))
+      })
+    }
+  }
+
+  // 1. Dead-PID lock is reclaimed immediately without waiting staleMs
+  const deadLockDir = path.join(tmp, '.dead-owner.lock')
+  fs.mkdirSync(deadLockDir, { recursive: true })
+  fs.writeFileSync(path.join(deadLockDir, 'owner.json'), JSON.stringify({ pid: deadPid, ts: Date.now() }), 'utf8')
+
+  const t0 = Date.now()
+  const reclaimedResult = withOwnerLock(tmp, '.dead-owner.lock', { timeoutMs: 2000, staleMs: 30000 }, () => 'reclaimed-dead')
+  assert.equal(reclaimedResult, 'reclaimed-dead')
+  assert.ok(Date.now() - t0 < 2000, 'dead-PID lock should be reclaimed promptly')
+  assert.equal(fs.existsSync(deadLockDir), false)
+
+  // 2. Corrupt owner.json older than staleMs is reclaimed cleanly
+  const staleLockDir = path.join(tmp, '.stale-corrupt.lock')
+  fs.mkdirSync(staleLockDir, { recursive: true })
+  fs.writeFileSync(path.join(staleLockDir, 'owner.json'), '{corrupt', 'utf8')
+  const pastDate = new Date(Date.now() - 5000)
+  fs.utimesSync(staleLockDir, pastDate, pastDate)
+
+  const staleResult = withOwnerLock(tmp, '.stale-corrupt.lock', { timeoutMs: 2000, staleMs: 50 }, () => 'reclaimed-stale')
+  assert.equal(staleResult, 'reclaimed-stale')
+  assert.equal(fs.existsSync(staleLockDir), false)
+
+  // 3. Live owner causes ELOCKED timeout without running callback
+  const busyLockDir = path.join(tmp, '.live-owner.lock')
+  fs.mkdirSync(busyLockDir, { recursive: true })
+  fs.writeFileSync(path.join(busyLockDir, 'owner.json'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8')
+  let ran = false
+  try {
+    assert.throws(
+      () => withOwnerLock(tmp, '.live-owner.lock', { timeoutMs: 40, intervalMs: 5, busyMessage: 'live lock busy' }, () => {
+        ran = true
+      }),
+      (err) => err instanceof Error && err.code === 'ELOCKED' && err.message === 'live lock busy',
+    )
+    assert.equal(ran, false)
+  } finally {
+    fs.rmSync(busyLockDir, { recursive: true, force: true })
+  }
 })

@@ -1,10 +1,13 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { withOwnerLock } from './lock.mjs'
 import { readIncremental, refOf } from './reader.mjs'
 
-const VALID_OPS = new Set(['create', 'append_evidence', 'supersede', 'status_change'])
+const VALID_OPS = new Set(['create', 'append_evidence', 'supersede', 'status_change', 'feedback_snapshot'])
 const COUNT_CHUNK_BYTES = 65536
+const CARDS_LOCK_NAME = '.cards-log.lock'
 
 function inspectExistingLines(filePath) {
   let fd
@@ -33,8 +36,11 @@ function inspectExistingLines(filePath) {
       return { lineCount: nlCount, needsLeadingNewline: false }
     }
     return { lineCount: nlCount + 1, needsLeadingNewline: true }
-  } catch {
-    return { lineCount: 0, needsLeadingNewline: false }
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      return { lineCount: 0, needsLeadingNewline: false }
+    }
+    throw error
   } finally {
     if (fd !== undefined) {
       try {
@@ -46,7 +52,20 @@ function inspectExistingLines(filePath) {
   }
 }
 
-export function appendCardEvent(cardsLogPath, event) {
+function findDuplicateCardEvent(cardsLogPath, explicitEventId, dedupeKey) {
+  const existing = readCardEvents(cardsLogPath)
+  for (const item of existing) {
+    if (explicitEventId && item.event.eventId === explicitEventId) {
+      return item
+    }
+    if (dedupeKey && item.event.dedupeKey === dedupeKey) {
+      return item
+    }
+  }
+  return null
+}
+
+export function appendCardEvent(cardsLogPath, event, opts = {}) {
   if (typeof cardsLogPath !== 'string' || !cardsLogPath.trim()) {
     throw new Error('cardsLogPath must be a non-empty string')
   }
@@ -63,27 +82,73 @@ export function appendCardEvent(cardsLogPath, event) {
     throw new Error('card event payload must be a plain object')
   }
 
+  let explicitEventId = ''
+  if (event.eventId !== undefined && event.eventId !== null) {
+    if (typeof event.eventId !== 'string' || !event.eventId.trim()) {
+      throw new Error('card event eventId must be a non-empty string')
+    }
+    explicitEventId = event.eventId.trim()
+  }
+
+  let dedupeKey = ''
+  if (event.dedupeKey !== undefined && event.dedupeKey !== null) {
+    if (typeof event.dedupeKey !== 'string' || !event.dedupeKey.trim()) {
+      throw new Error('card event dedupeKey must be a non-empty string')
+    }
+    dedupeKey = event.dedupeKey.trim()
+  }
+
+  const eventId = explicitEventId || crypto.randomUUID()
   const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : Date.now()
   const record = {
     v: 1,
+    eventId,
+    ...(dedupeKey ? { dedupeKey } : {}),
     op: event.op,
     cardId: event.cardId.trim(),
     ts,
     payload: event.payload,
   }
 
-  fs.mkdirSync(path.dirname(cardsLogPath), { recursive: true })
-  const { lineCount, needsLeadingNewline } = inspectExistingLines(cardsLogPath)
-  const line = lineCount + 1
-  const serialized = `${needsLeadingNewline ? '\n' : ''}${JSON.stringify(record)}\n`
+  const options = opts && typeof opts === 'object' ? opts : {}
+  const lockTimeoutMs = options.lockTimeoutMs ?? 5000
+  const dir = path.dirname(cardsLogPath)
+  fs.mkdirSync(dir, { recursive: true })
 
-  fs.appendFileSync(cardsLogPath, serialized, 'utf8')
+  return withOwnerLock(
+    dir,
+    CARDS_LOCK_NAME,
+    {
+      timeoutMs: lockTimeoutMs,
+      busyMessage: 'cards.jsonl write lock busy',
+    },
+    () => {
+      if (explicitEventId || dedupeKey) {
+        const duplicate = findDuplicateCardEvent(cardsLogPath, explicitEventId, dedupeKey)
+        if (duplicate) {
+          return {
+            line: duplicate.line,
+            ref: duplicate.ref,
+            record: duplicate.event,
+            deduplicated: true,
+          }
+        }
+      }
 
-  return {
-    line,
-    ref: refOf({ source: 'library', kind: 'cards', line }),
-    record,
-  }
+      const { lineCount, needsLeadingNewline } = inspectExistingLines(cardsLogPath)
+      const line = lineCount + 1
+      const serialized = `${needsLeadingNewline ? '\n' : ''}${JSON.stringify(record)}\n`
+
+      fs.appendFileSync(cardsLogPath, serialized, 'utf8')
+
+      return {
+        line,
+        ref: refOf({ source: 'library', kind: 'cards', line }),
+        record,
+        deduplicated: false,
+      }
+    },
+  )
 }
 
 export function readCardEvents(cardsLogPath) {

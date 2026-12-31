@@ -11,8 +11,13 @@ const DEFAULT_CONFIG = Object.freeze({
   maxSlipsPerTurn: 2,
   maxSlipBytes: 320,
   dedupeWindowMs: 60000,
+  hookBusyTimeoutMs: 0,
+  writeBusyTimeoutMs: 1500,
   busyTimeoutMs: 1500,
+  stopSyncBudgetMs: 120,
+  stopSyncMaxRows: 200,
   syncBatchLimit: 200,
+  stopSyncMaxBytes: 262144,
 })
 
 function trimString(value) {
@@ -25,6 +30,38 @@ function positiveInt(value, fallback) {
 
 function nonNegativeInt(value, fallback) {
   return Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
+function hasEnvValue(env, key) {
+  return (
+    env !== null &&
+    typeof env === 'object' &&
+    Object.prototype.hasOwnProperty.call(env, key) &&
+    env[key] !== undefined &&
+    env[key] !== null &&
+    String(env[key]).trim() !== ''
+  )
+}
+
+function parseStrictInt(raw) {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) ? raw : NaN
+  if (typeof raw !== 'string') return NaN
+  const trimmed = raw.trim()
+  if (!/^-?\d+$/.test(trimmed)) return NaN
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) ? parsed : NaN
+}
+
+function resolveIntSetting(env, envKey, fileCandidates, validator, fallback) {
+  if (hasEnvValue(env, envKey)) {
+    return validator(parseStrictInt(env[envKey]), fallback)
+  }
+  for (const candidate of fileCandidates) {
+    if (candidate !== undefined) {
+      return validator(candidate, fallback)
+    }
+  }
+  return fallback
 }
 
 function normalizeMode(value) {
@@ -98,14 +135,55 @@ export function loadConfig(opts = {}) {
     onnxModelDir = fileCfg.onnxModelDir.trim()
   }
 
+  const hookBusyTimeoutMs = resolveIntSetting(
+    env,
+    'AGENT_MEMORY_HOOK_BUSY_TIMEOUT_MS',
+    [fileCfg.hookBusyTimeoutMs],
+    nonNegativeInt,
+    DEFAULT_CONFIG.hookBusyTimeoutMs,
+  )
+  const writeBusyTimeoutMs = resolveIntSetting(
+    env,
+    'AGENT_MEMORY_WRITE_BUSY_TIMEOUT_MS',
+    [fileCfg.writeBusyTimeoutMs, fileCfg.busyTimeoutMs],
+    positiveInt,
+    DEFAULT_CONFIG.writeBusyTimeoutMs,
+  )
+  const stopSyncBudgetMs = resolveIntSetting(
+    env,
+    'AGENT_MEMORY_STOP_SYNC_BUDGET_MS',
+    [fileCfg.stopSyncBudgetMs],
+    positiveInt,
+    DEFAULT_CONFIG.stopSyncBudgetMs,
+  )
+  const stopSyncMaxRows = resolveIntSetting(
+    env,
+    'AGENT_MEMORY_STOP_SYNC_MAX_ROWS',
+    [fileCfg.stopSyncMaxRows, fileCfg.syncBatchLimit],
+    positiveInt,
+    DEFAULT_CONFIG.stopSyncMaxRows,
+  )
+  const stopSyncMaxBytes = resolveIntSetting(
+    env,
+    'AGENT_MEMORY_STOP_SYNC_MAX_BYTES',
+    [fileCfg.stopSyncMaxBytes],
+    positiveInt,
+    DEFAULT_CONFIG.stopSyncMaxBytes,
+  )
+
   return {
     mode,
     onnxModelDir,
     maxSlipsPerTurn: positiveInt(fileCfg.maxSlipsPerTurn, DEFAULT_CONFIG.maxSlipsPerTurn),
     maxSlipBytes: positiveInt(fileCfg.maxSlipBytes, DEFAULT_CONFIG.maxSlipBytes),
     dedupeWindowMs: nonNegativeInt(fileCfg.dedupeWindowMs, DEFAULT_CONFIG.dedupeWindowMs),
-    busyTimeoutMs: positiveInt(fileCfg.busyTimeoutMs, DEFAULT_CONFIG.busyTimeoutMs),
-    syncBatchLimit: positiveInt(fileCfg.syncBatchLimit, DEFAULT_CONFIG.syncBatchLimit),
+    hookBusyTimeoutMs,
+    writeBusyTimeoutMs,
+    busyTimeoutMs: writeBusyTimeoutMs,
+    stopSyncBudgetMs,
+    stopSyncMaxRows,
+    syncBatchLimit: stopSyncMaxRows,
+    stopSyncMaxBytes,
   }
 }
 
