@@ -2242,3 +2242,106 @@ test('cards-log achieves O(1) append scaling at 10,000 lines and recovers seamle
   assert.equal(resolved?.raw.cardId, 'C-after-cursor-delete')
   assert.equal(resolved?.raw.dedupeKey, 'dk:after-cursor-delete')
 })
+
+test('cards-log isolates cached records from payload/result mutations and matches JSON normalization across warm and cold reads', (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-closure-immut-')
+  const cardsLogPath = path.join(tmp, 'library', 'cards.jsonl')
+
+  const originalPayload = {
+    title: 'Original',
+    tags: ['a'],
+    dropped: undefined,
+    when: new Date('2026-01-02T03:04:05.000Z'),
+    custom: { toJSON: () => ({ normalized: true }) },
+  }
+
+  const first = appendCardEvent(cardsLogPath, {
+    eventId: 'evt-immut-1',
+    dedupeKey: 'dk:immut:1',
+    op: 'create',
+    cardId: 'C-immut-1',
+    ts: 7001,
+    payload: originalPayload,
+  })
+  assert.equal(first.line, 1)
+  assert.equal(first.deduplicated, false)
+
+  // Normalized JSON representation matches disk immediately on fresh append
+  const onDisk = readCardEvents(cardsLogPath)
+  assert.equal(onDisk.length, 1)
+  assert.deepEqual(first.record, onDisk[0].event)
+  assert.equal('dropped' in first.record.payload, false)
+  assert.equal(first.record.payload.when, '2026-01-02T03:04:05.000Z')
+  assert.deepEqual(first.record.payload.custom, { normalized: true })
+
+  // Mutate both the caller's original payload AND the returned record.payload
+  originalPayload.title = 'MUTATED_INPUT'
+  originalPayload.tags.push('evil-input')
+  first.record.payload.title = 'MUTATED_RESULT'
+  first.record.payload.tags.push('evil-result')
+
+  // Warm dedupe hit by eventId must return pristine committed JSON
+  const retryById = appendCardEvent(cardsLogPath, {
+    eventId: 'evt-immut-1',
+    op: 'create',
+    cardId: 'C-immut-1',
+    ts: 7002,
+    payload: { title: 'Retry by id' },
+  })
+  assert.equal(retryById.line, 1)
+  assert.equal(retryById.deduplicated, true)
+  assert.deepEqual(retryById.record, onDisk[0].event)
+  assert.equal(retryById.record.payload.title, 'Original')
+  assert.deepEqual(retryById.record.payload.tags, ['a'])
+
+  // Mutating the warm dedupe hit's returned object must not pollute subsequent warm hits
+  retryById.record.payload.title = 'MUTATED_WARM_HIT'
+  retryById.record.payload.tags.push('evil-warm')
+
+  const retryByDk = appendCardEvent(cardsLogPath, {
+    dedupeKey: 'dk:immut:1',
+    op: 'create',
+    cardId: 'C-immut-1',
+    ts: 7003,
+    payload: { title: 'Retry by dedupeKey' },
+  })
+  assert.equal(retryByDk.line, 1)
+  assert.equal(retryByDk.deduplicated, true)
+  assert.deepEqual(retryByDk.record, onDisk[0].event)
+  assert.equal(retryByDk.record.payload.title, 'Original')
+  assert.deepEqual(retryByDk.record.payload.tags, ['a'])
+
+  // Cold-scanned disk entries populated via scanKeysInRange are also mutation-isolated across warm hits
+  const seededPath = path.join(tmp, 'seeded', 'cards.jsonl')
+  writeJsonl(seededPath, [
+    {
+      v: 1,
+      eventId: 'evt-cold-1',
+      dedupeKey: 'dk:cold:1',
+      op: 'create',
+      cardId: 'C-cold-1',
+      ts: 8001,
+      payload: { title: 'Seeded', nested: { count: 1 } },
+    },
+  ])
+  const coldHit1 = appendCardEvent(seededPath, {
+    dedupeKey: 'dk:cold:1',
+    op: 'create',
+    cardId: 'C-cold-1',
+    ts: 8002,
+    payload: { title: 'Ignored' },
+  })
+  assert.equal(coldHit1.deduplicated, true)
+  coldHit1.record.payload.nested.count = 999
+
+  const coldHit2 = appendCardEvent(seededPath, {
+    eventId: 'evt-cold-1',
+    op: 'create',
+    cardId: 'C-cold-1',
+    ts: 8003,
+    payload: { title: 'Ignored again' },
+  })
+  assert.equal(coldHit2.deduplicated, true)
+  assert.equal(coldHit2.record.payload.nested.count, 1)
+  assert.deepEqual(coldHit2.record, readCardEvents(seededPath)[0].event)
+})

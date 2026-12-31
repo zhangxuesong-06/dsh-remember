@@ -8,16 +8,16 @@ import { readIncremental, refOf } from './reader.mjs'
 const VALID_OPS = new Set(['create', 'append_evidence', 'supersede', 'status_change', 'feedback_snapshot'])
 const COUNT_CHUNK_BYTES = 65536
 const PREFIX_BYTES = 4096
-const MAX_TAIL_HEAL_BYTES = 2 * 1024 * 1024
 const MAX_SCAN_LINE_BYTES = 2 * 1024 * 1024
+const MAX_TAIL_HEAL_BYTES = MAX_SCAN_LINE_BYTES - 1
 const MAX_INDEXED_FILES = 64
 const CURSOR_RENAME_RETRIES = 4
 const CARDS_LOCK_NAME = '.cards-log.lock'
 
 // In-process incremental key index: resolvedPathKey -> {
 //   fileIdentity, byteOffset, lineCount, prefixSha256,
-//   byEventId: Map<string, { line, ref, record }>,
-//   byDedupeKey: Map<string, { line, ref, record }>,
+//   byEventId: Map<string, { line, ref, recordJson }>,
+//   byDedupeKey: Map<string, { line, ref, recordJson }>,
 // }
 const keyIndexCache = new Map()
 
@@ -72,7 +72,7 @@ function parseCardEventBuffer(lineBuf, isFirstLine) {
       typeof parsed.cardId === 'string' &&
       parsed.cardId.trim() !== ''
     ) {
-      return parsed
+      return { record: parsed, recordJson: text }
     }
   } catch {
     // Malformed or truncated JSON line
@@ -205,11 +205,11 @@ function countNewlinesInRange(fd, startOffset, endOffset) {
   return { nlCount, lastNewlineEndOffset }
 }
 
-function indexRecordIntoMaps(byEventId, byDedupeKey, line, record) {
+function indexRecordIntoMaps(byEventId, byDedupeKey, line, record, recordJson) {
   const entry = {
     line,
     ref: refOf({ source: 'library', kind: 'cards', line }),
-    record,
+    recordJson,
   }
   if (typeof record.eventId === 'string' && record.eventId && !byEventId.has(record.eventId)) {
     byEventId.set(record.eventId, entry)
@@ -277,7 +277,7 @@ function scanKeysInRange(fd, startOffset, endOffset, startLineCount, byEventId, 
       if (!isOversized && lineBuf) {
         const parsed = parseCardEventBuffer(lineBuf, line === 1)
         if (parsed) {
-          indexRecordIntoMaps(byEventId, byDedupeKey, line, parsed)
+          indexRecordIntoMaps(byEventId, byDedupeKey, line, parsed.record, parsed.recordJson)
         }
       }
     }
@@ -339,6 +339,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
     ts,
     payload: event.payload,
   }
+  const recordJson = JSON.stringify(record)
 
   const options = opts && typeof opts === 'object' ? opts : {}
   const lockTimeoutMs = options.lockTimeoutMs ?? 5000
@@ -510,7 +511,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
                 return {
                   line: duplicate.line,
                   ref: duplicate.ref,
-                  record: duplicate.record,
+                  record: JSON.parse(duplicate.recordJson),
                   deduplicated: true,
                 }
               }
@@ -535,7 +536,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
 
       // 4. Append new record cleanly on its own '\n'-delimited line.
       const line = needsLeadingNewline ? nlCount + 2 : nlCount + 1
-      const serialized = `${needsLeadingNewline ? '\n' : ''}${JSON.stringify(record)}\n`
+      const serialized = `${needsLeadingNewline ? '\n' : ''}${recordJson}\n`
       const serializedBuf = Buffer.from(serialized, 'utf8')
 
       fs.appendFileSync(cardsLogPath, serializedBuf)
@@ -569,7 +570,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
       if (!existed || fileSize === 0) {
         const byEventId = new Map()
         const byDedupeKey = new Map()
-        indexRecordIntoMaps(byEventId, byDedupeKey, line, record)
+        indexRecordIntoMaps(byEventId, byDedupeKey, line, record, recordJson)
         setCachedIndex(cacheKey, {
           fileIdentity: newFileIdentity,
           byteOffset: newByteOffset,
@@ -585,7 +586,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
         if (!stillValid) {
           keyIndexCache.delete(cacheKey)
         } else if (existingCached.byteOffset === terminatedEnd) {
-          indexRecordIntoMaps(existingCached.byEventId, existingCached.byDedupeKey, line, record)
+          indexRecordIntoMaps(existingCached.byEventId, existingCached.byDedupeKey, line, record, recordJson)
           existingCached.byteOffset = newByteOffset
           existingCached.lineCount = line
           existingCached.prefixSha256 = newPrefixSha256
@@ -595,7 +596,7 @@ export function appendCardEvent(cardsLogPath, event, opts = {}) {
       return {
         line,
         ref: refOf({ source: 'library', kind: 'cards', line }),
-        record,
+        record: JSON.parse(recordJson),
         deduplicated: false,
       }
     },
