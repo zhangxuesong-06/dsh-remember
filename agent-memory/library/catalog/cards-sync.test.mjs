@@ -246,3 +246,98 @@ test('near-identical but negated instructions cannot merge into an opposing arch
   const second = archiveCard(db, box.cardsLogPath, { ...idea, summary: summary.replace('允许', '不允许') }, box.opts)
   assert.deepEqual(second.conflicts, [first.card.id])
 })
+
+test('review: non-string tool metadata cannot wedge the rest of a store', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  box.write('edge/stream.jsonl', [
+    { sid: 'a', who: 'tool', command: ['node', '--test'], exitCode: 1 },
+    { sid: 'b', who: 'tool', testPath: 1, exitCode: 0 },
+    { sid: 'd', who: 'user', kind: 'decision', text: '保留其余有效记录' },
+  ])
+  assert.equal(syncSources(db, box.opts).rowsAdded, 3)
+  assert.equal(syncSources(db, box.opts).rowsAdded, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM cards').get().n, 1)
+  assert.deepEqual(JSON.parse(db.prepare("SELECT meta_json FROM l0_chunks WHERE ref='edge:1'").get().meta_json).command, ['node', '--test'])
+})
+
+test('review: a long word never exhausts Stop on backtracking and the next batch loses no rows', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  box.write('long/stream.jsonl', Array.from({ length: 8 }, (_, ts) => ({ kind: 'decision', text: 'a'.repeat(7500), ts })))
+  const start = performance.now()
+  let count = syncSources(db, { ...box.opts, maxDurationMs: 120 }).rowsAdded
+  const elapsed = performance.now() - start
+  assert.ok(elapsed < 120, 'elapsed ' + elapsed + ' ms')
+  count += bootstrapLibrary(box.opts).rowsAdded
+  assert.equal(count, 8)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM cards').get().n, 8)
+})
+
+test('oversize Chinese line stays within each default Stop budget with exact tail search and complete text', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const text = '汉语'.repeat(320000) + '尾部校验'
+  box.write('edge/stream.jsonl', [{ kind: 'decision', text, sid: 'a' }, { text: 'next' }])
+  let indexed = 0
+  let max = 0
+  for (let i = 0; i < 12 && indexed < 2; i++) {
+    const before = performance.now()
+    const stats = syncSources(db, box.opts)
+    max = Math.max(max, performance.now() - before)
+    assert.ok(stats.bytesRead <= 262144)
+    indexed += stats.rowsAdded
+  }
+  assert.equal(indexed, 2)
+  assert.equal(db.prepare("SELECT text FROM l0_chunks WHERE ref='edge:1'").get().text, text)
+  assert.equal(db.prepare("SELECT ref FROM l0_fts WHERE l0_fts MATCH '尾部 校验'").get().ref, 'edge:1')
+  assert.ok(max < 120, 'slowest Stop ' + max + ' ms')
+})
+
+test('finite deadline includes ingest work even when a read batch fits in memory', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  box.write('heavy/stream.jsonl', Array.from({ length: 60 }, (_, ts) => ({ text: 'sample', ts })))
+  const start = performance.now()
+  const batch = syncSources(db, { ...box.opts, maxDurationMs: 42, runIngest(db, rows) {
+    // Deterministic work per row represents nontrivial card projection.
+    for (const _row of rows) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3)
+  } })
+  const elapsed = performance.now() - start
+  assert.ok(elapsed < 65, 'ingestion duration: ' + elapsed)
+  assert.ok(batch.rowsAdded > 0 && batch.rowsAdded < 32)
+  assert.equal(bootstrapLibrary(box.opts).rowsAdded + batch.rowsAdded, 60)
+})
+
+test('bounded derived anchors cannot expand a short Stop into thousands of posting writes', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const text = Array.from({ length: 870 }, (_, i) => 'typeSignal' + i).join(' ')
+  box.write('edge/stream.jsonl', Array.from({ length: 45 }, (_, i) => ({ kind: 'decision', text, sid: 's' + i })))
+  const start = performance.now()
+  syncSources(db, box.opts)
+  const duration = performance.now() - start
+  const count = db.prepare('SELECT count(*) AS n FROM card_anchors GROUP BY card_id LIMIT 1').get().n
+  assert.ok(count <= 48, 'unexpected anchors per card: ' + count)
+  assert.ok(duration < 120, 'elapsed ' + duration + ' ms')
+  bootstrapLibrary(box.opts)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM cards').get().n, 45)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM l0_fts WHERE l0_fts MATCH 'typeSignal869'").get().n, 45)
+})
+
+test('one line replaced during rebuild gets a different card ID and old reference stays unavailable', () => {
+  using box = sandbox()
+  const file = 'agent/stream.jsonl'
+  box.write(file, [{ kind: 'decision', text: 'use src/old.js' }])
+  bootstrapLibrary(box.opts)
+  let oldId
+  {
+    using db = openLibraryDb(box.dbPath)
+    oldId = db.prepare('SELECT id FROM cards').get().id
+  }
+  fs.unlinkSync(box.dbPath)
+  box.write(file, [{ kind: 'decision', text: 'use src/new.js' }])
+  bootstrapLibrary(box.opts)
+  using db = openLibraryDb(box.dbPath)
+  assert.equal(getCard(db, oldId), null)
+})

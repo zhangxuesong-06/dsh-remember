@@ -45,6 +45,9 @@ export function negativeCases(file) {
     read('global basename', 'unrelated/index.mjs', 'E:/other'),
     read('superseded', 'legacy/setup.json'),
     read('excluded', 'src/skip.mjs'),
+    hook('turn-veto', 'prompt', { text: '纯静态页面 src/blocked.mjs' }),
+    read('turn-veto', 'src/blocked.mjs'),
+    hook('sibling', 'prompt', { text: '请检查 src/parsers/unrelated.mjs 的边界处理' }),
     hook('file alone', 'tool_fail', { tool: { paths: [file] } }),
     hook('short confirmation', 'prompt', { text: '好' }),
   ]

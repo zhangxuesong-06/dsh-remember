@@ -17,8 +17,11 @@ function relativePath(value, cwd) {
 }
 
 function commandKey(value) {
-  const [command, subcommand] = slash(value).replace(/^&\s+/, '').split(/\s+/)
+  const [command, subcommand, script] = slash(value).replace(/^&\s+/, '').split(/\s+/)
   const name = path.posix.basename(command).replace(/\.exe$/, '')
+  if (/^(?:npm|pnpm|yarn|bun)$/.test(name) && subcommand === 'run' && script) {
+    return name + ' run ' + script
+  }
   if (/^(?:node|bun|deno|npm|pnpm|yarn|git|cargo|go|python3?|dotnet|npx)$/.test(name) && subcommand) {
     return name + ' ' + subcommand
   }
@@ -71,8 +74,11 @@ export function expandCardAnchors(input = {}, opts = {}) {
 export function extractAnchorsFromText(text = '', opts = {}) {
   const file = [], symbol = [], cmd = [], error = []
   const input = String(text).slice(0, 8192)
-  for (const [item] of input.matchAll(/(?:[A-Za-z]:)?(?:[.\w@-]*[/\\])*[\w@-][\w.@-]*\.[a-zA-Z][a-zA-Z0-9]{0,12}\b/g)) {
-    file.push(item)
+  // Tokenize each path once. A nested path regex starting at every character
+  // turns an extensionless word (for example a data URI) into quadratic work.
+  for (const [word] of input.matchAll(/(?:[A-Za-z]:)?[\w@./\\-]+/g)) {
+    const item = word.replace(/\.$/, '')
+    if (item.length <= 1024 && /\.[a-zA-Z][a-zA-Z0-9]{0,12}$/.test(item)) file.push(item)
   }
   for (const [, item] of input.matchAll(/`([^`\n]+)`/g)) {
     if (/^[\w$.-]+$/.test(item)) symbol.push(item)
@@ -82,7 +88,7 @@ export function extractAnchorsFromText(text = '', opts = {}) {
     if (/[a-z][A-Z]|\w[_-]\w/.test(item)) symbol.push(item)
     if (/^[A-Z][A-Z0-9]+_[A-Z0-9_]+$/.test(item)) error.push(item)
   }
-  for (const [item] of input.matchAll(/\b(?:node|npm|pnpm|yarn|bun|deno|git|cargo|go|python3?|dotnet|npx)\s+[\w./-]+/gi)) {
+  for (const [item] of input.matchAll(/\b(?:node|npm|pnpm|yarn|bun|deno|git|cargo|go|python3?|dotnet|npx)\s+(?:run\s+)?[\w./-]+/gi)) {
     cmd.push(item)
   }
   return expandCardAnchors({ file, symbol, cmd, error }, opts)
@@ -92,7 +98,7 @@ export function extractAnchorsFromTool(tool = {}, opts = {}) {
   const query = String(tool.query ?? '').trim()
   const errors = String(tool.errorText ?? tool.error ?? '')
   const anchors = expandCardAnchors({
-    file: [...(tool.paths ?? []), tool.testPath],
+    file: [...(Array.isArray(tool.paths) ? tool.paths : []), tool.testPath],
     symbol: /^[\w$.-]+$/.test(query) ? [query] : [],
     cmd: tool.command ?? tool.testCommand,
     error: [errors, ...(errors.match(/\b[A-Z][A-Z0-9]+_[A-Z0-9_]+\b/g) ?? [])],

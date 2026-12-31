@@ -258,3 +258,39 @@ test('T1 never ranks shared path tokens as independent evidence for a sibling fi
   assert.equal(prompt('请检查 src/parts/collector.mjs 的边界处理')[0].card.id, target.id)
   assert.deepEqual(prompt('请检查 src/parts/new.mjs 的边界处理'), [])
 })
+
+test('review: exit codes cannot join different commands sharing a testPath', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const cmd = { who: 'tool', testPath: 'suite.mjs', command: 'npm test --suite fail', exitCode: 1 }
+  box.write('codex/stream.jsonl', session([cmd, write, { ...cmd, exitCode: 0, command: 'npm test --suite other' }, summary]))
+  syncSources(db, box.opts)
+  assert.equal(cards(db).length, 0)
+  box.write('codex/stream.jsonl', session([cmd, write, { ...cmd, exitCode: 0 }, summary], 'second'), true)
+  syncSources(db, box.opts)
+  assert.equal(cards(db).length, 1)
+})
+
+test('review: middle of a tools batch can contain an already indexed summary from the stream', () => {
+  for (const batchSize of [32, 2, 1]) {
+    using box = sandbox()
+    using db = openLibraryDb(box.dbPath)
+    box.write('codex/stream.jsonl', session([{ ...summary, ts: 4 }]))
+    syncSources(db, box.opts)
+    box.write('codex/tools.jsonl', session([failed, write, passed, { tool: 'Read', paths: ['other.js'], ts: 5 }]))
+    while (syncSources(db, { ...box.opts, maxTotalRows: batchSize }).bytesRead) {}
+    assert.equal(cards(db).length, 1, 'batch size ' + batchSize)
+    assert.deepEqual(cards(db)[0].evidence_refs, ['codex:tools:1', 'codex:tools:2', 'codex:tools:3', 'codex:1'])
+  }
+})
+
+test('T3 rejects unrelated npm scripts and prompt symbols cannot be fabricated from another path', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const card = archive(db, box, { kind: 'dead_end', anchors: { cmd: ['npm run build'] } })
+  assert.deepEqual(select(db, { eventType: 'tool_fail', tool: { command: 'npm run lint' } }), [])
+  assert.equal(select(db, { eventType: 'tool_fail', tool: { command: 'npm run build -- --dry' } })[0].card.id, card.id)
+  const pathCard = archive(db, box, { anchors: { file: ['src/stable.js'] } })
+  assert.equal(select(db, { eventType: 'prompt', text: '请修复src/stable.js中的问题' })[0].card.id, pathCard.id)
+  assert.equal(select(db, { eventType: 'prompt', text: '请修复 src/stable.js.' })[0].card.id, pathCard.id)
+})

@@ -162,3 +162,20 @@ test('Windows ZCode discovery exits only for the first matching NUL probe', { sk
   assert.equal(normal.status, 0)
   assert.equal(normal.stdout.trim().split(/\r?\n/).length, 3)
 })
+
+test('explicit archive readback flags a replaced reference instead of attaching unrelated text', async () => {
+  using box = sandbox()
+  const handler = createMcpHandler(box.opts)
+  try {
+    box.write('client/stream.jsonl', [{ text: 'old' }])
+    const archive = await call(handler, 'library_archive', {
+      title: '旧卡片', summary: '保留旧卡片证据', evidence_refs: ['client:1'], kind: 'decision',
+    })
+    box.write('client/stream.jsonl', [{ text: 'replacement' }])
+    const read = await call(handler, 'library_read', { id: archive.card.id })
+    assert.deepEqual(read.evidence, [{ ref: 'client:1', changed: true }])
+    assert.equal((await call(handler, 'library_read', { ref: 'client:1' })).text, 'replacement')
+  } finally {
+    handler.close()
+  }
+})

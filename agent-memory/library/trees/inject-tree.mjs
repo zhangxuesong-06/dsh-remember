@@ -63,6 +63,19 @@ function veto(card, ctx, input) {
   return false
 }
 
+// Keep just the rejected IDs for the turn. Prompt text is not copied to SQLite.
+export function promptExclusions(db, ctx) {
+  if (!ctx.text) return []
+  const input = { anchors: extractAnchorsFromText(ctx.text, { cwd: ctx.cwd }), text: ctx.text }
+  const exclusions = db.prepare(`SELECT id, exclusions_json FROM cards
+    WHERE status='active' AND exclusions_json!='[]'`)
+  const blocked = []
+  for (const row of exclusions.iterate()) {
+    if (veto({ exclusions: JSON.parse(row.exclusions_json) }, ctx, input)) blocked.push(row.id)
+  }
+  return blocked
+}
+
 function scoreCandidate(candidate, card, trigger) {
   const { anchor, fts, hits } = candidate
   const bonus = trigger !== 'T1_prompt' && card.kind === 'dead_end' ? 0.10 : 0
@@ -79,10 +92,10 @@ function scoreCandidate(candidate, card, trigger) {
   return hits.some(a => a.type === 'cmd' || a.type === 'error') && r >= 0.45 ? r : 0
 }
 
-function dedupeKey(trigger, input) {
+function dedupeKey(trigger, input, blocked) {
   const keys = input.anchors.map(a => a.type + ':' + a.key).sort()
   if (trigger === 'T1_prompt' && !keys.length) keys.push(normalize(input.text))
-  return createHash('sha256').update(JSON.stringify(keys)).digest('hex').slice(0, 24)
+  return createHash('sha256').update(JSON.stringify([keys, blocked])).digest('hex').slice(0, 24)
 }
 
 export function evaluateInjection(db, ctx, { config = {}, record = false } = {}) {
@@ -94,7 +107,7 @@ export function evaluateInjection(db, ctx, { config = {}, record = false } = {})
   const sid = ctx.sid ?? ''
   const ts = ctx.ts ?? Date.now()
   const turn = ctx.turnKey ?? ctx.turnId ?? ''
-  const key = dedupeKey(trigger, input)
+  const key = dedupeKey(trigger, input, ctx.blocked)
   const recent = db.prepare(`SELECT ts FROM evaluated WHERE adapter=? AND sid=? AND trigger=? AND hit_key=?`)
     .get(adapter, sid, trigger, key)
   if (recent && ts - recent.ts < (config.dedupeWindowMs ?? 60000)) return empty('recent')
@@ -112,7 +125,7 @@ export function evaluateInjection(db, ctx, { config = {}, record = false } = {})
   const seen = db.prepare('SELECT 1 FROM injection_log WHERE adapter=? AND sid=? AND card_id=? AND id>? LIMIT 1')
   let best
   for (const match of candidates) {
-    if (!match.anchor) continue
+    if (!match.anchor || ctx.blocked?.includes(match.id)) continue
     if (!match.fts && match.anchor < 0.85) continue
     if (trigger.startsWith('T3') && !match.hits.some(a => a.type === 'cmd' || a.type === 'error')) continue
     if (trigger !== 'T3_failure' && seen.get(adapter, sid, match.id, ctx.afterId ?? 0)) continue

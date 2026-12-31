@@ -3,7 +3,7 @@ import { loadConfig, resolvePaths } from './config.mjs'
 import { openLibraryDb, withTransaction } from './catalog/db.mjs'
 import { flushPendingFeedback, recordCardDemoted } from './catalog/cards.mjs'
 import { syncSources } from './catalog/sync.mjs'
-import { evaluateInjection } from './trees/inject-tree.mjs'
+import { evaluateInjection, promptExclusions } from './trees/inject-tree.mjs'
 
 function sessionContext(db, event) {
   const { adapter, sid, eventType } = event
@@ -15,11 +15,13 @@ function sessionContext(db, event) {
   }
   const reset = eventType === 'prompt' || eventType === 'compact' || eventType === 'stop'
   const turnKey = !reset && !event.turnId ? session?.turn_key ?? '' : String(event.turnId || randomUUID())
+  let blocked = JSON.parse(session?.blocked_json ?? '[]')
   if (reset || (event.turnId && turnKey !== session?.turn_key)) {
-    db.prepare(`INSERT OR REPLACE INTO hook_sessions(adapter,sid,turn_key,after_id) VALUES(?,?,?,?)`)
-      .run(adapter, sid, turnKey, afterId)
+    blocked = eventType === 'prompt' ? promptExclusions(db, event) : []
+    db.prepare(`INSERT OR REPLACE INTO hook_sessions(adapter,sid,turn_key,after_id,blocked_json)
+      VALUES(?,?,?,?,?)`).run(adapter, sid, turnKey, afterId, JSON.stringify(blocked))
   }
-  return { ...event, turnKey, afterId }
+  return { ...event, turnKey, afterId, blocked }
 }
 
 function audit(db, ctx, mode, selected) {

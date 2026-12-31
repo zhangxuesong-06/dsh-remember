@@ -11,7 +11,7 @@ async function openRuntime(opts) {
   const paths = config.resolvePaths(opts)
   const db = catalog.openLibraryDb(paths.dbPath, { busyTimeoutMs: config.loadConfig(opts).writeBusyTimeoutMs })
   try {
-    cards.replayCardsLog(db, paths.cardsLogPath)
+    cards.replayCardsLog(db, paths.cardsLogPath, opts)
   } catch (error) {
     db.close()
     throw error
@@ -26,7 +26,14 @@ async function openRuntime(opts) {
   function readCard(id) {
     const card = cards.getCard(db, id)
     if (!card) throw new Error('找不到卡片 ' + id)
-    const evidence = card.evidence_refs.map(ref => reader.readByRef(ref, opts) ?? { ref, missing: true })
+    const expected = cards.evidenceHashes(db, id)
+    const evidence = card.evidence_refs.map(ref => {
+      const row = reader.readByRef(ref, opts)
+      if (!row) return { ref, missing: true }
+      if (expected[ref] && expected[ref] !== cards.evidenceDigest(row.raw)) return { ref, changed: true }
+      return row
+    })
+    if (evidence.some(row => row.changed || row.missing)) return { card, evidence }
     return { card: cards.recordCardOpened(db, id, paths), evidence }
   }
 

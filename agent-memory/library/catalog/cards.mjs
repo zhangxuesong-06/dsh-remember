@@ -11,6 +11,40 @@ const ACTIONS = { create: 'created', append_evidence: 'appended', supersede: 'su
 const KINDS = ['playbook', 'dead_end', 'decision', 'open_thread']
 const unique = items => [...new Set(items)]
 
+export function evidenceDigest(raw) {
+  return createHash('sha256').update(JSON.stringify(raw)).digest('hex')
+}
+
+export function evidenceHashes(db, id) {
+  const rows = db.prepare('SELECT ref,digest FROM card_evidence WHERE card_id=?').all(id)
+  return Object.fromEntries(rows.map(row => [row.ref, row.digest]))
+}
+
+function bindEvidence(db, id, hashes = {}) {
+  const bind = db.prepare(`INSERT OR IGNORE INTO card_evidence(card_id,ref,digest,stale)
+    VALUES(?,?,?,coalesce((SELECT digest!=? FROM l0_chunks WHERE ref=?),0))`)
+  for (const [ref, digest] of Object.entries(hashes)) bind.run(id, ref, digest, digest, ref)
+}
+
+function snapshot(db, card) {
+  return { ...card, hashes: evidenceHashes(db, card.id) }
+}
+
+// A ref identifies a physical line, not its contents. On a rebuild the cards
+// log may arrive before or after the source. Never attach a feedback snapshot
+// to different bytes that now happen to occupy the same line.
+function sameEvidence(db, base, opts) {
+  const lookup = db.prepare('SELECT digest FROM l0_chunks WHERE ref=?')
+  return base.evidence_refs.every(ref => {
+    const expected = base.hashes?.[ref]
+    if (!expected) return false
+    const indexed = lookup.get(ref)
+    if (indexed) return indexed.digest === expected
+    const actual = readByRef(ref, opts)
+    return actual && evidenceDigest(actual.raw) === expected
+  })
+}
+
 export function stableCardId(seed) {
   return 'C-' + createHash('sha256').update(String(seed)).digest('hex').slice(0, 8)
 }
@@ -30,7 +64,7 @@ function list(value = []) {
 
 function field(text, limit) {
   if (typeof text !== 'string') throw new TypeError('Expected card text')
-  return Array.from(text.trim()).slice(0, limit).join('')
+  return Array.from(text.trim().slice(0, limit * 2)).slice(0, limit).join('')
 }
 
 function normalizeCard(input, origin) {
@@ -85,6 +119,7 @@ function insertCard(db, card, ts) {
   db.prepare('INSERT INTO cards_fts(rowid,card_id,tokens) VALUES(?,?,?)')
     .run(result.lastInsertRowid, card.id, tokens.join(' '))
   addAnchors(db, card.id, card.anchors)
+  bindEvidence(db, card.id, card.hashes)
 }
 
 function addAnchors(db, id, anchors) {
@@ -98,16 +133,22 @@ function extendCard(db, old, extra, ts) {
   db.prepare('UPDATE cards SET evidence_json=?, updated_ts=?, pinned=max(pinned,?) WHERE id=?')
     .run(JSON.stringify(evidence), ts, extra.pinned, old.id)
   addAnchors(db, old.id, extra.anchors)
+  bindEvidence(db, old.id, extra.hashes)
 }
 
 export function upsertDerivedCard(db, input) {
   const card = normalizeCard(input, input.origin === 'cold_start' ? 'cold_start' : 'rule_extracted')
   const refs = card.evidence_refs
-  const find = db.prepare('SELECT 1 FROM l0_chunks WHERE ref=?')
-  if (!refs.length || refs.some(ref => !parseRef(ref) || parseRef(ref).kind === 'cards' || !find.get(ref))) {
-    throw new Error('A derived card needs indexed physical ledger evidence')
+  const find = db.prepare('SELECT digest FROM l0_chunks WHERE ref=?')
+  card.hashes = {}
+  if (!refs.length) throw new Error('Missing ledger evidence')
+  for (const ref of refs) {
+    const parsed = parseRef(ref)
+    const row = find.get(ref)
+    if (!parsed || parsed.kind === 'cards' || !row) throw new Error('Invalid derived evidence ' + ref)
+    card.hashes[ref] = row.digest
   }
-  const id = input.id ?? stableCardId(JSON.stringify([card.kind, ...refs]))
+  const id = input.id ?? stableCardId(JSON.stringify([card.kind, card.hashes]))
   const ts = input.ts ?? Date.now()
   return withTransaction(db, () => {
     const old = getCard(db, id)
@@ -189,11 +230,14 @@ function previousEvent(db, event) {
 
 // Only apply a log entry once. Stop indexing the L0 declaration later must not
 // overwrite feedback gathered since the original, synchronous archive call.
-export function applyCardEvent(db, event, ref) {
+export function applyCardEvent(db, event, ref, opts = {}) {
   const { op, cardId, payload } = event
   const ts = Number.isFinite(event.ts) ? event.ts : 0
   if (!payload || typeof cardId !== 'string' || typeof event.eventId !== 'string' || previousEvent(db, event)) return false
-  if (payload.base?.id && !getCard(db, payload.base.id)) insertCard(db, payload.base, ts)
+  const base = payload.base
+  const validBase = !base || (Array.isArray(base.evidence_refs) && sameEvidence(db, base, opts))
+  if (!validBase && op !== 'supersede') return false
+  if (validBase && base?.id && !getCard(db, base.id)) insertCard(db, base, ts)
   if (Object.hasOwn(ACTIONS, op)) {
     const input = payload.card ?? payload
     const existing = getCard(db, cardId)
@@ -202,16 +246,19 @@ export function applyCardEvent(db, event, ref) {
     try {
       // P0 also allowed sparse append_evidence and incomplete declarations.
       const fields = existing ? { ...existing, evidence_refs: [], ...input } : input
-      card = { ...normalizeCard(fields, 'agent_archived'), id: cardId }
+      card = { ...normalizeCard(fields, 'agent_archived'), id: cardId, hashes: { ...input.hashes } }
     } catch {
       return false
     }
-    if (!card.evidence_refs.length) card.evidence_refs.push(ref)
+    if (!card.evidence_refs.length) {
+      card.evidence_refs.push(ref)
+      card.hashes[ref] = evidenceDigest(event)
+    }
     if (op === 'append_evidence') {
       extendCard(db, existing, card, ts)
     } else {
       insertCard(db, card, ts)
-      if (op === 'supersede') {
+      if (op === 'supersede' && validBase) {
         db.prepare(`UPDATE cards SET status='superseded', superseded_by=?, updated_ts=?, pending_event=NULL
           WHERE id=?`).run(cardId, ts, payload.supersedes)
       }
@@ -230,7 +277,8 @@ export function applyCardEvent(db, event, ref) {
   return true
 }
 
-export function replayCardsLog(db, cardsLogPath) {
+export function replayCardsLog(db, cardsLogPath, opts = {}) {
+  const lookup = { repoRoot: path.dirname(path.dirname(cardsLogPath)), ...opts }
   verifyPath(cardsLogPath)
   let count = 0
   let more
@@ -241,7 +289,7 @@ export function replayCardsLog(db, cardsLogPath) {
       const batch = readIncremental(cardsLogPath, cursor, { maxPhysicalLines: 2000, maxBytes: 8 * 1024 * 1024 })
       if (batch.missing || !batch.physicalLines) return false
       for (const { line, raw } of batch.rows) {
-        if (applyCardEvent(db, raw, 'library:cards:' + line)) count++
+        if (applyCardEvent(db, raw, 'library:cards:' + line, lookup)) count++
       }
       const { fileIdentity, byteOffset, lineCount, prefixSha256 } = batch
       db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('cards_cursor',?)")
@@ -258,20 +306,23 @@ function appendAndApply(db, log, event, opts) {
     throw new Error('Card event exceeds the ledger replay limit')
   }
   const { record, ref } = appendCardEvent(log, event, opts)
-  if (!applyCardEvent(db, record, ref) && !previousEvent(db, record)) throw new Error('Invalid card event')
+  if (!applyCardEvent(db, record, ref, { repoRoot: path.dirname(path.dirname(log)), ...opts }) && !previousEvent(db, record)) throw new Error('Invalid card event')
   return { action: ACTIONS[record.op], card: getCard(db, record.cardId), logRef: ref }
 }
 
 export function archiveCard(db, cardsLogPath, input, opts = {}) {
   const card = normalizeCard(input, 'agent_archived')
   const lookup = { repoRoot: path.dirname(path.dirname(cardsLogPath)), ...opts }
+  card.hashes = {}
   for (const ref of card.evidence_refs) {
-    if (!readByRef(ref, lookup)) throw new Error('Unknown evidence ref: ' + ref)
+    const row = readByRef(ref, lookup)
+    if (!row) throw new Error('Unknown evidence ref: ' + ref)
+    card.hashes[ref] = evidenceDigest(row.raw)
   }
   return withTransaction(db, () => {
     // Serialize the conflict decision as well as the append. A process that
     // died after appending may have left a newer decision only in the log.
-    replayCardsLog(db, cardsLogPath)
+    replayCardsLog(db, cardsLogPath, opts)
     const prior = previousEvent(db, input)
     if (prior) {
       return { action: ACTIONS[prior.op], card: getCard(db, prior.card_id), conflicts: [], logRef: prior.ref }
@@ -285,7 +336,7 @@ export function archiveCard(db, cardsLogPath, input, opts = {}) {
     }
     const payload = { card, supersedes: input.supersedes ?? null }
     // A derived card can be referenced before its original source is replayed.
-    if (old && old.origin !== 'agent_archived') payload.base = old
+    if (old && old.origin !== 'agent_archived') payload.base = snapshot(db, old)
     const event = { op, cardId, eventId: input.eventId, dedupeKey: input.dedupeKey, payload }
     return { ...appendAndApply(db, cardsLogPath, event, opts), conflicts }
   })
@@ -301,7 +352,7 @@ function logPath(db, opts) {
 function writeStatus(db, card, opts, eventId) {
   const { status, injected_count, opened_count, last_used_ts } = card
   const payload = { status, injected_count, opened_count, last_used_ts }
-  if (card.origin !== 'agent_archived') payload.base = card
+  if (card.origin !== 'agent_archived') payload.base = snapshot(db, card)
   const event = { op: 'status_change', cardId: card.id, ts: card.updated_ts, payload, eventId }
   appendAndApply(db, logPath(db, opts), event, opts)
 }
@@ -356,7 +407,8 @@ export function recordCardOpened(db, id, opts = {}) {
 // lists. Filter before LIMIT so another repository cannot crowd out a match.
 export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, statuses = ['active'] }) {
   const { wsHash, wsName } = workspaceInfo(cwd)
-  const filters = ['c.status IN (SELECT value FROM json_each(?))']
+  const filters = ['c.status IN (SELECT value FROM json_each(?))',
+    'NOT EXISTS (SELECT 1 FROM card_evidence e WHERE e.card_id=c.id AND e.stale=1)']
   const args = [JSON.stringify(statuses)]
   if (cwd !== undefined) {
     filters.push(`(c.scope='global' OR (c.ws_hash!='' AND c.ws_hash=?) OR

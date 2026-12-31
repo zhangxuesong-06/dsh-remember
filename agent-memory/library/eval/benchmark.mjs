@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   archiveCard, bootstrapLibrary, createMcpHandler, getCard, handleHookEvent,
-  openLibraryDb, replayCardsLog, resolvePaths,
+  openLibraryDb, recordCardDemoted, recordCardOpened, replayCardsLog, resolvePaths,
 } from '../index.mjs'
 import { hook, makeFixtures, negativeCases, read, workspace } from './fixtures.mjs'
 
@@ -24,7 +24,7 @@ function seedControls(db, opts) {
   create('current/config.json', { supersedes: old })
   create('lib/index.mjs', { scope: 'global' })
   return create('src/blocked.mjs', {
-    anchors: { file: ['src/blocked.mjs', 'src/skip.mjs'] }, exclusions: ['file:src/skip.mjs'],
+    anchors: { file: ['src/blocked.mjs', 'src/skip.mjs'] }, exclusions: ['file:src/skip.mjs', '纯静态页面'],
   })
 }
 
@@ -67,6 +67,47 @@ async function checkFeedback(opts) {
   }
 }
 
+async function checkReplacement(opts) {
+  const { dbPath, cardsLogPath } = resolvePaths(opts)
+  const dir = path.join(opts.repoRoot, 'synthetic')
+  fs.mkdirSync(dir, { recursive: true })
+  const stream = path.join(dir, 'stream.jsonl')
+  const replace = file => fs.writeFileSync(stream, JSON.stringify({ kind: 'decision', workspace, text: '核实 ' + file }) + '\n')
+  replace('src/old.mjs')
+  bootstrapLibrary(opts)
+  const hit = await handleHookEvent(read('initial', 'src/old.mjs'), opts)
+  if (!hit.injectText) return false
+  const id = hit.matchedCards[0]
+  {
+    using db = openLibraryDb(dbPath)
+    recordCardDemoted(db, id, { cardsLogPath })
+    recordCardOpened(db, id, { cardsLogPath })
+  }
+  replace('src/new.mjs')
+  fs.unlinkSync(dbPath)
+  bootstrapLibrary(opts)
+  const old = await handleHookEvent(read('check-old', 'src/old.mjs'), opts)
+  const fresh = await handleHookEvent(read('check-new', 'src/new.mjs'), opts)
+  return !old.injectText && Boolean(fresh.injectText) && fresh.matchedCards[0] !== id
+}
+
+async function contention(db, opts, file) {
+  const durations = []
+  const options = { ...opts, onError(error) { if (error.errcode !== 5) throw error } }
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    for (let i = 0; i < 50; i++) {
+      const start = performance.now()
+      const result = await handleHookEvent(read('locked-' + i, file), options)
+      durations.push(performance.now() - start)
+      if (result.injectText || result.matchedCards.length) throw new Error('Unexpected injection during write lock')
+    }
+  } finally {
+    db.exec('ROLLBACK')
+  }
+  return p95(durations)
+}
+
 export async function runBenchmark() {
   using temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), 'library-bench-'))
   const opts = options(path.join(temp.path, 'corpus'))
@@ -105,7 +146,9 @@ export async function runBenchmark() {
     await sample('t3', hook('failure-' + i, 'tool_fail', { tool: { errorText: item.error } }), expected)
   }
   await sample('t2', read('dead-end', 'src/blocked.mjs'), guardId)
-  for (const event of negativeCases(cases[0].file)) {
+  const negatives = negativeCases(cases[0].file)
+  metrics.negativeSamples = negatives.length + 1
+  for (const event of negatives) {
     const result = await handleHookEvent(event, opts)
     if (result.injectText || result.matchedCards.length) metrics.wrongReuse++
   }
@@ -114,10 +157,13 @@ export async function runBenchmark() {
     metrics[key + 'HitRate'] = hits[key] / times[key].length
     metrics[key + 'P95Ms'] = p95(times[key])
   }
+  metrics.lockP95Ms = await contention(db, opts, cases[0].file)
+  metrics.replacementOk = await checkReplacement(options(path.join(temp.path, 'replacement')))
+  if (!metrics.replacementOk) metrics.wrongReuse++
   metrics.autoDemotedOk = await checkFeedback(options(path.join(temp.path, 'feedback')))
   const passed = metrics.l0Rows === 10000 && metrics.l2Cards === 1000 && metrics.wrongReuse === 0 &&
     metrics.t1HitRate === 1 && metrics.t2HitRate === 1 && metrics.t3HitRate === 1 && metrics.autoDemotedOk &&
-    metrics.t2P95Ms < 15 && metrics.t1P95Ms < 30 && metrics.maxSlipBytes <= 320 && !metrics.invalidSlips
+    metrics.lockP95Ms < 2 && metrics.t2P95Ms < 15 && metrics.t1P95Ms < 30 && metrics.maxSlipBytes <= 320 && !metrics.invalidSlips
   return { passed, metrics }
 }
 

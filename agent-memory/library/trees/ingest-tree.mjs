@@ -78,10 +78,14 @@ function interrupted(meta) {
 
 function validation(meta) {
   const test = meta.caseTest
-  const testPath = test?.path || meta.testPath
-  const command = meta.command || meta.testCommand
-  const key = testPath ? JSON.stringify([testPath.replaceAll('\\', '/'), test?.name ?? '']) : command?.trim()
-  if (!key || interrupted(meta)) return null
+  const testPath = [test?.path, meta.testPath].find(value => typeof value === 'string' && value.trim())
+  const command = [meta.command, meta.testCommand].find(value => typeof value === 'string' && value.trim())
+  // An exit code verifies the full command, never just a shared suite path.
+  // A structured test result, in contrast, identifies its own case.
+  const byCase = typeof test?.passed === 'boolean' && testPath
+  if ((!byCase && !command) || interrupted(meta)) return null
+  const key = byCase ? JSON.stringify(['case', testPath.replaceAll('\\', '/'), test.name ?? ''])
+    : JSON.stringify(['command', command.trim()])
   const failed = test?.passed === false || meta.status === 'error' ||
     (Number.isInteger(meta.exitCode) && meta.exitCode !== 0)
   const passed = test?.passed === true || meta.exitCode === 0
@@ -109,8 +113,7 @@ function playbooks(rows, fresh, emit) {
         const anchors = extractAnchorsFromTool({ ...failure.meta, paths: files, testPath,
           errorText: failure.meta.error || failure.meta.stderr || failure.meta.output }, { cwd: row.workspace })
         if (!anchors.some(a => a.type === 'file' && !testPath?.endsWith(a.key))) continue
-        emit(row, { kind: 'playbook', anchors, evidence_refs: refs, confidence: 0.72,
-          id: stableCardId('playbook:' + failure.ref + ':' + pass.ref) })
+        emit(row, { kind: 'playbook', anchors, evidence_refs: refs, confidence: 0.72 })
       }
       verified.clear()
       continue
@@ -152,8 +155,11 @@ function context(db, batch) {
   const oldest = Math.min(...batch.map(row => row.ts))
   const before = db.prepare(query + ' AND ts<=? ORDER BY ts DESC, rowid DESC LIMIT 96').all(...args, oldest)
   const after = db.prepare(query + ' AND ts>=? ORDER BY ts,rowid LIMIT 96').all(...args, newest)
+  // One store's verification batch can straddle a summary from another store.
+  const middle = db.prepare(query + ' AND ts>? AND ts<? ORDER BY ts,rowid LIMIT ?')
+    .all(...args, oldest, newest, batch.length + 96)
   const all = new Map(batch.map(row => [row.ref, row]))
-  for (const record of [...before, ...after]) {
+  for (const record of [...before, ...middle, ...after]) {
     if (!all.has(record.ref)) all.set(record.ref, { ...record, meta: JSON.parse(record.meta_json) })
   }
   return [...all.values()].sort((a, b) => a.ts - b.ts || a.chunkId - b.chunkId)
@@ -169,7 +175,9 @@ export function runIngestTree(db, rows, { mode = 'incremental' } = {}) {
     const card = upsertDerivedCard(db, {
       origin: cold ? 'cold_start' : 'rule_extracted', scope: row.wsHash || row.wsName ? 'workspace' : 'global',
       cwd: row.workspace, source: row.source, title: row.text, summary: row.text, ts: row.ts,
-      ...fields,
+      // A tool dump can contain thousands of symbols. Keep a card's posting
+      // list bounded like the query side while L1 retains the full text.
+      ...fields, anchors: fields.anchors.slice(0, 48),
     })
     ids.add(card.id)
   }

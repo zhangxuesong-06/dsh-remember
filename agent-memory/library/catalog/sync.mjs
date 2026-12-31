@@ -5,7 +5,7 @@ import { loadConfig, resolvePaths } from '../config.mjs'
 import { discoverSources } from '../ledger/sources.mjs'
 import { normalizeRecord, readIncremental } from '../ledger/reader.mjs'
 import { openLibraryDb, withTransaction } from './db.mjs'
-import { applyCardEvent } from './cards.mjs'
+import { applyCardEvent, evidenceDigest } from './cards.mjs'
 import { runIngestTree } from '../trees/ingest-tree.mjs'
 
 const MAX_LINE = 2 * 1024 * 1024
@@ -32,6 +32,7 @@ function resetStore(db, key) {
     db.prepare('DELETE FROM cards_fts WHERE rowid=?').run(card.rowid)
     db.prepare('DELETE FROM cards WHERE id=?').run(card.id)
   }
+  db.prepare('UPDATE card_evidence SET stale=1 WHERE ref IN (SELECT ref FROM l0_chunks WHERE store_key=?)').run(key)
   db.prepare('DELETE FROM l0_fts WHERE rowid IN (SELECT rowid FROM l0_chunks WHERE store_key=?)').run(key)
   db.prepare('DELETE FROM l0_chunks WHERE store_key=?').run(key)
   db.prepare('DELETE FROM source_fragments WHERE store_key=?').run(key)
@@ -88,16 +89,33 @@ function readBounded(db, source, cursor, limits) {
   }
 }
 
+// Long, repetitive tool output can produce hundreds of thousands of identical
+// bigrams. Retain every distinct term for lookup without materializing one
+// giant token array. Keep Latin words whole, and overlap CJK by one character.
+function searchTokens(text) {
+  if (text.length <= 32768) return tok(text).join(' ')
+  const terms = new Set()
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + 8192, text.length)
+    while (end < text.length && /[a-z0-9._-]/i.test(text[end])) end++
+    const overlap = end < text.length && /[\u4e00-\u9fff]{2}/.test(text.slice(end - 1, end + 1))
+    for (const term of tok(text.slice(start, end))) terms.add(term)
+    start = end - Number(overlap)
+  }
+  return [...terms].join(' ')
+}
+
 function indexBatch(db, source, batch, stats, opts) {
   const insert = db.prepare(`INSERT INTO l0_chunks
-    (ref,store_key,source,workspace,ws_hash,ws_name,sid,turn_key,who,kind,ts,text,meta_json)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    (ref,store_key,source,workspace,ws_hash,ws_name,sid,turn_key,who,kind,ts,text,meta_json,digest)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
   const index = db.prepare('INSERT INTO l0_fts(rowid,ref,tokens) VALUES(?,?,?)')
+  const verify = db.prepare('UPDATE card_evidence SET stale=(digest!=?) WHERE ref=?')
   const rows = []
   for (const { line, raw } of batch.rows) {
     const row = normalizeRecord(source, line, raw)
     if (source.kind === 'cards') {
-      if (applyCardEvent(db, raw, row.ref)) stats.cardsReplayed++
+      if (applyCardEvent(db, raw, row.ref, opts)) stats.cardsReplayed++
       row.text = raw.payload?.card?.summary ?? raw.payload?.summary ?? ''
       row.meta = { op: raw.op, cardId: raw.cardId, eventId: raw.eventId }
     } else {
@@ -105,10 +123,12 @@ function indexBatch(db, source, batch, stats, opts) {
       if (raw.truncated || raw.interrupted) row.meta.incomplete = true
       rows.push(row)
     }
+    const digest = evidenceDigest(raw)
+    verify.run(digest, row.ref)
     const result = insert.run(row.ref, source.storeKey, row.source, row.workspace, row.wsHash,
-      row.wsName, row.sid, row.turnKey, row.who, row.kind, row.ts, row.text, JSON.stringify(row.meta))
+      row.wsName, row.sid, row.turnKey, row.who, row.kind, row.ts, row.text, JSON.stringify(row.meta), digest)
     row.chunkId = result.lastInsertRowid
-    index.run(result.lastInsertRowid, row.ref, tok(row.text).join(' '))
+    index.run(result.lastInsertRowid, row.ref, searchTokens(row.text))
   }
   if (rows.length && opts.runIngest !== false) {
     const ingest = typeof opts.runIngest === 'function' ? opts.runIngest : runIngestTree
@@ -158,8 +178,13 @@ export function syncSources(db, opts = {}) {
     let next = (opts.roundRobinCursor ?? Number(saved?.value ?? 0)) % sources.length
     const active = new Set(sources)
     const scanned = new Set()
-    const quantum = opts.mode === 'cold_start' ? 2000 : 32
-    while (active.size && Date.now() < deadline && stats.physicalLines < maxRows && stats.bytesRead < maxBytes) {
+    // Bound the indexing and ingest quantum as well as the reader. Estimate
+    // the next batch from the slowest observed row and reserve time to commit.
+    const timed = Number.isFinite(deadline)
+    let quantum = timed ? 1 : 2000
+    let slowest = 0
+    const reserve = Math.min(16, Math.floor((deadline - start) / 6))
+    while (active.size && Date.now() + reserve < deadline && stats.physicalLines < maxRows && stats.bytesRead < maxBytes) {
       const source = sources[next]
       next = (next + 1) % sources.length
       if (!active.has(source)) continue
@@ -168,7 +193,15 @@ export function syncSources(db, opts = {}) {
         maxPhysicalLines: Math.min(quantum, maxRows - stats.physicalLines),
         maxBytes: maxBytes - stats.bytesRead, deadlineMs: deadline,
       }
+      const before = performance.now()
+      const prior = stats.physicalLines
       if (!syncOne(db, source, limits, stats, opts)) active.delete(source)
+      if (!timed || stats.physicalLines === prior) continue
+      const cost = (performance.now() - before) / (stats.physicalLines - prior)
+      slowest = Math.max(slowest, cost)
+      const remaining = deadline - Date.now() - reserve
+      if (remaining <= slowest) break
+      quantum = Math.max(1, Math.min(8, Math.floor(remaining / (slowest * 2))))
     }
     stats.storesScanned = scanned.size
     stats.roundRobinCursor = next

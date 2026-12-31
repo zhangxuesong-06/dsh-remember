@@ -192,10 +192,26 @@ export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', bus
 
 export function ensureSchema(db) {
   const { user_version: version } = db.prepare('PRAGMA user_version').get()
-  if (version > 2) throw new Error('Unsupported library schema version ' + version)
-  if (version < 2) withTransaction(db, () => {
-    if (!version) db.exec(SCHEMA)
-    db.exec(PROJECTION)
+  if (version > 3) throw new Error('Unsupported library schema version ' + version)
+  if (version === 3) return
+  withTransaction(db, () => {
+    // A competing opener may have completed the migration while we waited.
+    const current = db.prepare('PRAGMA user_version').get().user_version
+    if (!current) db.exec(SCHEMA)
+    if (current < 2) db.exec(PROJECTION)
+    if (current < 3) db.exec(`
+      ALTER TABLE hook_sessions ADD COLUMN blocked_json TEXT NOT NULL DEFAULT '[]';
+      ALTER TABLE l0_chunks ADD COLUMN digest TEXT NOT NULL DEFAULT '';
+      CREATE TABLE card_evidence (
+        card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+        ref TEXT NOT NULL, digest TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (card_id, ref)
+      );
+      CREATE INDEX idx_evidence_ref ON card_evidence(ref);
+      CREATE INDEX idx_stale_evidence ON card_evidence(card_id) WHERE stale=1;
+      CREATE INDEX idx_cards_exclusions ON cards(id) WHERE status='active' AND exclusions_json!='[]';
+      PRAGMA user_version = 3;
+    `)
   })
 }
 

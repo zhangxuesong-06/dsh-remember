@@ -193,3 +193,49 @@ test('offline benchmark verifies actual corpus size, pure path hits, wrong reuse
   assert.ok(metrics.maxSlipBytes > 0 && metrics.maxSlipBytes <= 320)
   assert.ok(passed, JSON.stringify(metrics))
 })
+
+test('review: current prompt exclusions veto T2/T3 until the next turn and stay local to the session', async () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const { card } = archiveCard(db, box.cardsLogPath, { ...input, exclusions: ['static page'] }, box.opts)
+  const prompt = event('page', 'prompt', { text: 'static page src/decode.js', tool: undefined, turnId: 'a' })
+  const fail = event('page', 'tool_fail', { tool: { errorText: 'E_PARTIAL' } })
+  assert.equal((await handleHookEvent(prompt, auto(box))).injectText, null)
+  assert.equal((await handleHookEvent(event('page'), auto(box))).injectText, null)
+  assert.equal((await handleHookEvent(fail, auto(box))).injectText, null)
+  assert.deepEqual((await handleHookEvent(event('other'), auto(box))).matchedCards, [card.id])
+  await handleHookEvent(event('page', 'prompt', { text: '处理动态内容', turnId: 'b' }), auto(box))
+  assert.deepEqual((await handleHookEvent(event('page'), auto(box))).matchedCards, [card.id])
+  assert.equal(db.prepare('SELECT count(*) AS n FROM injection_log').get().n, 2)
+})
+
+test('review: replay never attaches a derived snapshot to replaced evidence, in either source order', async () => {
+  for (const name of ['codex', 'zcode']) {
+    using box = sandbox()
+    const file = name + '/stream.jsonl'
+    box.write(file, [{ kind: 'decision', workspace: cwd, text: 'Old src/decode.js' }])
+    bootstrapLibrary(box.opts)
+    let id
+    for (let i = 0; i < 5; i++) {
+      const result = await handleHookEvent(event('old-' + i), auto(box))
+      id = result.matchedCards[0]
+    }
+    await handleHookEvent(event('old-4', 'stop'), auto(box))
+    assert.equal((await readViaMcp(box, id)).card.status, 'active')
+    fs.unlinkSync(box.dbPath)
+    box.write(file, [{ kind: 'decision', workspace: cwd, text: 'New src/new.js' }])
+    {
+      using fresh = openLibraryDb(box.dbPath)
+      replayCardsLog(fresh, box.cardsLogPath)
+      assert.equal(getCard(fresh, id), null)
+    }
+    assert.equal(bootstrapLibrary(box.opts).cards, 1)
+    using db = openLibraryDb(box.dbPath)
+    const current = db.prepare('SELECT summary, opened_count, status FROM cards').get()
+    assert.equal(current.summary, 'New src/new.js')
+    assert.equal(current.opened_count, 0)
+    assert.equal(current.status, 'active')
+    assert.equal((await handleHookEvent(event('old'), auto(box))).injectText, null)
+    assert.ok((await handleHookEvent(event('new', 'tool_read', { tool: { paths: ['src/new.js'] } }), auto(box))).injectText)
+  }
+})
