@@ -294,3 +294,21 @@ test('T3 rejects unrelated npm scripts and prompt symbols cannot be fabricated f
   assert.equal(select(db, { eventType: 'prompt', text: '请修复src/stable.js中的问题' })[0].card.id, pathCard.id)
   assert.equal(select(db, { eventType: 'prompt', text: '请修复 src/stable.js.' })[0].card.id, pathCard.id)
 })
+
+test('live replacement discards a pending correction when its physical line changes', () => {
+  using box = sandbox()
+  const file = 'custom/stream.jsonl'
+  const warning = { who: 'user', text: '禁止直接读取 src/unsafe.mjs 中的全部字段。' }
+  box.write(file, session([warning]))
+  assert.equal(bootstrapLibrary(box.opts).cards, 0)
+  box.write(file, session([{ text: '无关内容' }, warning], 'new'))
+  using db = openLibraryDb(box.dbPath)
+  syncSources(db, box.opts)
+  const [draft] = cards(db)
+  assert.equal(draft.status, 'draft')
+  assert.deepEqual(draft.evidence_refs, ['custom:2'])
+  box.write(file, session([warning], 'third'), true)
+  syncSources(db, box.opts)
+  assert.equal(getCard(db, draft.id).status, 'active')
+  assert.deepEqual(getCard(db, draft.id).evidence_refs, ['custom:2', 'custom:3'])
+})

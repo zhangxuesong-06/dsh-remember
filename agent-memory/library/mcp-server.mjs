@@ -54,7 +54,7 @@ async function openRuntime(opts) {
     const extra = filters.length ? ' AND ' + filters.join(' AND ') : ''
     const columns = 'l.ref,l.source,l.workspace,l.who,l.ts,l.kind,l.text'
     if (literal) {
-      const matches = db.prepare(`SELECT ${columns} FROM l0_chunks l
+      const matches = db.prepare(`SELECT ${columns} FROM current_chunks l
         WHERE instr(l.text,?)>0 ${extra} ORDER BY l.ts DESC, l.rowid DESC LIMIT ?`)
         .all(query, ...parameters, limit)
       return { matches }
@@ -66,7 +66,7 @@ async function openRuntime(opts) {
     candidates.sort((a, b) => b.anchor + b.fts - a.anchor - a.fts || a.id.localeCompare(b.id))
     const recall = candidates.slice(0, limit).map(({ id }) => cards.getCard(db, id))
     const terms = cards.ftsQuery(query)
-    const chunks = terms ? db.prepare(`SELECT ${columns} FROM l0_fts JOIN l0_chunks l ON l.rowid=l0_fts.rowid
+    const chunks = terms ? db.prepare(`SELECT ${columns} FROM l0_fts JOIN current_chunks l ON l.rowid=l0_fts.rowid
       WHERE l0_fts MATCH ? ${extra} ORDER BY rank LIMIT ?`).all(terms, ...parameters, limit) : []
     return { cards: recall, chunks: chunks.map(row => ({ ...row, text: Array.from(row.text).slice(0, 240).join('') })) }
   }
@@ -78,7 +78,7 @@ async function openRuntime(opts) {
     const stores = sources.discoverSources(opts).map(({ storeKey, source, kind }) => ({ storeKey, source, kind }))
     return {
       sources: stores, mode: config.loadConfig(opts).mode,
-      chunks: db.prepare('SELECT count(*) AS n FROM l0_chunks').get().n,
+      chunks: db.prepare('SELECT count(*) AS n FROM current_chunks').get().n,
       cards: db.prepare('SELECT count(*) AS n FROM cards').get().n,
       shelves: 0, onnx: false, autoInjections7d: log.n, openRate7d: log.rate,
     }

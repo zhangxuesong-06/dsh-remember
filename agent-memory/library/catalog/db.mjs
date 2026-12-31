@@ -160,18 +160,21 @@ export function verifyPath(file) {
   }
 }
 
-export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', busyTimeoutMs } = {}) {
+export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', busyTimeoutMs, requireWriter = false } = {}) {
   const timeout = busyTimeoutMs ?? (profile === 'hot' ? 0 : 1500)
   if (!Number.isInteger(timeout) || timeout < 0 || timeout > 2147483647) {
     throw new RangeError('Invalid SQLite timeout')
   }
+  let walPresent = false
   if (dbPath !== ':memory:') {
     dbPath = path.resolve(dbPath)
     verifyPath(dbPath)
     if (!readOnly && !fs.existsSync(dbPath)) fs.mkdirSync(path.dirname(dbPath), { recursive: true })
     for (const suffix of ['-wal', '-shm', '-journal']) {
       const sidecar = dbPath + suffix
-      if (fs.lstatSync(sidecar, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      const stat = fs.lstatSync(sidecar, { throwIfNoEntry: false })
+      if (suffix === '-wal') walPresent = Boolean(stat)
+      if (stat?.isSymbolicLink()) {
         throw new Error('Redirected library path: ' + sidecar)
       }
     }
@@ -180,6 +183,10 @@ export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', bus
   try {
     db.exec('PRAGMA foreign_keys = ON')
     if (!readOnly) {
+      // SQLite loads the entire schema for the journal pragmas. If another
+      // connection has a WAL open, let a nonwaiting hook detect contention
+      // first. The hook still takes its own atomic transaction after setup.
+      if (requireWriter && timeout === 0 && walPresent) db.exec('BEGIN IMMEDIATE; ROLLBACK')
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL')
       ensureSchema(db)
     }
@@ -192,8 +199,8 @@ export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', bus
 
 export function ensureSchema(db) {
   const { user_version: version } = db.prepare('PRAGMA user_version').get()
-  if (version > 3) throw new Error('Unsupported library schema version ' + version)
-  if (version === 3) return
+  if (version > 4) throw new Error('Unsupported library schema version ' + version)
+  if (version === 4) return
   withTransaction(db, () => {
     // A competing opener may have completed the migration while we waited.
     const current = db.prepare('PRAGMA user_version').get().user_version
@@ -211,6 +218,20 @@ export function ensureSchema(db) {
       CREATE INDEX idx_stale_evidence ON card_evidence(card_id) WHERE stale=1;
       CREATE INDEX idx_cards_exclusions ON cards(id) WHERE status='active' AND exclusions_json!='[]';
       PRAGMA user_version = 3;
+    `)
+    if (current < 4) db.exec(`
+      CREATE TABLE rebuilds (store_key TEXT PRIMARY KEY, through_rowid INTEGER NOT NULL);
+      CREATE VIEW current_chunks AS SELECT l.rowid AS rowid, l.* FROM l0_chunks l
+        WHERE NOT EXISTS (SELECT 1 FROM rebuilds r
+          WHERE r.store_key=l.store_key AND l.rowid<=r.through_rowid);
+      CREATE INDEX idx_superseded_by ON cards(superseded_by);
+      CREATE TRIGGER retire_chunk AFTER DELETE ON l0_chunks BEGIN
+        DELETE FROM l0_fts WHERE rowid=old.rowid;
+      END;
+      CREATE TRIGGER retire_card AFTER DELETE ON cards BEGIN
+        DELETE FROM cards_fts WHERE rowid=old.rowid;
+      END;
+      PRAGMA user_version = 4;
     `)
   })
 }

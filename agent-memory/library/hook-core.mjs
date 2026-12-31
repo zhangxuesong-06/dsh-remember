@@ -58,7 +58,7 @@ export async function handleHookEvent(event, opts = {}) {
   if (!event?.adapter || !event.sid || (config.mode === 'off' && event.eventType !== 'stop')) return result
   try {
     const paths = resolvePaths(opts)
-    using db = openLibraryDb(paths.dbPath, { profile: 'hot' })
+    using db = openLibraryDb(paths.dbPath, { profile: 'hot', requireWriter: true })
     return withTransaction(db, () => {
       const ctx = sessionContext(db, { ...event, ts: event.ts ?? started })
       if (ctx.eventType === 'stop') {

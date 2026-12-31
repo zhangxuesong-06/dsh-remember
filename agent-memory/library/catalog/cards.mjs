@@ -22,7 +22,7 @@ export function evidenceHashes(db, id) {
 
 function bindEvidence(db, id, hashes = {}) {
   const bind = db.prepare(`INSERT OR IGNORE INTO card_evidence(card_id,ref,digest,stale)
-    VALUES(?,?,?,coalesce((SELECT digest!=? FROM l0_chunks WHERE ref=?),0))`)
+    VALUES(?,?,?,coalesce((SELECT digest!=? FROM current_chunks WHERE ref=?),0))`)
   for (const [ref, digest] of Object.entries(hashes)) bind.run(id, ref, digest, digest, ref)
 }
 
@@ -34,7 +34,7 @@ function snapshot(db, card) {
 // log may arrive before or after the source. Never attach a feedback snapshot
 // to different bytes that now happen to occupy the same line.
 function sameEvidence(db, base, opts) {
-  const lookup = db.prepare('SELECT digest FROM l0_chunks WHERE ref=?')
+  const lookup = db.prepare('SELECT digest FROM current_chunks WHERE ref=?')
   return base.evidence_refs.every(ref => {
     const expected = base.hashes?.[ref]
     if (!expected) return false
@@ -139,7 +139,7 @@ function extendCard(db, old, extra, ts) {
 export function upsertDerivedCard(db, input) {
   const card = normalizeCard(input, input.origin === 'cold_start' ? 'cold_start' : 'rule_extracted')
   const refs = card.evidence_refs
-  const find = db.prepare('SELECT digest FROM l0_chunks WHERE ref=?')
+  const find = db.prepare('SELECT digest FROM current_chunks WHERE ref=?')
   card.hashes = {}
   if (!refs.length) throw new Error('Missing ledger evidence')
   for (const ref of refs) {
@@ -205,7 +205,9 @@ function decide(db, card, supersedes) {
     }
   }
   const conflicts = []
+  const stale = db.prepare('SELECT 1 FROM card_evidence WHERE card_id=? AND stale=1')
   for (const id of candidates) {
+    if (stale.get(id)) continue
     const old = getCard(db, id)
     if (!old || old.status !== 'active' || !sameScope(old, card)) continue
     const existing = coreKeys(old)
@@ -359,8 +361,12 @@ function writeStatus(db, card, opts, eventId) {
 
 export function flushPendingFeedback(db, opts = {}) {
   return withTransaction(db, () => {
-    const pending = db.prepare(`SELECT id, pending_event FROM cards
-      WHERE pending_event IS NOT NULL LIMIT ?`).all(opts.limit ?? 200)
+    // A replacement may span multiple Stops. Do not append an unverifiable
+    // snapshot or prevent the next batch from restoring or retiring that card.
+    const pending = db.prepare(`SELECT id, pending_event FROM cards c
+      WHERE pending_event IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM card_evidence e WHERE e.card_id=c.id AND e.stale=1
+      ) LIMIT ?`).all(opts.limit ?? 200)
     let flushed = 0
     for (const { id, pending_event } of pending) {
       if (Date.now() >= opts.deadlineMs) break

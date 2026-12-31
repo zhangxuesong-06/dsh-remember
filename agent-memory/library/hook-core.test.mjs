@@ -5,7 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import {
   archiveCard, bootstrapLibrary, createMcpHandler, getCard, handleHookEvent,
-  openLibraryDb, replayCardsLog, resolvePaths,
+  openLibraryDb, replayCardsLog, resolvePaths, syncSources,
 } from './index.mjs'
 import { readCardEvents } from './ledger/cards-log.mjs'
 
@@ -238,4 +238,49 @@ test('review: replay never attaches a derived snapshot to replaced evidence, in 
     assert.equal((await handleHookEvent(event('old'), auto(box))).injectText, null)
     assert.ok((await handleHookEvent(event('new', 'tool_read', { tool: { paths: ['src/new.js'] } }), auto(box))).injectText)
   }
+})
+
+test('live replacement preserves supersession and demotion for identical evidence even with one-row syncs', async () => {
+  using box = sandbox()
+  const file = 'agent/stream.jsonl'
+  const retained = ['old', 'demoted', 'active'].map(name => ({ kind: 'decision', workspace: cwd, text: '检查 src/' + name + '.js' }))
+  box.write(file, [...retained, { kind: 'decision', workspace: cwd, text: '检查 src/changed.js' }])
+  bootstrapLibrary(box.opts)
+  using db = openLibraryDb(box.dbPath)
+  const [old, demoted, active] = db.prepare('SELECT id FROM cards ORDER BY rowid').all()
+  const replacement = archiveCard(db, box.cardsLogPath, { ...input, kind: 'decision', supersedes: old.id }, box.opts).card
+  const read = file => handleHookEvent(event('read-' + file, 'tool_read', { tool: { paths: ['src/' + file + '.js'] } }), auto(box))
+  for (let i = 0; i < 5; i++) {
+    await handleHookEvent(event('feedback-' + i, 'tool_read', { tool: { paths: ['src/demoted.js'] } }), auto(box))
+  }
+  await handleHookEvent(event('feedback-4', 'stop'), auto(box))
+  box.write(file, [...retained, { kind: 'decision', workspace: cwd, text: '改用 src/current.js' }])
+  const limited = { ...box.opts, maxTotalRows: 1 }
+  assert.deepEqual(syncSources(db, limited).resetStores, ['agent:stream'])
+  assert.equal((await read('changed')).injectText, null)
+  assert.equal((await read('old')).injectText, null)
+  while (syncSources(db, limited).bytesRead) {}
+  assert.equal(getCard(db, old.id).superseded_by, replacement.id)
+  assert.equal(getCard(db, demoted.id).status, 'demoted')
+  assert.equal(getCard(db, demoted.id).injected_count, 5)
+  assert.equal((await read('demoted')).injectText, null)
+  assert.deepEqual((await read('active')).matchedCards, [active.id])
+  assert.ok((await read('current')).injectText)
+})
+
+test('a pending demotion cannot block Stop while its old evidence awaits revalidation', async () => {
+  using box = sandbox()
+  const file = 'agent/stream.jsonl'
+  const rows = [{ text: 'header' }, { kind: 'decision', workspace: cwd, text: '检查 src/decode.js' }]
+  box.write(file, rows)
+  bootstrapLibrary(box.opts)
+  using db = openLibraryDb(box.dbPath)
+  for (let i = 0; i < 5; i++) assert.ok((await handleHookEvent(event('turn-' + i), auto(box))).injectText)
+  box.write(file, [rows[0], { kind: 'decision', workspace: cwd, text: '改用 src/fresh.js' }])
+  syncSources(db, { ...box.opts, maxTotalRows: 1 })
+  const result = await handleHookEvent(event('turn-4', 'stop'), { ...auto(box), onError(err) { throw err } })
+  assert.ok(result.syncedRows > 0)
+  assert.equal((await handleHookEvent(event('old'), auto(box))).injectText, null)
+  assert.ok((await handleHookEvent(event('new', 'tool_read', { tool: { paths: ['src/fresh.js'] } }), auto(box))).injectText)
+  assert.equal(readCardEvents(box.cardsLogPath).length, 0)
 })

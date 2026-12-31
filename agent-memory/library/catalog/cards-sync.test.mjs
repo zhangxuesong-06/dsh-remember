@@ -341,3 +341,27 @@ test('one line replaced during rebuild gets a different card ID and old referenc
   using db = openLibraryDb(box.dbPath)
   assert.equal(getCard(db, oldId), null)
 })
+
+test('live replacement with an identical prefix retires the old index within the Stop budget', t => {
+  using box = sandbox()
+  const rows = Array.from({ length: 10000 }, (_, i) => ({
+    kind: i < 1000 ? 'decision' : 'message', text: '样本 src/file' + i + '.mjs oldTail', ts: i,
+  }))
+  const file = box.write('agent/stream.jsonl', rows)
+  bootstrapLibrary(box.opts)
+  const next = box.write('agent/next.jsonl', [...rows.slice(0, 110), { text: 'validTail' }])
+  fs.renameSync(next, file)
+  using db = openLibraryDb(box.dbPath)
+  const start = performance.now()
+  const reset = syncSources(db, { ...box.opts, maxTotalRows: 2 })
+  const elapsed = performance.now() - start
+  t.diagnostic('live replacement: ' + elapsed.toFixed(2) + ' ms')
+  assert.ok(elapsed < 120, 'elapsed ' + elapsed + ' ms')
+  assert.deepEqual(reset.resetStores, ['agent:stream'])
+  assert.equal(reset.rowsAdded, 2)
+  assert.equal(bootstrapLibrary(box.opts).rowsAdded, 109)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM l0_chunks').get().n, 111)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM l0_fts').get().n, 111)
+  assert.equal(db.prepare("SELECT count(*) AS n FROM l0_fts WHERE l0_fts MATCH 'validTail'").get().n, 1)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM cards').get().n, 110)
+})

@@ -65,7 +65,7 @@ function correction(db, rows, at, cold) {
   if (first === row.ref) return null
   const refs = [row.ref]
   if (first) {
-    if (db.prepare('SELECT 1 FROM l0_chunks WHERE ref=?').get(first)) refs.unshift(first)
+    if (db.prepare('SELECT 1 FROM current_chunks WHERE ref=?').get(first)) refs.unshift(first)
     db.prepare('DELETE FROM meta WHERE key=?').run(key)
   }
   return { id, kind, anchors, evidence_refs: refs, confidence: 0.6, status: existing || refs.length > 1 ? 'active' : 'draft' }
@@ -148,7 +148,7 @@ function playbooks(rows, fresh, emit) {
 function context(db, batch) {
   const first = batch[0]
   const query = `SELECT rowid AS chunkId, ref, source, workspace, ws_hash AS wsHash, ws_name AS wsName,
-    sid, turn_key AS turnKey, who, kind, ts, text, meta_json FROM l0_chunks
+    sid, turn_key AS turnKey, who, kind, ts, text, meta_json FROM current_chunks
     WHERE source=? AND sid=? AND ws_name=? AND ws_hash=?`
   const args = [first.source, first.sid, first.wsName, first.wsHash]
   const newest = Math.max(...batch.map(row => row.ts))

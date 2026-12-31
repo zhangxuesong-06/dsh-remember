@@ -179,3 +179,21 @@ test('explicit archive readback flags a replaced reference instead of attaching 
     handler.close()
   }
 })
+
+test('live replacement hides unverified rows from trace and recall while a short rebuild is in flight', async () => {
+  using box = sandbox()
+  const file = 'agent/stream.jsonl'
+  box.write(file, Array.from({ length: 64 }, (_, i) => ({ text: 'discardedSignal' + i, kind: 'decision' })))
+  const handler = createMcpHandler(box.opts)
+  try {
+    assert.equal((await call(handler, 'library_stats')).chunks, 64)
+    fs.writeFileSync(box.configPath, JSON.stringify({ stopSyncMaxRows: 1 }))
+    box.write(file, Array.from({ length: 5 }, (_, i) => ({ text: 'newSignal' + i, kind: 'decision' })))
+    const query = { query: 'discardedSignal63' }
+    assert.deepEqual((await call(handler, 'library_trace', query)).matches, [])
+    assert.deepEqual(await call(handler, 'library_recall', query), { cards: [], chunks: [] })
+    assert.equal((await call(handler, 'library_trace', { query: 'newSignal0' })).matches.length, 1)
+  } finally {
+    handler.close()
+  }
+})

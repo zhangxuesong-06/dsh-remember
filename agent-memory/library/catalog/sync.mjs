@@ -23,19 +23,39 @@ function saveCursor(db, source, batch) {
     batch.byteOffset, batch.lineCount, batch.prefixSha256, Date.now())
 }
 
+// Retire the old rows in one step. The view hides them immediately, even if a
+// smaller file takes several Stops to reindex and drain the obsolete tail.
 function resetStore(db, key) {
-  // Refs denote physical lines. After replacement none of the old derived
-  // conclusions from those lines may remain eligible for injection.
-  const stale = db.prepare(`SELECT DISTINCT c.rowid, c.id FROM cards c, json_each(c.evidence_json) e
-    JOIN l0_chunks l ON l.ref=e.value WHERE l.store_key=? AND c.origin!='agent_archived'`).all(key)
-  for (const card of stale) {
-    db.prepare('DELETE FROM cards_fts WHERE rowid=?').run(card.rowid)
-    db.prepare('DELETE FROM cards WHERE id=?').run(card.id)
-  }
-  db.prepare('UPDATE card_evidence SET stale=1 WHERE ref IN (SELECT ref FROM l0_chunks WHERE store_key=?)').run(key)
-  db.prepare('DELETE FROM l0_fts WHERE rowid IN (SELECT rowid FROM l0_chunks WHERE store_key=?)').run(key)
-  db.prepare('DELETE FROM l0_chunks WHERE store_key=?').run(key)
+  db.prepare(`INSERT OR REPLACE INTO rebuilds(store_key,through_rowid)
+    SELECT ?,coalesce(max(rowid),0) FROM l0_chunks WHERE store_key=?`).run(key, key)
+  db.prepare(`UPDATE card_evidence SET stale=1 WHERE EXISTS (
+    SELECT 1 FROM l0_chunks l WHERE l.ref=card_evidence.ref AND l.store_key=?)`).run(key)
+  db.prepare(`DELETE FROM meta WHERE key GLOB 'correction:*' AND EXISTS (
+    SELECT 1 FROM l0_chunks l WHERE l.ref=meta.value AND l.store_key=?)`).run(key)
   db.prepare('DELETE FROM source_fragments WHERE store_key=?').run(key)
+}
+
+// Reuse state only for identical evidence. A changed or removed line invalidates
+// its derived conclusions. Explicit declarations retain their stale evidence flag.
+function retireRows(db, key, through, rows) {
+  const discard = db.prepare(`DELETE FROM cards WHERE origin!='agent_archived' AND id IN (
+    SELECT card_id FROM card_evidence WHERE ref=? AND digest!=?)`)
+  const remove = db.prepare('DELETE FROM l0_chunks WHERE ref=? AND store_key=? AND rowid<=?')
+  for (const { ref, digest } of rows) {
+    discard.run(ref, digest ?? '')
+    remove.run(ref, key, through)
+  }
+}
+
+function drainTail(db, key, through, limit, stats) {
+  if (limit <= 0) return true
+  const rows = db.prepare('SELECT ref FROM l0_chunks WHERE store_key=? AND rowid<=? LIMIT ?')
+    .all(key, through, limit)
+  retireRows(db, key, through, rows)
+  stats.retiredRows += rows.length
+  if (rows.length === limit) return true
+  db.prepare('DELETE FROM rebuilds WHERE store_key=?').run(key)
+  return false
 }
 
 // P0 deliberately lets the first complete line exceed maxBytes. Stop has a
@@ -95,25 +115,39 @@ function readBounded(db, source, cursor, limits) {
 function searchTokens(text) {
   if (text.length <= 32768) return tok(text).join(' ')
   const terms = new Set()
+  const blocks = new Set()
   for (let start = 0; start < text.length;) {
     let end = Math.min(start + 8192, text.length)
     while (end < text.length && /[a-z0-9._-]/i.test(text[end])) end++
     const overlap = end < text.length && /[\u4e00-\u9fff]{2}/.test(text.slice(end - 1, end + 1))
-    for (const term of tok(text.slice(start, end))) terms.add(term)
+    const block = text.slice(start, end)
+    if (!blocks.has(block)) {
+      blocks.add(block)
+      for (const term of tok(block)) terms.add(term)
+    }
     start = end - Number(overlap)
   }
   return [...terms].join(' ')
 }
 
-function indexBatch(db, source, batch, stats, opts) {
+function indexBatch(db, source, batch, stats, opts, through) {
+  // During a rebuild SQLite may reuse a deleted rowid. Allocate above the
+  // retirement boundary so even a one-line replacement is immediately visible.
+  let nextId = through == null ? null : Math.max(through,
+    db.prepare('SELECT coalesce(max(rowid),0) AS last FROM l0_chunks').get().last) + 1
   const insert = db.prepare(`INSERT INTO l0_chunks
-    (ref,store_key,source,workspace,ws_hash,ws_name,sid,turn_key,who,kind,ts,text,meta_json,digest)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    (rowid,ref,store_key,source,workspace,ws_hash,ws_name,sid,turn_key,who,kind,ts,text,meta_json,digest)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
   const index = db.prepare('INSERT INTO l0_fts(rowid,ref,tokens) VALUES(?,?,?)')
   const verify = db.prepare('UPDATE card_evidence SET stale=(digest!=?) WHERE ref=?')
   const rows = []
-  for (const { line, raw } of batch.rows) {
-    const row = normalizeRecord(source, line, raw)
+  const entries = batch.rows.map(({ line, raw }) => ({
+    row: normalizeRecord(source, line, raw), raw, digest: evidenceDigest(raw),
+  }))
+  if (through != null) {
+    retireRows(db, source.storeKey, through, entries.map(({ row, digest }) => ({ ref: row.ref, digest })))
+  }
+  for (const { row, raw, digest } of entries) {
     if (source.kind === 'cards') {
       if (applyCardEvent(db, raw, row.ref, opts)) stats.cardsReplayed++
       row.text = raw.payload?.card?.summary ?? raw.payload?.summary ?? ''
@@ -123,10 +157,10 @@ function indexBatch(db, source, batch, stats, opts) {
       if (raw.truncated || raw.interrupted) row.meta.incomplete = true
       rows.push(row)
     }
-    const digest = evidenceDigest(raw)
     verify.run(digest, row.ref)
-    const result = insert.run(row.ref, source.storeKey, row.source, row.workspace, row.wsHash,
+    const result = insert.run(nextId, row.ref, source.storeKey, row.source, row.workspace, row.wsHash,
       row.wsName, row.sid, row.turnKey, row.who, row.kind, row.ts, row.text, JSON.stringify(row.meta), digest)
+    if (nextId != null) nextId++
     row.chunkId = result.lastInsertRowid
     index.run(result.lastInsertRowid, row.ref, searchTokens(row.text))
   }
@@ -144,6 +178,7 @@ function syncOne(db, source, limits, stats, opts) {
     resetStore(db, source.storeKey)
     stats.resetStores.push(source.storeKey)
   }
+  const through = db.prepare('SELECT through_rowid FROM rebuilds WHERE store_key=?').get(source.storeKey)?.through_rowid
   if (batch.bytesRead || batch.reset) {
     if (batch.fragment) {
       db.prepare('INSERT OR REPLACE INTO source_fragments(store_key,size,bytes) VALUES(?,?,?)')
@@ -151,7 +186,7 @@ function syncOne(db, source, limits, stats, opts) {
     } else {
       db.prepare('DELETE FROM source_fragments WHERE store_key=?').run(source.storeKey)
     }
-    if (batch.rows.length) indexBatch(db, source, batch, stats, opts)
+    if (batch.rows.length) indexBatch(db, source, batch, stats, opts, through)
     saveCursor(db, source, batch)
   }
   stats.rowsAdded += batch.rows.length
@@ -159,6 +194,9 @@ function syncOne(db, source, limits, stats, opts) {
   stats.bytesRead += batch.bytesRead
   stats.skipped += batch.skipped
   stats.oversizedSkipped += batch.oversizedSkipped
+  if (through != null && !batch.hasMore) {
+    return drainTail(db, source.storeKey, through, limits.maxPhysicalLines - batch.physicalLines, stats)
+  }
   return batch.hasMore && batch.bytesRead > 0
 }
 
@@ -168,7 +206,7 @@ export function syncSources(db, opts = {}) {
   const deadline = Math.min(opts.deadlineMs ?? Infinity, start + (opts.maxDurationMs ?? config.stopSyncBudgetMs))
   const maxRows = opts.maxTotalRows ?? config.stopSyncMaxRows
   const maxBytes = opts.maxTotalBytes ?? config.stopSyncMaxBytes
-  const stats = { rowsAdded: 0, storesScanned: 0, resetStores: [], cardsReplayed: 0,
+  const stats = { rowsAdded: 0, retiredRows: 0, storesScanned: 0, resetStores: [], cardsReplayed: 0,
     bytesRead: 0, physicalLines: 0, skipped: 0, oversizedSkipped: 0, roundRobinCursor: 0 }
   if (Date.now() >= deadline || maxRows <= 0 || maxBytes <= 0) return stats
   const sources = discoverSources(opts)
@@ -184,20 +222,21 @@ export function syncSources(db, opts = {}) {
     let quantum = timed ? 1 : 2000
     let slowest = 0
     const reserve = Math.min(16, Math.floor((deadline - start) / 6))
-    while (active.size && Date.now() + reserve < deadline && stats.physicalLines < maxRows && stats.bytesRead < maxBytes) {
+    const workDone = () => stats.physicalLines + stats.retiredRows
+    while (active.size && Date.now() + reserve < deadline && workDone() < maxRows && stats.bytesRead < maxBytes) {
       const source = sources[next]
       next = (next + 1) % sources.length
       if (!active.has(source)) continue
       scanned.add(source)
       const limits = {
-        maxPhysicalLines: Math.min(quantum, maxRows - stats.physicalLines),
+        maxPhysicalLines: Math.min(quantum, maxRows - workDone()),
         maxBytes: maxBytes - stats.bytesRead, deadlineMs: deadline,
       }
       const before = performance.now()
-      const prior = stats.physicalLines
+      const prior = workDone()
       if (!syncOne(db, source, limits, stats, opts)) active.delete(source)
-      if (!timed || stats.physicalLines === prior) continue
-      const cost = (performance.now() - before) / (stats.physicalLines - prior)
+      if (!timed || workDone() === prior) continue
+      const cost = (performance.now() - before) / (workDone() - prior)
       slowest = Math.max(slowest, cost)
       const remaining = deadline - Date.now() - reserve
       if (remaining <= slowest) break
@@ -218,7 +257,7 @@ export function bootstrapLibrary(opts = {}) {
     const batch = syncSources(db, { ...opts, config, mode: 'cold_start', maxDurationMs: Infinity,
       maxTotalRows: 2000, maxTotalBytes: 8 * 1024 * 1024 })
     for (const key of Object.keys(totals)) totals[key] += batch[key]
-    if (!batch.bytesRead) break
+    if (!batch.bytesRead && !batch.retiredRows) break
   }
   totals.cards = db.prepare('SELECT count(*) AS n FROM cards').get().n
   return totals
