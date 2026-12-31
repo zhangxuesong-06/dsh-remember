@@ -351,3 +351,46 @@ export function recordCardOpened(db, id, opts = {}) {
     return card
   })
 }
+
+// Both interactive recall and automatic ranking use the same scoped posting
+// lists. Filter before LIMIT so another repository cannot crowd out a match.
+export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, statuses = ['active'] }) {
+  const { wsHash, wsName } = workspaceInfo(cwd)
+  const filters = ['c.status IN (SELECT value FROM json_each(?))']
+  const args = [JSON.stringify(statuses)]
+  if (cwd !== undefined) {
+    filters.push(`(c.scope='global' OR (c.ws_hash!='' AND c.ws_hash=?) OR
+      (c.ws_hash='' AND c.ws_name!='' AND c.ws_name=?))`)
+    args.push(wsHash, wsName)
+  }
+  for (const [column, value] of [['kind', kind], ['scope', scope], ['shelf_id', shelf]]) {
+    if (value) {
+      filters.push('c.' + column + '=?')
+      args.push(value)
+    }
+  }
+  const where = filters.join(' AND ')
+  const matches = new Map()
+  function candidate(row) {
+    if (!matches.has(row.id)) matches.set(row.id, { id: row.id, hits: [], fts: 0, anchor: 0 })
+    return matches.get(row.id)
+  }
+  const lookup = db.prepare(`SELECT c.id, a.weight FROM card_anchors a JOIN cards c ON c.id=a.card_id
+    WHERE a.anchor_type=? AND a.anchor_key=? AND (a.anchor_type!='basename' OR c.scope='workspace')
+      AND ${where}`)
+  for (const anchor of anchors.slice(0, 48)) {
+    if (anchor.type === 'basename' && !wsName && !wsHash) continue
+    for (const row of lookup.all(anchor.type, anchor.key, ...args)) {
+      const hit = candidate(row)
+      hit.hits.push(anchor)
+      hit.anchor = Math.max(hit.anchor, Math.min(row.weight, anchor.weight))
+    }
+  }
+  const query = ftsQuery(text)
+  if (query) {
+    const rows = db.prepare(`SELECT c.id, rank FROM cards_fts f JOIN cards c ON c.id=f.card_id
+      WHERE cards_fts MATCH ? AND ${where} ORDER BY rank LIMIT 64`).all(query, ...args)
+    for (const row of rows) candidate(row).fts = row.rank / rows[0].rank
+  }
+  return [...matches.values()]
+}

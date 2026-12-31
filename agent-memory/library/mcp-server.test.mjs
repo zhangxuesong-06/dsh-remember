@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import { once } from 'node:events'
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { resolvePaths } from './config.mjs'
+import { createMcpHandler } from './mcp-server.mjs'
+import { LIBRARY_TOOLS } from './mcp-tools.mjs'
+import { openLibraryDb } from './catalog/db.mjs'
+import { recordCardDemoted } from './catalog/cards.mjs'
+
+function sandbox() {
+  const temp = fs.mkdtempDisposableSync(path.join(os.tmpdir(), 'library-'))
+  const opts = { repoRoot: temp.path, env: {}, includeLegacy: false }
+  function write(name, rows, append = false) {
+    const file = path.join(temp.path, name)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    const data = rows.map(row => typeof row === 'string' ? row : JSON.stringify(row)).join('\n') + '\n'
+    fs.writeFileSync(file, data, { flag: append ? 'a' : 'w' })
+    return file
+  }
+  return { ...resolvePaths(opts), opts, write, [Symbol.dispose]: () => temp.remove() }
+}
+
+function rpc(method, params = {}, id = 42) {
+  return { jsonrpc: '2.0', id, method, params }
+}
+
+async function call(handler, name, args = {}) {
+  const reply = await handler.handleMessage(rpc('tools/call', { name, arguments: args }))
+  assert.equal(reply.result.isError, undefined, reply.result.content[0].text)
+  return JSON.parse(reply.result.content[0].text)
+}
+
+test('handshake is lazy, notification-safe and only lists library tools', async () => {
+  using box = sandbox()
+  const handler = createMcpHandler(box.opts)
+  try {
+    const init = await handler.handleMessage(rpc('initialize', { protocolVersion: '2025-11-25' }, 0))
+    assert.equal(init.id, 0)
+    assert.equal(init.result.serverInfo.name, 'agent-memory-library')
+    assert.equal(init.result.protocolVersion, '2025-11-25')
+    assert.equal(await handler.handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null)
+    assert.deepEqual((await handler.handleMessage(rpc('ping'))).result, {})
+    const tools = (await handler.handleMessage(rpc('tools/list'))).result.tools
+    assert.deepEqual(tools, LIBRARY_TOOLS)
+    assert.deepEqual(tools.map(t => t.name).sort(), ['archive', 'read', 'recall', 'remember', 'shelves', 'stats', 'trace'].map(s => 'library_' + s))
+    assert.ok(tools.every(t => t.inputSchema.type === 'object'))
+    assert.equal((await handler.handleMessage(rpc('server/discover'))).error.code, -32601)
+    assert.equal((await handler.handleMessage(rpc('tools/call', { name: 'memory_method_read' }))).error.code, -32602)
+    assert.deepEqual((await call(handler, 'library_shelves')).shelves, [])
+    assert.equal(fs.existsSync(box.libraryDir), false)
+  } finally {
+    handler.close()
+  }
+})
+
+test('stdio CLI answers separate JSON lines with no database import or legacy tools during discovery', () => {
+  using box = sandbox()
+  const input = [rpc('initialize'), rpc('tools/list'), rpc('ping')].map(item => JSON.stringify(item)).join('\n')
+  const child = spawnSync(process.execPath, [path.join(import.meta.dirname, 'mcp-server.mjs'), '--agent', 'zcode'], {
+    input: input + '\n', encoding: 'utf8', env: { ...process.env, AGENT_MEMORY_HOME: box.repoRoot }, timeout: 5000,
+  })
+  assert.equal(child.status, 0, child.stderr)
+  assert.equal(child.stderr, '')
+  const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+  assert.equal(replies.length, 3)
+  assert.equal(replies[0].result.serverInfo.name, 'agent-memory-library')
+  assert.equal(replies[1].result.tools.length, 7)
+  assert.deepEqual(replies[2].result, {})
+  assert.equal(fs.existsSync(box.libraryDir), false)
+})
+
+test('exact literal trace, evidence readback, L2 scope filters and L1 fallback share the same source', async () => {
+  using box = sandbox()
+  const cwd = 'E:/one/adapter'
+  const text = '导出规则 export_id-v2 + "OR" : 原始字面，校验。'
+  const file = box.write('custom/stream.jsonl', [{ who: 'user', workspace: cwd, ts: 345, text, tags: ['raw'] }])
+  const original = fs.readFileSync(file)
+  const handler = createMcpHandler({ ...box.opts, agent: 'codex' })
+  try {
+    const first = await call(handler, 'library_trace', { query: 'export_id-v2 + "OR"' })
+    assert.equal(first.matches[0].ref, 'custom:1')
+    assert.equal(first.matches[0].who, 'user')
+    assert.equal(first.matches[0].ts, 345)
+    assert.equal((await call(handler, 'library_trace', { query: 'EXPORT_ID-v2' })).matches.length, 0)
+    const archived = await call(handler, 'library_archive', {
+      title: '复核', summary: '导出规则要求原文。', kind: 'playbook', cwd, evidence_refs: ['custom:1'],
+      anchors: { file: ['src/export.mjs'] },
+    })
+    const recalled = await call(handler, 'library_recall', { query: '导出规则', cwd, kind: 'playbook' })
+    assert.equal(recalled.cards[0].id, archived.card.id)
+    assert.equal(recalled.chunks[0].ref, 'custom:1')
+    for (const filters of [{ cwd: 'D:/two/adapter' }, { scope: 'global' }, { kind: 'decision' }]) {
+      assert.deepEqual((await call(handler, 'library_recall', { query: 'src/export.mjs', cwd, ...filters })).cards, [])
+    }
+    const read = await call(handler, 'library_read', { id: archived.card.id })
+    assert.deepEqual(read.evidence[0].raw.tags, ['raw'])
+    assert.equal(read.card.opened_count, 1)
+    assert.equal((await call(handler, 'library_read', { ref: 'custom:1' })).raw.text, text)
+    const stats = await call(handler, 'library_stats')
+    assert.ok(stats.sources.some(item => item.storeKey === 'custom:stream'))
+    assert.equal(stats.mode, 'shadow')
+    assert.equal(stats.cards, 1)
+    assert.equal(stats.onnx, false)
+    assert.deepEqual(fs.readFileSync(file), original)
+  } finally {
+    handler.close()
+  }
+})
+
+test('remember binds its declaration, read restores demoted cards and credits only the latest auto exposure', async () => {
+  using box = sandbox()
+  const handler = createMcpHandler(box.opts)
+  try {
+    const result = await call(handler, 'library_remember', { text: '只在确认后更新测试索引' })
+    assert.equal(result.card.kind, 'decision')
+    const id = result.card.id
+    using db = openLibraryDb(box.dbPath)
+    const log = db.prepare(`INSERT INTO injection_log(ts,mode,adapter,sid,trigger,card_id,hit_channel,score)
+      VALUES(?,?,'codex','s','T1_prompt',?,'anchor',1)`)
+    for (const mode of ['auto', 'auto', 'shadow']) log.run(Date.now(), mode, id)
+    recordCardDemoted(db, id, box)
+    const query = { query: '测试索引' }
+    assert.equal((await call(handler, 'library_recall', query)).cards[0].status, 'demoted')
+    assert.deepEqual((await call(handler, 'library_recall', { ...query, include_demoted: false })).cards, [])
+    const read = await call(handler, 'library_read', { id })
+    assert.equal(read.evidence[0].raw.cardId, id)
+    assert.equal(read.card.status, 'active')
+    assert.deepEqual(db.prepare('SELECT opened FROM injection_log ORDER BY id').all().map(r => r.opened), [0, 1, 0])
+    assert.equal((await call(handler, 'library_stats')).openRate7d, 0.5)
+    const fail = await handler.handleMessage(rpc('tools/call', { name: 'library_read', arguments: { id: 'missing' } }))
+    assert.equal(fail.result.isError, true)
+  } finally {
+    handler.close()
+  }
+})
+
+test('Windows ZCode discovery exits only for the first matching NUL probe', { skip: process.platform !== 'win32' }, async () => {
+  using box = sandbox()
+  const probe = rpc('server/discover', { _meta: {
+    'io.modelcontextprotocol/clientInfo': { name: 'zcode' },
+    'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+  } }, 'server-discover-probe-1')
+  const proc = spawn(process.execPath, [path.join(import.meta.dirname, 'mcp-server.mjs')], {
+    env: { ...process.env, AGENT_MEMORY_HOME: box.repoRoot, ZCODE_PLUGIN_ROOT: box.repoRoot },
+    stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, timeout: 5000,
+  })
+  const output = []
+  proc.stdout.on('data', chunk => output.push(chunk))
+  proc.stdin.write(JSON.stringify(probe) + '\n')
+  const [code] = await once(proc, 'close')
+  assert.equal(code, 0)
+  assert.equal(JSON.parse(Buffer.concat(output)).error.code, -32601)
+  const input = [rpc('ping'), probe, rpc('ping')].map(r => JSON.stringify(r)).join('\n')
+  const normal = spawnSync(process.execPath, [path.join(import.meta.dirname, 'mcp-server.mjs')], {
+    input, encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 5000,
+    env: { ...process.env, AGENT_MEMORY_HOME: box.repoRoot, ZCODE_PLUGIN_ROOT: box.repoRoot },
+  })
+  assert.equal(normal.status, 0)
+  assert.equal(normal.stdout.trim().split(/\r?\n/).length, 3)
+})
