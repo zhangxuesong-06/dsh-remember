@@ -1440,3 +1440,198 @@ test('lock.withOwnerLock reclaims dead-PID and stale-corrupt locks and throws EL
     fs.rmSync(busyLockDir, { recursive: true, force: true })
   }
 })
+
+test('lock.withOwnerLock timeoutMs:0 fails fast with ELOCKED on live lock, contended .reclaim, and transient EPERM/EBUSY', async (t) => {
+  const tmp = makeTempDir(t)
+
+  // Obtain a guaranteed dead PID
+  let deadPid = 999999
+  try {
+    process.kill(deadPid, 0)
+    deadPid = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+      child.on('error', reject)
+      child.on('close', () => resolve(child.pid))
+    })
+  } catch (err) {
+    if (err?.code !== 'ESRCH') {
+      deadPid = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+        child.on('error', reject)
+        child.on('close', () => resolve(child.pid))
+      })
+    }
+  }
+
+  // 1. timeoutMs: 0 against actively held live lock fails fast (< 25ms) with ELOCKED
+  const liveLockDir = path.join(tmp, '.fast-live.lock')
+  fs.mkdirSync(liveLockDir, { recursive: true })
+  fs.writeFileSync(path.join(liveLockDir, 'owner.json'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8')
+  try {
+    let ran = false
+    const t0 = Date.now()
+    assert.throws(
+      () =>
+        withOwnerLock(tmp, '.fast-live.lock', { timeoutMs: 0, busyMessage: 'hook live busy' }, () => {
+          ran = true
+        }),
+      (err) => err instanceof Error && err.code === 'ELOCKED' && err.message === 'hook live busy',
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(ran, false)
+    assert.ok(elapsed < 25, `expected timeoutMs:0 live lock to fail in <25ms, took ${elapsed}ms`)
+  } finally {
+    fs.rmSync(liveLockDir, { recursive: true, force: true })
+  }
+
+  // 2. timeoutMs: 0 against dead lock whose .reclaim is actively held fails fast (< 25ms, no 50ms floor stall)
+  const deadLockDir = path.join(tmp, '.fast-dead.lock')
+  const reclaimLockDir = path.join(tmp, '.fast-dead.lock.reclaim')
+  fs.mkdirSync(deadLockDir, { recursive: true })
+  fs.writeFileSync(path.join(deadLockDir, 'owner.json'), JSON.stringify({ pid: deadPid, ts: Date.now() }), 'utf8')
+  fs.mkdirSync(reclaimLockDir, { recursive: true })
+  fs.writeFileSync(path.join(reclaimLockDir, 'owner.json'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8')
+  try {
+    let ran = false
+    const t0 = Date.now()
+    assert.throws(
+      () =>
+        withOwnerLock(tmp, '.fast-dead.lock', { timeoutMs: 0, busyMessage: 'hook reclaim busy' }, () => {
+          ran = true
+        }),
+      (err) => err instanceof Error && err.code === 'ELOCKED' && err.message === 'hook reclaim busy',
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(ran, false)
+    assert.ok(elapsed < 25, `expected timeoutMs:0 contended .reclaim to fail in <25ms, took ${elapsed}ms`)
+  } finally {
+    fs.rmSync(reclaimLockDir, { recursive: true, force: true })
+    fs.rmSync(deadLockDir, { recursive: true, force: true })
+  }
+
+  // 3. timeoutMs: 0 converts transient EPERM and EBUSY on mkdirSync into ELOCKED (not raw EPERM/EBUSY)
+  for (const transientCode of ['EPERM', 'EBUSY']) {
+    const targetDir = path.join(tmp, `.transient-${transientCode.toLowerCase()}.lock`)
+    const origMkdirSync = fs.mkdirSync
+    fs.mkdirSync = (p, o) => {
+      if (p === targetDir) {
+        throw Object.assign(new Error(`simulated ${transientCode}`), { code: transientCode })
+      }
+      return origMkdirSync.call(fs, p, o)
+    }
+    try {
+      assert.throws(
+        () => withOwnerLock(tmp, path.basename(targetDir), { timeoutMs: 0, busyMessage: 'transient busy' }, () => 'never'),
+        (err) => err instanceof Error && err.code === 'ELOCKED' && err.message === 'transient busy',
+      )
+    } finally {
+      fs.mkdirSync = origMkdirSync
+    }
+  }
+
+  // 4. performReclaim retries transient ENOTEMPTY/EBUSY on rmdirSync without escaping or stranding the lock
+  const retryLockDir = path.join(tmp, '.reclaim-retry.lock')
+  fs.mkdirSync(retryLockDir, { recursive: true })
+  fs.writeFileSync(path.join(retryLockDir, 'owner.json'), JSON.stringify({ pid: deadPid, ts: Date.now() }), 'utf8')
+  const origRmdirSync = fs.rmdirSync
+  let transientFailures = 0
+  fs.rmdirSync = (p, o) => {
+    if (p === retryLockDir && transientFailures < 2) {
+      transientFailures += 1
+      const code = transientFailures === 1 ? 'ENOTEMPTY' : 'EBUSY'
+      throw Object.assign(new Error(`simulated ${code}`), { code })
+    }
+    return origRmdirSync.call(fs, p, o)
+  }
+  try {
+    const res = withOwnerLock(tmp, '.reclaim-retry.lock', { timeoutMs: 2000, staleMs: 30000 }, () => 'reclaimed-after-retry')
+    assert.equal(res, 'reclaimed-after-retry')
+    assert.equal(transientFailures, 2)
+    assert.equal(fs.existsSync(retryLockDir), false)
+  } finally {
+    fs.rmdirSync = origRmdirSync
+    fs.rmSync(retryLockDir, { recursive: true, force: true })
+  }
+})
+
+test('lock.withOwnerLock multi-waiter concurrent dead-PID reclaim cleans up safely without errors or stranded locks', async (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-reclaim-')
+  const lockModuleUrl = pathToFileURL(path.resolve(import.meta.dirname, './lock.mjs')).href
+  const logFile = path.join(tmp, 'reclaim-log.txt')
+
+  let deadPid = 999999
+  try {
+    process.kill(deadPid, 0)
+    deadPid = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+      child.on('error', reject)
+      child.on('close', () => resolve(child.pid))
+    })
+  } catch (err) {
+    if (err?.code !== 'ESRCH') {
+      deadPid = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' })
+        child.on('error', reject)
+        child.on('close', () => resolve(child.pid))
+      })
+    }
+  }
+
+  const workerCode = `
+    import fs from 'node:fs'
+    import { withOwnerLock } from ${JSON.stringify(lockModuleUrl)}
+    const rootDir = process.argv[1]
+    const lockName = process.argv[2]
+    const logPath = process.argv[3]
+    const label = process.argv[4]
+    withOwnerLock(rootDir, lockName, { timeoutMs: 5000, staleMs: 30000 }, () => {
+      fs.appendFileSync(logPath, label + '\\n', 'utf8')
+    })
+  `
+
+  const runWaiter = (lockName, label) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(
+        process.execPath,
+        ['--input-type=module', '-e', workerCode, tmp, lockName, logFile, label],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      let stderr = ''
+      child.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8')
+      })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code !== 0) {
+          reject(new Error(`Waiter ${label} failed with exit ${code}: ${stderr}`))
+          return
+        }
+        resolve()
+      })
+    })
+
+  const rounds = 3
+  const waitersPerRound = 8
+  const lockName = '.multi-dead.lock'
+  const lockDir = path.join(tmp, lockName)
+
+  const t0 = Date.now()
+  for (let round = 0; round < rounds; round++) {
+    fs.mkdirSync(lockDir, { recursive: true })
+    fs.writeFileSync(path.join(lockDir, 'owner.json'), JSON.stringify({ pid: deadPid, ts: Date.now() }), 'utf8')
+
+    await Promise.all(
+      Array.from({ length: waitersPerRound }, (_, idx) => runWaiter(lockName, `r${round}-w${idx}`)),
+    )
+
+    assert.equal(fs.existsSync(lockDir), false, `round ${round}: lock dir must not be stranded`)
+    assert.equal(fs.existsSync(`${lockDir}.reclaim`), false, `round ${round}: reclaim lock dir must not remain`)
+    assert.equal(fs.existsSync(`${lockDir}.waiting`), false, `round ${round}: waiting hint dir must not remain`)
+  }
+  const totalElapsed = Date.now() - t0
+  assert.ok(totalElapsed < 15000, `expected all rounds to finish far below 30s staleMs, took ${totalElapsed}ms`)
+
+  const lines = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/)
+  assert.equal(lines.length, rounds * waitersPerRound)
+  assert.equal(new Set(lines).size, rounds * waitersPerRound)
+})
