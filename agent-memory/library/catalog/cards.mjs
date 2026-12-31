@@ -1,0 +1,353 @@
+import { createHash, randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { tok } from '../../../tools/mem-tokenize.mjs'
+import { workspaceInfo } from '../config.mjs'
+import { appendCardEvent } from '../ledger/cards-log.mjs'
+import { parseRef, readByRef, readIncremental } from '../ledger/reader.mjs'
+import { expandCardAnchors } from './anchors.mjs'
+import { verifyPath, withTransaction } from './db.mjs'
+
+const ACTIONS = { create: 'created', append_evidence: 'appended', supersede: 'superseded' }
+const KINDS = ['playbook', 'dead_end', 'decision', 'open_thread']
+const unique = items => [...new Set(items)]
+
+export function stableCardId(seed) {
+  return 'C-' + createHash('sha256').update(String(seed)).digest('hex').slice(0, 8)
+}
+
+export function ftsQuery(text) {
+  // Quoted terms keep punctuation, operators and user input out of FTS syntax.
+  return unique(tok(text)).filter(term => term.length <= 128).slice(0, 32)
+    .map(term => '"' + term + '"').join(' OR ')
+}
+
+function list(value = []) {
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) {
+    throw new TypeError('Expected an array of non-empty strings')
+  }
+  return unique(value.map(item => item.trim()))
+}
+
+function field(text, limit) {
+  if (typeof text !== 'string') throw new TypeError('Expected card text')
+  return Array.from(text.trim()).slice(0, limit).join('')
+}
+
+function normalizeCard(input, origin) {
+  const title = field(input.title, 60)
+  const summary = field(input.summary, 160)
+  if (!title || !summary || !KINDS.includes(input.kind)) throw new Error('Invalid card kind, title or summary')
+  const cwd = input.cwd || input.workspace || ''
+  const anchors = expandCardAnchors(input.anchors, { cwd })
+  const ws = workspaceInfo(cwd)
+  const ws_hash = ws.wsHash || input.ws_hash || input.wsHash || ''
+  const ws_name = ws.wsName || input.ws_name || input.wsName || ''
+  const scoped = anchors.some(a => a.type === 'file' || a.type === 'dir') && (ws_hash || ws_name)
+  const scope = input.scope ?? (scoped ? 'workspace' : 'global')
+  if (!['workspace', 'global'].includes(scope) || (scope === 'workspace' && !ws_hash && !ws_name)) {
+    throw new Error('Invalid scope or missing workspace')
+  }
+  const confidence = input.confidence ?? 0.8
+  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) throw new Error('Invalid confidence')
+  return {
+    kind: input.kind, title, summary, action_hint: field(input.action_hint ?? '', 100),
+    conditions: list(input.conditions), exclusions: list(input.exclusions),
+    anchors, evidence_refs: list(input.evidence_refs), pinned: input.pinned ? 1 : 0,
+    origin, scope, ws_hash, ws_name, confidence, source: String(input.source ?? ''),
+  }
+}
+
+export function getCard(db, id) {
+  const row = db.prepare('SELECT * FROM cards WHERE id=?').get(id)
+  if (!row) return null
+  const { evidence_json, exclusions_json, conditions_json, pending_event, ...card } = row
+  const anchors = db.prepare(`SELECT anchor_type AS type, anchor_key AS key, weight
+    FROM card_anchors WHERE card_id=? ORDER BY rowid`).all(id)
+  return {
+    ...card, anchors, evidence_refs: JSON.parse(evidence_json),
+    exclusions: JSON.parse(exclusions_json), conditions: JSON.parse(conditions_json),
+  }
+}
+
+function insertCard(db, card, ts) {
+  const result = db.prepare(`INSERT INTO cards (
+    id, kind, status, origin, scope, title, summary, action_hint, conditions_json,
+    exclusions_json, evidence_json, ws_hash, ws_name, source, pinned, confidence,
+    created_ts, updated_ts, injected_count, opened_count, last_used_ts
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    card.id, card.kind, card.status ?? 'active', card.origin, card.scope, card.title, card.summary,
+    card.action_hint, JSON.stringify(card.conditions), JSON.stringify(card.exclusions),
+    JSON.stringify(card.evidence_refs), card.ws_hash, card.ws_name, card.source, card.pinned,
+    card.confidence, card.created_ts ?? ts, ts, card.injected_count ?? 0, card.opened_count ?? 0,
+    card.last_used_ts ?? 0,
+  )
+  const tokens = tok([card.title, card.summary, card.action_hint, ...card.conditions].join(' '))
+  db.prepare('INSERT INTO cards_fts(rowid,card_id,tokens) VALUES(?,?,?)')
+    .run(result.lastInsertRowid, card.id, tokens.join(' '))
+  addAnchors(db, card.id, card.anchors)
+}
+
+function addAnchors(db, id, anchors) {
+  const add = db.prepare(`INSERT OR IGNORE INTO card_anchors(anchor_type,anchor_key,card_id,weight)
+    VALUES(?,?,?,?)`)
+  for (const { type, key, weight } of anchors) add.run(type, key, id, weight)
+}
+
+function extendCard(db, old, extra, ts) {
+  const evidence = unique([...old.evidence_refs, ...extra.evidence_refs])
+  db.prepare('UPDATE cards SET evidence_json=?, updated_ts=?, pinned=max(pinned,?) WHERE id=?')
+    .run(JSON.stringify(evidence), ts, extra.pinned, old.id)
+  addAnchors(db, old.id, extra.anchors)
+}
+
+export function upsertDerivedCard(db, input) {
+  const card = normalizeCard(input, input.origin === 'cold_start' ? 'cold_start' : 'rule_extracted')
+  const refs = card.evidence_refs
+  const find = db.prepare('SELECT 1 FROM l0_chunks WHERE ref=?')
+  if (!refs.length || refs.some(ref => !parseRef(ref) || parseRef(ref).kind === 'cards' || !find.get(ref))) {
+    throw new Error('A derived card needs indexed physical ledger evidence')
+  }
+  const id = input.id ?? stableCardId(JSON.stringify([card.kind, ...refs]))
+  const ts = input.ts ?? Date.now()
+  return withTransaction(db, () => {
+    const old = getCard(db, id)
+    if (!old) {
+      insertCard(db, { ...card, id, status: input.status ?? 'active' }, ts)
+    } else if (old.origin !== 'agent_archived' && old.status !== 'superseded') {
+      const repeated = refs.some(ref => !old.evidence_refs.includes(ref))
+      if (repeated) extendCard(db, old, card, ts)
+      if (old.status === 'draft' && repeated && input.status === 'active') {
+        db.prepare("UPDATE cards SET status='active' WHERE id=?").run(id)
+      }
+    }
+    return getCard(db, id)
+  })
+}
+
+function sameScope(a, b) {
+  if (a.scope !== b.scope) return false
+  if (a.scope === 'global') return true
+  return a.ws_hash || b.ws_hash ? a.ws_hash === b.ws_hash : a.ws_name === b.ws_name
+}
+
+function coreKeys(card) {
+  const hasFile = card.anchors.some(a => a.type === 'file')
+  return card.anchors.filter(a => a.type !== 'basename' && !(hasFile && a.type === 'dir'))
+}
+
+function similar(a, b) {
+  if (a === b) return true
+  // Small edits to polarity, versions or thresholds can reverse a conclusion.
+  const qualifiers = text => (text.match(/不|别|无|禁止|取消|避免|\b(?:no|never|not|avoid|disable)\b|[<>=!]+|\d+/gi) ?? []).join('|')
+  if (qualifiers(a) !== qualifiers(b)) return false
+  const left = new Set(tok(a)), right = new Set(tok(b))
+  const shared = [...left].filter(term => right.has(term)).length
+  return shared > 0 && shared / (left.size + right.size - shared) >= 0.9
+}
+
+function decide(db, card, supersedes) {
+  if (supersedes) {
+    const old = getCard(db, supersedes)
+    if (!old || !sameScope(old, card) || old.status === 'superseded') throw new Error('Invalid supersedes target')
+    return { op: 'supersede', old, conflicts: [] }
+  }
+  const keys = coreKeys(card)
+  const candidates = new Set()
+  const byKey = db.prepare('SELECT card_id FROM card_anchors WHERE anchor_type=? AND anchor_key=?')
+  for (const { type, key } of keys) {
+    for (const row of byKey.all(type, key)) candidates.add(row.card_id)
+  }
+  const query = ftsQuery(card.summary)
+  if (query) {
+    for (const row of db.prepare('SELECT card_id FROM cards_fts WHERE cards_fts MATCH ? ORDER BY rank LIMIT 12').all(query)) {
+      candidates.add(row.card_id)
+    }
+  }
+  const conflicts = []
+  for (const id of candidates) {
+    const old = getCard(db, id)
+    if (!old || old.status !== 'active' || !sameScope(old, card)) continue
+    const existing = coreKeys(old)
+    const shared = keys.filter(a => existing.some(b => a.type === b.type && a.key === b.key)).length
+    if (keys.length || existing.length) {
+      if (shared < Math.max(keys.length, existing.length) / 2) continue
+    } else if (!similar(card.summary, old.summary)) continue
+    const matches = old.kind === card.kind && similar(card.summary, old.summary) &&
+      old.action_hint === card.action_hint && JSON.stringify(old.exclusions) === JSON.stringify(card.exclusions) &&
+      JSON.stringify(old.conditions) === JSON.stringify(card.conditions)
+    if (matches) return { op: 'append_evidence', old, conflicts: [] }
+    conflicts.push(id)
+  }
+  return { op: 'create', conflicts }
+}
+
+function previousEvent(db, event) {
+  if (!event.eventId && !event.dedupeKey) return null
+  return db.prepare('SELECT * FROM card_events WHERE event_id=? OR dedupe_key=?')
+    .get(event.eventId ?? null, event.dedupeKey ?? null)
+}
+
+// Only apply a log entry once. Stop indexing the L0 declaration later must not
+// overwrite feedback gathered since the original, synchronous archive call.
+export function applyCardEvent(db, event, ref) {
+  const { op, cardId, payload } = event
+  const ts = Number.isFinite(event.ts) ? event.ts : 0
+  if (!payload || typeof cardId !== 'string' || typeof event.eventId !== 'string' || previousEvent(db, event)) return false
+  if (payload.base?.id && !getCard(db, payload.base.id)) insertCard(db, payload.base, ts)
+  if (Object.hasOwn(ACTIONS, op)) {
+    const input = payload.card ?? payload
+    const existing = getCard(db, cardId)
+    if (op === 'append_evidence' ? !existing : existing) return false
+    let card
+    try {
+      // P0 also allowed sparse append_evidence and incomplete declarations.
+      const fields = existing ? { ...existing, evidence_refs: [], ...input } : input
+      card = { ...normalizeCard(fields, 'agent_archived'), id: cardId }
+    } catch {
+      return false
+    }
+    if (!card.evidence_refs.length) card.evidence_refs.push(ref)
+    if (op === 'append_evidence') {
+      extendCard(db, existing, card, ts)
+    } else {
+      insertCard(db, card, ts)
+      if (op === 'supersede') {
+        db.prepare(`UPDATE cards SET status='superseded', superseded_by=?, updated_ts=?, pending_event=NULL
+          WHERE id=?`).run(cardId, ts, payload.supersedes)
+      }
+    }
+  } else if (op === 'status_change' || op === 'feedback_snapshot') {
+    if (payload.status && !['active', 'draft', 'demoted', 'archived', 'superseded'].includes(payload.status)) return false
+    db.prepare(`UPDATE cards SET status=coalesce(?, status), injected_count=coalesce(?, injected_count),
+      opened_count=coalesce(?, opened_count), last_used_ts=coalesce(?, last_used_ts), updated_ts=?,
+      pending_event=NULL WHERE id=? AND status!='superseded'`).run(
+      payload.status ?? null, payload.injected_count ?? null, payload.opened_count ?? null,
+      payload.last_used_ts ?? null, ts, cardId,
+    )
+  } else return false
+  db.prepare('INSERT INTO card_events(event_id,dedupe_key,ref,card_id,op) VALUES(?,?,?,?,?)')
+    .run(event.eventId, event.dedupeKey ?? null, ref, cardId, op)
+  return true
+}
+
+export function replayCardsLog(db, cardsLogPath) {
+  verifyPath(cardsLogPath)
+  let count = 0
+  let more
+  do {
+    more = withTransaction(db, () => {
+      const state = db.prepare("SELECT value FROM meta WHERE key='cards_cursor'").get()
+      const cursor = state ? JSON.parse(state.value) : null
+      const batch = readIncremental(cardsLogPath, cursor, { maxPhysicalLines: 2000, maxBytes: 8 * 1024 * 1024 })
+      if (batch.missing || !batch.physicalLines) return false
+      for (const { line, raw } of batch.rows) {
+        if (applyCardEvent(db, raw, 'library:cards:' + line)) count++
+      }
+      const { fileIdentity, byteOffset, lineCount, prefixSha256 } = batch
+      db.prepare("INSERT OR REPLACE INTO meta(key,value) VALUES('cards_cursor',?)")
+        .run(JSON.stringify({ fileIdentity, byteOffset, lineCount, prefixSha256 }))
+      return batch.hasMore
+    })
+  } while (more)
+  return count
+}
+
+function appendAndApply(db, log, event, opts) {
+  verifyPath(log)
+  if (Buffer.byteLength(JSON.stringify(event)) > 2 * 1024 * 1024 - 256) {
+    throw new Error('Card event exceeds the ledger replay limit')
+  }
+  const { record, ref } = appendCardEvent(log, event, opts)
+  if (!applyCardEvent(db, record, ref) && !previousEvent(db, record)) throw new Error('Invalid card event')
+  return { action: ACTIONS[record.op], card: getCard(db, record.cardId), logRef: ref }
+}
+
+export function archiveCard(db, cardsLogPath, input, opts = {}) {
+  const card = normalizeCard(input, 'agent_archived')
+  const lookup = { repoRoot: path.dirname(path.dirname(cardsLogPath)), ...opts }
+  for (const ref of card.evidence_refs) {
+    if (!readByRef(ref, lookup)) throw new Error('Unknown evidence ref: ' + ref)
+  }
+  return withTransaction(db, () => {
+    // Serialize the conflict decision as well as the append. A process that
+    // died after appending may have left a newer decision only in the log.
+    replayCardsLog(db, cardsLogPath)
+    const prior = previousEvent(db, input)
+    if (prior) {
+      return { action: ACTIONS[prior.op], card: getCard(db, prior.card_id), conflicts: [], logRef: prior.ref }
+    }
+    const { op, old, conflicts } = decide(db, card, input.supersedes)
+    const seed = JSON.stringify([card.scope, card.ws_hash || card.ws_name, card.kind, card.title,
+      card.summary, card.anchors, input.supersedes])
+    let cardId = op === 'append_evidence' ? old.id : stableCardId(seed)
+    if (op !== 'append_evidence') {
+      for (let i = 1; getCard(db, cardId); i++) cardId = stableCardId(seed + ':' + i)
+    }
+    const payload = { card, supersedes: input.supersedes ?? null }
+    // A derived card can be referenced before its original source is replayed.
+    if (old && old.origin !== 'agent_archived') payload.base = old
+    const event = { op, cardId, eventId: input.eventId, dedupeKey: input.dedupeKey, payload }
+    return { ...appendAndApply(db, cardsLogPath, event, opts), conflicts }
+  })
+}
+
+function logPath(db, opts) {
+  if (opts.cardsLogPath) return opts.cardsLogPath
+  const location = db.location()
+  if (!location) throw new Error('A cardsLogPath is required for durable feedback')
+  return path.join(path.dirname(location), 'cards.jsonl')
+}
+
+function writeStatus(db, card, opts, eventId) {
+  const { status, injected_count, opened_count, last_used_ts } = card
+  const payload = { status, injected_count, opened_count, last_used_ts }
+  if (card.origin !== 'agent_archived') payload.base = card
+  const event = { op: 'status_change', cardId: card.id, ts: card.updated_ts, payload, eventId }
+  appendAndApply(db, logPath(db, opts), event, opts)
+}
+
+export function flushPendingFeedback(db, opts = {}) {
+  return withTransaction(db, () => {
+    const pending = db.prepare(`SELECT id, pending_event FROM cards
+      WHERE pending_event IS NOT NULL LIMIT ?`).all(opts.limit ?? 200)
+    let flushed = 0
+    for (const { id, pending_event } of pending) {
+      if (Date.now() >= opts.deadlineMs) break
+      writeStatus(db, getCard(db, id), opts, pending_event)
+      flushed++
+    }
+    return flushed
+  })
+}
+
+export function recordCardDemoted(db, id, opts = {}) {
+  return withTransaction(db, () => {
+    const eventId = randomUUID()
+    const result = db.prepare(`UPDATE cards SET status='demoted', updated_ts=?, pending_event=?
+      WHERE id=? AND status='active' AND pinned=0`).run(opts.ts ?? Date.now(), eventId, id)
+    const card = getCard(db, id)
+    if (result.changes && !opts.defer) writeStatus(db, card, opts, eventId)
+    return card
+  })
+}
+
+export function recordCardOpened(db, id, opts = {}) {
+  return withTransaction(db, () => {
+    const before = getCard(db, id)
+    if (!before) return null
+    const pending = db.prepare('SELECT pending_event FROM cards WHERE id=?').get(id).pending_event
+    if (pending) writeStatus(db, before, opts, pending)
+    const promote = before.status === 'demoted' || before.status === 'draft'
+    const ts = opts.ts ?? Date.now()
+    db.prepare(`UPDATE cards SET status=?, opened_count=opened_count+1, injected_count=?,
+      last_used_ts=?, updated_ts=? WHERE id=?`).run(
+      promote ? 'active' : before.status, promote ? 0 : before.injected_count, ts, ts, id,
+    )
+    db.prepare(`UPDATE injection_log SET opened=1 WHERE id=(
+      SELECT id FROM injection_log WHERE card_id=? AND mode='auto' ORDER BY id DESC LIMIT 1
+    )`).run(id)
+    const card = getCard(db, id)
+    if (promote) writeStatus(db, card, opts)
+    return card
+  })
+}

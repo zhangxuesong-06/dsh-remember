@@ -135,6 +135,17 @@ CREATE INDEX IF NOT EXISTS idx_evaluated_ts ON evaluated(ts);
 PRAGMA user_version = 1;
 `
 
+const PROJECTION = `
+CREATE TABLE IF NOT EXISTS card_events (
+  event_id TEXT PRIMARY KEY, dedupe_key TEXT UNIQUE, ref TEXT NOT NULL,
+  card_id TEXT NOT NULL, op TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_fragments (
+  store_key TEXT PRIMARY KEY, size INTEGER NOT NULL, bytes BLOB NOT NULL
+);
+PRAGMA user_version = 2;
+`
+
 // Check the nearest existing ancestor before creating directories. Checking only
 // the final path would already have made changes through a redirected parent.
 export function verifyPath(file) {
@@ -181,8 +192,11 @@ export function openLibraryDb(dbPath, { readOnly = false, profile = 'write', bus
 
 export function ensureSchema(db) {
   const { user_version: version } = db.prepare('PRAGMA user_version').get()
-  if (version > 1) throw new Error('Unsupported library schema version ' + version)
-  if (!version) withTransaction(db, () => db.exec(SCHEMA))
+  if (version > 2) throw new Error('Unsupported library schema version ' + version)
+  if (version < 2) withTransaction(db, () => {
+    if (!version) db.exec(SCHEMA)
+    db.exec(PROJECTION)
+  })
 }
 
 // Synchronous by design. An inner mutation participates in the same commit.
