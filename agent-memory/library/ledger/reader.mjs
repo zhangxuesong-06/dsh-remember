@@ -6,6 +6,7 @@ import { discoverSources } from './sources.mjs'
 
 const PREFIX_BYTES = 4096
 const READ_CHUNK_BYTES = 65536
+const DEFAULT_MAX_LINE_BYTES = 2 * 1024 * 1024
 const SOURCE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
 const POSITIVE_INT_RE = /^[1-9]\d*$/
 
@@ -14,6 +15,7 @@ const STREAM_TYPE_TO_KIND = Object.freeze({
   'assistant/message': 'message',
   'tool/call': 'tool',
   'tool/result': 'tool',
+  'test/observation': 'tool',
   'session/title': 'note',
   artifact: 'artifact',
 })
@@ -80,7 +82,13 @@ function mapSpeaker(raw, descKind = 'stream') {
   if (!who) {
     const rawKind = typeof raw?.kind === 'string' ? raw.kind.trim().toLowerCase() : ''
     const rawType = typeof raw?.type === 'string' ? raw.type.trim().toLowerCase() : ''
-    if (descKind === 'tools' || rawKind === 'tool' || rawType === 'tool/call' || rawType === 'tool/result') {
+    if (
+      descKind === 'tools' ||
+      rawKind === 'tool' ||
+      rawType === 'tool/call' ||
+      rawType === 'tool/result' ||
+      rawType === 'test/observation'
+    ) {
       return 'tool'
     }
   }
@@ -115,6 +123,10 @@ function derivePathsFromRecord(record) {
     addPath(record.path)
   }
 
+  if (record.caseTest && typeof record.caseTest === 'object' && !Array.isArray(record.caseTest)) {
+    addPath(record.caseTest.path)
+  }
+
   return seen.size > 0 ? [...seen] : undefined
 }
 
@@ -123,13 +135,21 @@ function mapKind(sourceDesc, raw) {
   if (descKind === 'cards') return 'card_log'
   if (descKind === 'tools') return 'tool'
 
+  const rawType = typeof raw?.type === 'string' ? raw.type.trim() : ''
+  const rawTypeLower = rawType.toLowerCase()
+
   if (sourceDesc?.source === 'opencode') {
-    return typeof raw?.kind === 'string' && raw.kind.trim() ? raw.kind.trim() : 'message'
+    if (typeof raw?.kind === 'string' && raw.kind.trim()) {
+      return raw.kind.trim()
+    }
+    if (rawTypeLower === 'test/observation') {
+      return 'tool'
+    }
+    return 'message'
   }
 
-  const rawType = typeof raw?.type === 'string' ? raw.type.trim() : ''
-  if (rawType && Object.prototype.hasOwnProperty.call(STREAM_TYPE_TO_KIND, rawType)) {
-    return STREAM_TYPE_TO_KIND[rawType]
+  if (rawTypeLower && Object.prototype.hasOwnProperty.call(STREAM_TYPE_TO_KIND, rawTypeLower)) {
+    return STREAM_TYPE_TO_KIND[rawTypeLower]
   }
   if (typeof raw?.kind === 'string' && raw.kind.trim()) {
     return raw.kind.trim()
@@ -282,17 +302,30 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
     prefixSha256: '',
     rows: [],
     skipped: 0,
+    bytesRead: 0,
+    physicalLines: 0,
+    hasMore: false,
+    budgetExceeded: null,
+    oversizedSkipped: 0,
   }
 
   if (typeof filePath !== 'string' || !filePath.trim()) {
     return missingResult
   }
 
+  const options = opts && typeof opts === 'object' ? opts : {}
   const hasCursor = Boolean(cursor && typeof cursor === 'object')
   const prevOffset = hasCursor && Number.isInteger(cursor.byteOffset) && cursor.byteOffset >= 0 ? cursor.byteOffset : 0
   const prevLineCount = hasCursor && Number.isInteger(cursor.lineCount) && cursor.lineCount >= 0 ? cursor.lineCount : 0
   const prevPrefix = hasCursor && typeof cursor.prefixSha256 === 'string' ? cursor.prefixSha256 : ''
-  const maxRows = opts && Number.isInteger(opts.maxRows) && opts.maxRows > 0 ? opts.maxRows : Infinity
+  const maxRows = Number.isInteger(options.maxRows) && options.maxRows > 0 ? options.maxRows : Infinity
+  const maxPhysicalLines =
+    Number.isInteger(options.maxPhysicalLines) && options.maxPhysicalLines > 0 ? options.maxPhysicalLines : Infinity
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : Infinity
+  const deadlineMs =
+    typeof options.deadlineMs === 'number' && Number.isFinite(options.deadlineMs) ? options.deadlineMs : Infinity
+  const maxLineBytes =
+    Number.isInteger(options.maxLineBytes) && options.maxLineBytes > 0 ? options.maxLineBytes : DEFAULT_MAX_LINE_BYTES
 
   let fd
   try {
@@ -322,53 +355,139 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
     let lineCount = reset ? 0 : prevLineCount
     const rows = []
     let skipped = 0
+    let bytesRead = 0
+    let physicalLines = 0
+    let oversizedSkipped = 0
+    let budgetExceeded = null
+    let hasMore = false
 
     const chunk = Buffer.allocUnsafe(READ_CHUNK_BYTES)
     let carryParts = []
     let carryLen = 0
-    let reachedMax = false
+    let discardingOversized = false
 
-    while (!reachedMax) {
-      const bytesRead = fs.readSync(fd, chunk, 0, READ_CHUNK_BYTES, readPos)
-      if (bytesRead === 0) break
-      readPos += bytesRead
+    if (readPos < stat.size && Date.now() >= deadlineMs) {
+      budgetExceeded = 'deadline'
+      hasMore = true
+    }
 
-      const view = chunk.subarray(0, bytesRead)
+    while (budgetExceeded === null && readPos < stat.size) {
+      if (physicalLines > 0 && Date.now() >= deadlineMs) {
+        budgetExceeded = 'deadline'
+        hasMore = byteOffset < stat.size
+        break
+      }
+
+      let toRead = Math.min(READ_CHUNK_BYTES, stat.size - readPos)
+      if (physicalLines > 0 && Number.isFinite(maxBytes)) {
+        const remainingBytes = maxBytes - bytesRead - carryLen
+        if (remainingBytes <= 0) {
+          budgetExceeded = 'bytes'
+          hasMore = byteOffset < stat.size
+          break
+        }
+        toRead = Math.min(toRead, remainingBytes)
+      }
+
+      const n = fs.readSync(fd, chunk, 0, toRead, readPos)
+      if (n === 0) break
+      readPos += n
+
+      const view = chunk.subarray(0, n)
       let pos = 0
 
       while (pos < view.length) {
         const nlIdx = view.indexOf(0x0a, pos)
         if (nlIdx === -1) {
-          carryParts.push(Buffer.from(view.subarray(pos)))
-          carryLen += view.length - pos
+          const seg = view.subarray(pos)
+          const nextCarryLen = carryLen + seg.length
+
+          if (physicalLines > 0 && Number.isFinite(maxBytes) && bytesRead + nextCarryLen >= maxBytes) {
+            if (readPos < stat.size) {
+              budgetExceeded = 'bytes'
+              hasMore = true
+            }
+            carryParts = []
+            carryLen = 0
+            discardingOversized = false
+            break
+          }
+
+          if (discardingOversized || nextCarryLen >= maxLineBytes) {
+            discardingOversized = true
+            carryParts = []
+            carryLen = nextCarryLen
+          } else {
+            carryParts.push(Buffer.from(seg))
+            carryLen = nextCarryLen
+          }
           break
         }
 
         const segment = view.subarray(pos, nlIdx)
         const rawLineByteLen = carryLen + segment.length + 1
-        let lineBuf
-        if (carryParts.length > 0) {
-          carryParts.push(segment)
-          lineBuf = Buffer.concat(carryParts, carryLen + segment.length)
+
+        if (physicalLines > 0 && bytesRead + rawLineByteLen > maxBytes) {
+          budgetExceeded = 'bytes'
+          hasMore = true
           carryParts = []
           carryLen = 0
-        } else {
-          lineBuf = segment
+          discardingOversized = false
+          break
         }
 
+        const isOversized = discardingOversized || rawLineByteLen > maxLineBytes
+        let lineBuf = null
+        if (!isOversized) {
+          if (carryParts.length > 0) {
+            carryParts.push(segment)
+            lineBuf = Buffer.concat(carryParts, carryLen + segment.length)
+          } else {
+            lineBuf = segment
+          }
+        }
+        carryParts = []
+        carryLen = 0
+        discardingOversized = false
+
         lineCount += 1
+        physicalLines += 1
         byteOffset += rawLineByteLen
+        bytesRead += rawLineByteLen
         pos = nlIdx + 1
 
-        const parsed = parseJsonObjectLine(lineBuf, lineCount === 1)
-        if (parsed.valid) {
-          rows.push({ line: lineCount, raw: parsed.value })
-          if (rows.length >= maxRows) {
-            reachedMax = true
-            break
-          }
-        } else if (!parsed.blank) {
+        if (isOversized) {
           skipped += 1
+          oversizedSkipped += 1
+        } else {
+          const parsed = parseJsonObjectLine(lineBuf, lineCount === 1)
+          if (parsed.valid) {
+            rows.push({ line: lineCount, raw: parsed.value })
+          } else if (!parsed.blank) {
+            skipped += 1
+          }
+        }
+
+        const moreBytesExist = byteOffset < stat.size
+        if (rows.length >= maxRows && moreBytesExist) {
+          budgetExceeded = 'rows'
+          hasMore = true
+          break
+        }
+        if (physicalLines >= maxPhysicalLines && moreBytesExist) {
+          budgetExceeded = 'physical_lines'
+          hasMore = true
+          break
+        }
+        if (bytesRead > maxBytes || (bytesRead >= maxBytes && moreBytesExist)) {
+          budgetExceeded = 'bytes'
+          hasMore = moreBytesExist
+          break
+        }
+        if (Date.now() >= deadlineMs && moreBytesExist) {
+          budgetExceeded = 'deadline'
+          hasMore = true
+          break
         }
       }
     }
@@ -384,6 +503,11 @@ export function readIncremental(filePath, cursor = null, opts = {}) {
       prefixSha256,
       rows,
       skipped,
+      bytesRead,
+      physicalLines,
+      hasMore,
+      budgetExceeded,
+      oversizedSkipped,
     }
   } catch {
     return missingResult
@@ -425,7 +549,21 @@ export function normalizeRecord(sourceDesc, line, raw) {
     record.command ??
     record.testCommand ??
     (typeof record.input?.command === 'string' ? record.input.command : undefined)
-  const paths = Array.isArray(record.paths) ? record.paths : derivePathsFromRecord(record)
+  let paths = Array.isArray(record.paths) ? record.paths : derivePathsFromRecord(record)
+  const caseTestPath =
+    record.caseTest &&
+    typeof record.caseTest === 'object' &&
+    !Array.isArray(record.caseTest) &&
+    typeof record.caseTest.path === 'string'
+      ? record.caseTest.path.trim()
+      : ''
+  if (caseTestPath && Array.isArray(record.paths) && !paths.includes(caseTestPath)) {
+    paths = [...paths, caseTestPath]
+  }
+  const sourceExitCode =
+    typeof record.source?.exitCode === 'number' && Number.isFinite(record.source.exitCode)
+      ? record.source.exitCode
+      : undefined
 
   const meta = {}
   const metaPairs = [
@@ -435,12 +573,21 @@ export function normalizeRecord(sourceDesc, line, raw) {
     ['phase', record.phase],
     ['status', record.status],
     ['callId', record.callId ?? record.callID ?? record.call_id],
+    ['callEventID', record.callEventID ?? record.callEventId ?? record.call_event_id],
+    ['paired', record.paired],
     ['command', command],
     ['input', record.input],
+    ['output', record.output],
+    ['stdout', record.stdout],
+    ['stderr', record.stderr],
     ['paths', paths],
     ['files', Array.isArray(record.files) ? record.files : undefined],
+    ['fileOp', record.fileOp],
+    ['durationMs', record.durationMs],
     ['evidence', record.evidence],
-    ['exitCode', record.exitCode ?? record.exit_code],
+    ['caseTest', record.caseTest],
+    ['testHash', record.testHash],
+    ['exitCode', record.exitCode ?? record.exit_code ?? sourceExitCode],
     ['error', record.error],
     ['testPath', record.testPath],
     ['testCommand', record.testCommand],

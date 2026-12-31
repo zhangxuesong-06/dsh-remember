@@ -386,6 +386,11 @@ test('reader.readIncremental handles missing file, BOM, CRLF, corrupt middle lin
     prefixSha256: '',
     rows: [],
     skipped: 0,
+    bytesRead: 0,
+    physicalLines: 0,
+    hasMore: false,
+    budgetExceeded: null,
+    oversizedSkipped: 0,
   })
 
   // Review Focus #1: UTF-8 BOM + CRLF + corrupt line 2 + valid line 3 + unterminated partial line 4
@@ -1634,4 +1639,606 @@ test('lock.withOwnerLock multi-waiter concurrent dead-PID reclaim cleans up safe
   const lines = fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/)
   assert.equal(lines.length, rounds * waitersPerRound)
   assert.equal(new Set(lines).size, rounds * waitersPerRound)
+})
+
+// ============================================================================
+// 6. Task 1-P0-Closure Tests
+// ============================================================================
+
+test('cards-log heals unterminated trailing valid JSON line on retry without duplication and isolates corrupt tails', (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-closure-tail-')
+
+  // 1. Single valid JSON card event written without trailing \n (crash right before \n)
+  const validSinglePath = path.join(tmp, 'single-valid', 'cards.jsonl')
+  fs.mkdirSync(path.dirname(validSinglePath), { recursive: true })
+  const initialRecord = {
+    v: 1,
+    eventId: 'evt-unterm-1',
+    dedupeKey: 'dk:unterm:1',
+    op: 'create',
+    cardId: 'C-unterm-1',
+    ts: 5001,
+    payload: { title: 'Crash before newline' },
+  }
+  fs.writeFileSync(validSinglePath, JSON.stringify(initialRecord), 'utf8')
+
+  const retry = appendCardEvent(validSinglePath, {
+    eventId: 'evt-unterm-1',
+    dedupeKey: 'dk:unterm:1',
+    op: 'create',
+    cardId: 'C-unterm-1',
+    ts: 5002,
+    payload: { title: 'Retry after crash' },
+  })
+  assert.equal(retry.line, 1)
+  assert.equal(retry.ref, 'library:cards:1')
+  assert.equal(retry.deduplicated, true)
+  assert.equal(retry.record.eventId, 'evt-unterm-1')
+  assert.equal(retry.record.payload.title, 'Crash before newline')
+
+  const rawSingle = fs.readFileSync(validSinglePath, 'utf8')
+  assert.equal(rawSingle.endsWith('\n'), true, 'healed file must end with trailing newline')
+  assert.equal(rawSingle.split('\n').filter(Boolean).length, 1, 'must leave exactly 1 line in cards.jsonl')
+  const replayedSingle = readCardEvents(validSinglePath)
+  assert.equal(replayedSingle.length, 1)
+  assert.equal(replayedSingle[0].line, 1)
+
+  // 2. UTF-8 BOM + valid JSON card event without trailing \n heals and deduplicates cleanly
+  const bomSinglePath = path.join(tmp, 'bom-valid', 'cards.jsonl')
+  fs.mkdirSync(path.dirname(bomSinglePath), { recursive: true })
+  fs.writeFileSync(bomSinglePath, '\uFEFF' + JSON.stringify(initialRecord), 'utf8')
+  const bomRetry = appendCardEvent(bomSinglePath, {
+    dedupeKey: 'dk:unterm:1',
+    op: 'create',
+    cardId: 'C-unterm-1',
+    ts: 5003,
+    payload: { title: 'BOM retry' },
+  })
+  assert.equal(bomRetry.line, 1)
+  assert.equal(bomRetry.deduplicated, true)
+  assert.equal(readCardEvents(bomSinglePath).length, 1)
+
+  // 3. Multi-line file with line 1 terminated and line 2 valid JSON without \n
+  const multiValidPath = path.join(tmp, 'multi-valid', 'cards.jsonl')
+  fs.mkdirSync(path.dirname(multiValidPath), { recursive: true })
+  const line1Rec = {
+    v: 1,
+    eventId: 'evt-m1',
+    op: 'create',
+    cardId: 'C-m1',
+    ts: 5100,
+    payload: { title: 'Line 1' },
+  }
+  const line2Rec = {
+    v: 1,
+    eventId: 'evt-m2',
+    dedupeKey: 'dk:m2',
+    op: 'append_evidence',
+    cardId: 'C-m1',
+    ts: 5101,
+    payload: { evidenceRefs: ['zcode:10'] },
+  }
+  fs.writeFileSync(multiValidPath, JSON.stringify(line1Rec) + '\n' + JSON.stringify(line2Rec), 'utf8')
+  const multiRetry = appendCardEvent(multiValidPath, {
+    eventId: 'evt-m2-retry',
+    dedupeKey: 'dk:m2',
+    op: 'append_evidence',
+    cardId: 'C-m1',
+    ts: 5102,
+    payload: { evidenceRefs: ['zcode:10'] },
+  })
+  assert.equal(multiRetry.line, 2)
+  assert.equal(multiRetry.ref, 'library:cards:2')
+  assert.equal(multiRetry.deduplicated, true)
+  assert.equal(multiRetry.record.eventId, 'evt-m2')
+  assert.equal(readCardEvents(multiValidPath).length, 2)
+
+  // 4. Truncated/corrupt unterminated line 1 followed by appendCardEvent -> cleanly on line 2
+  const corruptOnlyPath = path.join(tmp, 'corrupt-only', 'cards.jsonl')
+  fs.mkdirSync(path.dirname(corruptOnlyPath), { recursive: true })
+  fs.writeFileSync(corruptOnlyPath, '{"v":1,"eventId":"evt-trunc","op":"cre', 'utf8')
+
+  const afterCorrupt = appendCardEvent(corruptOnlyPath, {
+    eventId: 'evt-after-corrupt',
+    dedupeKey: 'dk:after-corrupt',
+    op: 'create',
+    cardId: 'C-recovered',
+    ts: 5200,
+    payload: { title: 'Recovered cleanly on line 2' },
+  })
+  assert.equal(afterCorrupt.line, 2)
+  assert.equal(afterCorrupt.ref, 'library:cards:2')
+  assert.equal(afterCorrupt.deduplicated, false)
+
+  const rawCorrupt = fs.readFileSync(corruptOnlyPath, 'utf8')
+  const rawCorruptLines = rawCorrupt.split('\n')
+  assert.equal(rawCorruptLines[0], '{"v":1,"eventId":"evt-trunc","op":"cre', 'existing corrupt bytes must not be altered')
+  assert.equal(JSON.parse(rawCorruptLines[1]).cardId, 'C-recovered')
+  assert.equal(rawCorruptLines[2], '', 'file ends with trailing newline')
+
+  const replayedCorrupt = readCardEvents(corruptOnlyPath)
+  assert.equal(replayedCorrupt.length, 1)
+  assert.equal(replayedCorrupt[0].line, 2)
+  assert.equal(replayedCorrupt[0].ref, 'library:cards:2')
+
+  // Retrying the newly appended event after corrupt line 1 still deduplicates to line 2
+  const retryAfterCorrupt = appendCardEvent(corruptOnlyPath, {
+    dedupeKey: 'dk:after-corrupt',
+    op: 'create',
+    cardId: 'C-recovered',
+    ts: 5201,
+    payload: { title: 'Retry line 2' },
+  })
+  assert.equal(retryAfterCorrupt.line, 2)
+  assert.equal(retryAfterCorrupt.deduplicated, true)
+
+  // 5. Valid line 1 + corrupt unterminated line 2 -> retry of line 1 deduplicates; new event lands on line 3
+  const mixedCorruptPath = path.join(tmp, 'mixed-corrupt', 'cards.jsonl')
+  fs.mkdirSync(path.dirname(mixedCorruptPath), { recursive: true })
+  fs.writeFileSync(mixedCorruptPath, JSON.stringify(line1Rec) + '\n{"v":1,"op":"broken', 'utf8')
+
+  const dedupeBeforeTail = appendCardEvent(mixedCorruptPath, {
+    eventId: 'evt-m1',
+    op: 'create',
+    cardId: 'C-m1',
+    ts: 5300,
+    payload: { title: 'Line 1 retry' },
+  })
+  assert.equal(dedupeBeforeTail.line, 1)
+  assert.equal(dedupeBeforeTail.deduplicated, true)
+
+  const line3Append = appendCardEvent(mixedCorruptPath, {
+    op: 'status_change',
+    cardId: 'C-m1',
+    ts: 5301,
+    payload: { status: 'active' },
+  })
+  assert.equal(line3Append.line, 3)
+  assert.equal(line3Append.ref, 'library:cards:3')
+  assert.equal(line3Append.deduplicated, false)
+  const mixedReplay = readCardEvents(mixedCorruptPath)
+  assert.deepEqual(
+    mixedReplay.map((x) => ({ line: x.line, op: x.event.op })),
+    [
+      { line: 1, op: 'create' },
+      { line: 3, op: 'status_change' },
+    ],
+  )
+
+  // 6. Same-size in-place rewrite invalidates warm in-process key index even across un-deduped appends
+  const rewritePath = path.join(tmp, 'same-size-rewrite', 'cards.jsonl')
+  const orig = appendCardEvent(rewritePath, {
+    eventId: 'evt-orig-001',
+    dedupeKey: 'dk:orig:001',
+    op: 'create',
+    cardId: 'C-orig-001',
+    ts: 6001,
+    payload: { title: 'AAAA' },
+  })
+  assert.equal(orig.line, 1)
+  const origRaw = fs.readFileSync(rewritePath, 'utf8')
+  const replacedRaw = origRaw.replace('evt-orig-001', 'evt-diff-001').replace('dk:orig:001', 'dk:diff:001')
+  assert.equal(Buffer.byteLength(replacedRaw, 'utf8'), Buffer.byteLength(origRaw, 'utf8'))
+  fs.writeFileSync(rewritePath, replacedRaw, 'utf8')
+
+  const afterRewritePlain = appendCardEvent(rewritePath, {
+    op: 'status_change',
+    cardId: 'C-orig-001',
+    ts: 6002,
+    payload: { status: 'active' },
+  })
+  assert.equal(afterRewritePlain.line, 2)
+
+  const afterRewriteOldKey = appendCardEvent(rewritePath, {
+    dedupeKey: 'dk:orig:001',
+    op: 'create',
+    cardId: 'C-new-001',
+    ts: 6003,
+    payload: { title: 'Fresh after rewrite' },
+  })
+  assert.equal(afterRewriteOldKey.line, 3)
+  assert.equal(afterRewriteOldKey.deduplicated, false)
+})
+
+test('reader.normalizeRecord preserves ZCode/Codex/OpenCode test-verification and tool-evidence fields', () => {
+  // 1. ZCode failing node --test (status: 'completed', caseTest.passed: false)
+  const zcodeFail = normalizeRecord(
+    { source: 'zcode', kind: 'stream', workspace: '' },
+    101,
+    {
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735700001000,
+      sid: 'zc-test-s1',
+      turn: 't-1',
+      workspace: 'E:\\记忆',
+      tool: 'Bash',
+      status: 'completed',
+      command: 'node --test a.test.mjs',
+      caseTest: { path: 'a.test.mjs', name: 't1', passed: false, sha: 'sha-fail-1' },
+      output: 'not ok 1 - t1\nAssertionError: expected 1 to equal 2',
+      testHash: 'th-abc123',
+      stdout: 'TAP version 13\nnot ok 1 - t1',
+      stderr: 'AssertionError: boom',
+    },
+  )
+  assert.equal(zcodeFail.who, 'tool')
+  assert.equal(zcodeFail.kind, 'tool')
+  assert.equal(zcodeFail.meta.status, 'completed')
+  assert.deepEqual(zcodeFail.meta.caseTest, { path: 'a.test.mjs', name: 't1', passed: false, sha: 'sha-fail-1' })
+  assert.equal(zcodeFail.meta.caseTest.passed, false)
+  assert.equal(zcodeFail.meta.output, 'not ok 1 - t1\nAssertionError: expected 1 to equal 2')
+  assert.equal(zcodeFail.meta.testHash, 'th-abc123')
+  assert.equal(zcodeFail.meta.stdout, 'TAP version 13\nnot ok 1 - t1')
+  assert.equal(zcodeFail.meta.stderr, 'AssertionError: boom')
+  assert.deepEqual(zcodeFail.meta.paths, ['a.test.mjs'])
+
+  // 2. ZCode passing node --test (status: 'completed', caseTest.passed: true)
+  const zcodePass = normalizeRecord(
+    { source: 'zcode', kind: 'stream', workspace: '' },
+    102,
+    {
+      who: 'act',
+      type: 'tool/result',
+      ts: 1735700002000,
+      sid: 'zc-test-s1',
+      turn: 't-2',
+      workspace: 'E:\\记忆',
+      tool: 'Bash',
+      status: 'completed',
+      command: 'node --test a.test.mjs',
+      caseTest: { path: 'a.test.mjs', name: 't1', passed: true, sha: 'sha-pass-1' },
+      output: 'ok 1 - t1',
+    },
+  )
+  assert.equal(zcodePass.meta.status, 'completed')
+  assert.equal(zcodePass.meta.caseTest.passed, true)
+  assert.equal(zcodePass.meta.output, 'ok 1 - t1')
+  assert.deepEqual(zcodePass.meta.paths, ['a.test.mjs'])
+
+  // 3. Codex test/observation (no who/role, source.exitCode: 1, caseTest, output)
+  const codexObs = normalizeRecord(
+    { source: 'codex', kind: 'stream', workspace: '' },
+    103,
+    {
+      type: 'test/observation',
+      ts: 1735700003000,
+      sid: 'codex-s2',
+      turnID: 'turn-obs-1',
+      ws: 'E:\\记忆',
+      caseTest: { path: 'agent-memory/library/ledger/ledger.test.mjs', name: 'budget', passed: false, sha: 'sha-obs' },
+      output: 'FAIL budget (exit 1)',
+      source: { type: 'codex.test_observer', exitCode: 1 },
+    },
+  )
+  assert.equal(codexObs.who, 'tool')
+  assert.equal(codexObs.kind, 'tool')
+  assert.equal(codexObs.meta.exitCode, 1)
+  assert.deepEqual(codexObs.meta.caseTest, {
+    path: 'agent-memory/library/ledger/ledger.test.mjs',
+    name: 'budget',
+    passed: false,
+    sha: 'sha-obs',
+  })
+  assert.equal(codexObs.meta.output, 'FAIL budget (exit 1)')
+  assert.deepEqual(codexObs.meta.paths, ['agent-memory/library/ledger/ledger.test.mjs'])
+
+  // 4. OpenCode tools.jsonl (callEventID, paired, output, fileOp, durationMs, caseTest, source.exitCode: 0)
+  const ocToolEvidence = normalizeRecord(
+    { source: 'opencode', kind: 'tools', workspace: '' },
+    104,
+    {
+      ts: 1735700004000,
+      sid: 'oc-s2',
+      turnID: 'turn-oc-9',
+      ws: '记忆',
+      tool: 'bash',
+      callEventID: 'cevt-77',
+      paired: true,
+      output: 'pass 23 / fail 0',
+      fileOp: 'verify',
+      durationMs: 412,
+      files: [{ path: 'tools/tests/memory.test.mjs' }],
+      caseTest: { path: 'tools/tests/memory.test.mjs', name: 'all', passed: true, sha: 'sha-oc-1' },
+      source: { type: 'opencode.hook', exitCode: 0 },
+    },
+  )
+  assert.equal(ocToolEvidence.who, 'tool')
+  assert.equal(ocToolEvidence.kind, 'tool')
+  assert.equal(ocToolEvidence.meta.callEventID, 'cevt-77')
+  assert.equal(ocToolEvidence.meta.paired, true)
+  assert.equal(ocToolEvidence.meta.output, 'pass 23 / fail 0')
+  assert.equal(ocToolEvidence.meta.fileOp, 'verify')
+  assert.equal(ocToolEvidence.meta.durationMs, 412)
+  assert.equal(ocToolEvidence.meta.exitCode, 0)
+  assert.deepEqual(ocToolEvidence.meta.caseTest, {
+    path: 'tools/tests/memory.test.mjs',
+    name: 'all',
+    passed: true,
+    sha: 'sha-oc-1',
+  })
+  assert.deepEqual(ocToolEvidence.meta.paths, ['tools/tests/memory.test.mjs'], 'caseTest.path must deduplicate with files')
+
+  // 5. callEventId / call_event_id fallback aliases
+  const aliasRec = normalizeRecord(
+    { source: 'dsh', kind: 'tools', workspace: 'ws1' },
+    105,
+    { ts: 10, call_event_id: 'cevt-snake-1', output: 'ok', caseTest: { path: 'x.test.mjs', name: 'x', passed: true } },
+  )
+  assert.equal(aliasRec.meta.callEventID, 'cevt-snake-1')
+  assert.deepEqual(aliasRec.meta.paths, ['x.test.mjs'])
+})
+
+test('reader.readIncremental enforces maxPhysicalLines, maxBytes (with single-line forward progress), maxLineBytes, and deadlineMs', (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-closure-budget-')
+
+  // 1. 401 corrupt lines + 1 valid line with maxPhysicalLines: 200
+  const corruptPath = path.join(tmp, 'corrupt-401.jsonl')
+  const corruptLines = Array.from({ length: 401 }, (_, i) => `{corrupt-line-${i}`)
+  corruptLines.push(JSON.stringify({ who: 'user', text: 'finally-valid-402', ts: 402 }))
+  fs.writeFileSync(corruptPath, corruptLines.join('\n') + '\n', 'utf8')
+
+  const p1 = readIncremental(corruptPath, null, { maxPhysicalLines: 200 })
+  assert.equal(p1.physicalLines, 200)
+  assert.equal(p1.skipped, 200)
+  assert.equal(p1.rows.length, 0)
+  assert.equal(p1.lineCount, 200)
+  assert.equal(p1.budgetExceeded, 'physical_lines')
+  assert.equal(p1.hasMore, true)
+  assert.equal(p1.oversizedSkipped, 0)
+  assert.ok(p1.bytesRead > 0)
+
+  const p2 = readIncremental(corruptPath, p1, { maxPhysicalLines: 200 })
+  assert.equal(p2.physicalLines, 200)
+  assert.equal(p2.skipped, 200)
+  assert.equal(p2.rows.length, 0)
+  assert.equal(p2.lineCount, 400)
+  assert.equal(p2.budgetExceeded, 'physical_lines')
+  assert.equal(p2.hasMore, true)
+
+  const p3 = readIncremental(corruptPath, p2, { maxPhysicalLines: 200 })
+  assert.equal(p3.physicalLines, 2)
+  assert.equal(p3.skipped, 1)
+  assert.equal(p3.rows.length, 1)
+  assert.equal(p3.rows[0].line, 402)
+  assert.equal(p3.rows[0].raw.text, 'finally-valid-402')
+  assert.equal(p3.budgetExceeded, null)
+  assert.equal(p3.hasMore, false)
+
+  // 2. 300 KiB single valid line + normal line with maxBytes: 262144 (forward-progress guarantee)
+  const bigValidPath = path.join(tmp, 'big-300k.jsonl')
+  const payload300k = 'A'.repeat(300 * 1024)
+  writeJsonl(bigValidPath, [
+    { who: 'assistant', text: payload300k, ts: 1 },
+    { who: 'user', text: 'line-2-normal', ts: 2 },
+  ])
+
+  const b1 = readIncremental(bigValidPath, null, { maxBytes: 262144 })
+  assert.equal(b1.rows.length, 1)
+  assert.equal(b1.rows[0].line, 1)
+  assert.equal(b1.rows[0].raw.text.length, 300 * 1024)
+  assert.equal(b1.physicalLines, 1)
+  assert.ok(b1.bytesRead > 262144)
+  assert.equal(b1.budgetExceeded, 'bytes')
+  assert.equal(b1.hasMore, true)
+  assert.equal(b1.oversizedSkipped, 0)
+
+  const b2 = readIncremental(bigValidPath, b1, { maxBytes: 262144 })
+  assert.equal(b2.rows.length, 1)
+  assert.equal(b2.rows[0].line, 2)
+  assert.equal(b2.rows[0].raw.text, 'line-2-normal')
+  assert.equal(b2.budgetExceeded, null)
+  assert.equal(b2.hasMore, false)
+
+  // 3. Multi-line byte budget: 50 x ~2 KiB valid lines with maxBytes: 10240
+  const multiBytesPath = path.join(tmp, 'multi-2k.jsonl')
+  const pad2k = 'x'.repeat(2000)
+  const fiftyRecords = Array.from({ length: 50 }, (_, i) => ({ who: 'user', seq: i + 1, text: `${i + 1}:${pad2k}`, ts: i + 1 }))
+  writeJsonl(multiBytesPath, fiftyRecords)
+
+  const firstBatch = readIncremental(multiBytesPath, null, { maxBytes: 10240 })
+  assert.equal(firstBatch.budgetExceeded, 'bytes')
+  assert.equal(firstBatch.hasMore, true)
+  assert.ok(firstBatch.bytesRead <= 10240, `expected bytesRead <= 10240, got ${firstBatch.bytesRead}`)
+  assert.ok(firstBatch.rows.length >= 4 && firstBatch.rows.length <= 5, `expected 4-5 rows, got ${firstBatch.rows.length}`)
+
+  const collected = [...firstBatch.rows]
+  let cursor = firstBatch
+  let iterations = 1
+  while (cursor.hasMore) {
+    cursor = readIncremental(multiBytesPath, cursor, { maxBytes: 10240 })
+    iterations += 1
+    assert.ok(iterations <= 25, 'must terminate cleanly without stalling')
+    assert.ok(cursor.bytesRead <= 10240, `batch ${iterations} exceeded maxBytes: ${cursor.bytesRead}`)
+    collected.push(...cursor.rows)
+  }
+  assert.equal(cursor.budgetExceeded, null)
+  assert.equal(collected.length, 50)
+  assert.deepEqual(
+    collected.map((r) => r.line),
+    Array.from({ length: 50 }, (_, i) => i + 1),
+  )
+  assert.deepEqual(
+    collected.map((r) => r.raw.seq),
+    Array.from({ length: 50 }, (_, i) => i + 1),
+  )
+
+  // 4. Oversized line exceeding maxLineBytes (10 KiB line and >130 KiB multi-chunk line with maxLineBytes: 4096)
+  const hugeSkipPath = path.join(tmp, 'oversized-skip.jsonl')
+  const tenKibLine = JSON.stringify({ who: 'user', text: 'Z'.repeat(10 * 1024), ts: 1 })
+  const normalAfter = JSON.stringify({ who: 'assistant', text: 'survived-line-2', ts: 2 })
+  fs.writeFileSync(hugeSkipPath, `${tenKibLine}\n${normalAfter}\n`, 'utf8')
+
+  const o1 = readIncremental(hugeSkipPath, null, { maxLineBytes: 4096 })
+  assert.equal(o1.oversizedSkipped, 1)
+  assert.equal(o1.skipped, 1)
+  assert.equal(o1.physicalLines, 2)
+  assert.equal(o1.rows.length, 1)
+  assert.equal(o1.rows[0].line, 2)
+  assert.equal(o1.rows[0].raw.text, 'survived-line-2')
+  assert.equal(o1.hasMore, false)
+  assert.equal(o1.budgetExceeded, null)
+
+  // Multi-chunk (> 64 KiB) oversized corrupt line skipped without buffering full line
+  const multiChunkHugePath = path.join(tmp, 'oversized-multichunk.jsonl')
+  fs.writeFileSync(
+    multiChunkHugePath,
+    `{"broken":"${'Q'.repeat(140 * 1024)}\n${JSON.stringify({ who: 'user', text: 'after-140k', ts: 9 })}\n`,
+    'utf8',
+  )
+  const o2 = readIncremental(multiChunkHugePath, null, { maxLineBytes: 4096 })
+  assert.equal(o2.oversizedSkipped, 1)
+  assert.equal(o2.skipped, 1)
+  assert.equal(o2.rows.length, 1)
+  assert.equal(o2.rows[0].line, 2)
+  assert.equal(o2.rows[0].raw.text, 'after-140k')
+  assert.equal(o2.hasMore, false)
+
+  // 5. deadlineMs budget: already-elapsed deadline stops cleanly with budgetExceeded === 'deadline' and hasMore === true
+  const deadlinePath = path.join(tmp, 'deadline.jsonl')
+  writeJsonl(
+    deadlinePath,
+    Array.from({ length: 10 }, (_, i) => ({ who: 'user', text: `row-${i + 1}`, ts: i + 1 })),
+  )
+  const d1 = readIncremental(deadlinePath, null, { deadlineMs: Date.now() - 10 })
+  assert.equal(d1.budgetExceeded, 'deadline')
+  assert.equal(d1.hasMore, true)
+  assert.ok(d1.rows.length <= 1, 'elapsed deadline must make at most 1-line progress or stop immediately')
+
+  const d2 = readIncremental(deadlinePath, d1)
+  assert.equal(d2.hasMore, false)
+  assert.equal(d2.budgetExceeded, null)
+  assert.equal(d1.rows.length + d2.rows.length, 10)
+})
+
+test('cards-log achieves O(1) append scaling at 10,000 lines and recovers seamlessly if sidecar cursor is deleted', (t) => {
+  const tmp = makeTempDir(t, 'mem-lib-closure-scale-')
+  const repoRoot = path.join(tmp, 'repo')
+  const { cardsLogPath } = resolvePaths({ repoRoot, env: {} })
+  fs.mkdirSync(path.dirname(cardsLogPath), { recursive: true })
+
+  // Seed 10,000 synthetic card events (~2.1 MB)
+  const seedCount = 10000
+  const seedLines = new Array(seedCount)
+  for (let i = 1; i <= seedCount; i++) {
+    seedLines[i - 1] = JSON.stringify({
+      v: 1,
+      eventId: `evt-seed-${i}`,
+      dedupeKey: `dk:seed:${i}`,
+      op: 'create',
+      cardId: `C-seed-${i}`,
+      ts: 1700000000000 + i,
+      payload: {
+        title: `Synthetic benchmark card number ${i}`,
+        summary: `Payload padding for realistic ~215 byte record size #${i} abcdefghijklmnopqrstuvwxyz`,
+      },
+    })
+  }
+  fs.writeFileSync(cardsLogPath, seedLines.join('\n') + '\n', 'utf8')
+  assert.ok(fs.statSync(cardsLogPath).size > 1_800_000, 'precondition: seeded cards.jsonl should be ~2 MB')
+
+  // Warm sidecar cursor and in-process key index
+  const warm1 = appendCardEvent(cardsLogPath, {
+    op: 'create',
+    cardId: 'C-warm-1',
+    ts: 1700000020001,
+    payload: { title: 'warm cursor' },
+  })
+  assert.equal(warm1.line, seedCount + 1)
+
+  const warm2 = appendCardEvent(cardsLogPath, {
+    dedupeKey: 'dk:warm:2',
+    op: 'create',
+    cardId: 'C-warm-2',
+    ts: 1700000020002,
+    payload: { title: 'warm index' },
+  })
+  assert.equal(warm2.line, seedCount + 2)
+
+  const median = (arr) => {
+    const sorted = [...arr].sort((a, b) => a - b)
+    const mid = Math.floor(sorted.length / 2)
+    return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+  }
+
+  // Measure 20 consecutive appends WITHOUT dedupeKey
+  const noDedupeTimes = []
+  let expectedLine = seedCount + 2
+  for (let i = 1; i <= 20; i++) {
+    expectedLine += 1
+    const t0 = performance.now()
+    const res = appendCardEvent(cardsLogPath, {
+      op: 'append_evidence',
+      cardId: `C-bench-plain-${i}`,
+      ts: 1700000030000 + i,
+      payload: { seq: i },
+    })
+    noDedupeTimes.push(performance.now() - t0)
+    assert.equal(res.line, expectedLine)
+    assert.equal(res.deduplicated, false)
+  }
+  const plainMedianMs = median(noDedupeTimes)
+  assert.ok(plainMedianMs < 5, `expected un-deduped 10k-line append median < 5 ms, got ${plainMedianMs.toFixed(3)} ms`)
+
+  // Measure 20 consecutive appends WITH unique dedupeKey
+  const dedupeTimes = []
+  for (let i = 1; i <= 20; i++) {
+    expectedLine += 1
+    const t0 = performance.now()
+    const res = appendCardEvent(cardsLogPath, {
+      dedupeKey: `dk:bench:unique:${i}`,
+      op: 'append_evidence',
+      cardId: `C-bench-dk-${i}`,
+      ts: 1700000040000 + i,
+      payload: { seq: i },
+    })
+    dedupeTimes.push(performance.now() - t0)
+    assert.equal(res.line, expectedLine)
+    assert.equal(res.deduplicated, false)
+  }
+  const dedupeMedianMs = median(dedupeTimes)
+  assert.ok(dedupeMedianMs < 5, `expected warm deduped 10k-line append median < 5 ms, got ${dedupeMedianMs.toFixed(3)} ms`)
+
+  // Warm dedupe hit on an existing seed key
+  const hit = appendCardEvent(cardsLogPath, {
+    dedupeKey: 'dk:seed:5000',
+    op: 'create',
+    cardId: 'C-seed-5000',
+    ts: 1700000050000,
+    payload: { title: 'duplicate' },
+  })
+  assert.equal(hit.line, 5000)
+  assert.equal(hit.deduplicated, true)
+
+  // Verify sidecar cursor file exists, delete it, and confirm seamless recovery of exact line numbers
+  const cursorPath = path.join(path.dirname(cardsLogPath), `.${path.basename(cardsLogPath)}.cursor.json`)
+  assert.equal(fs.existsSync(cursorPath), true, 'sidecar cursor file must exist after appends')
+  fs.rmSync(cursorPath, { force: true })
+  assert.equal(fs.existsSync(cursorPath), false)
+
+  expectedLine += 1
+  const recoveredPlain = appendCardEvent(cardsLogPath, {
+    op: 'status_change',
+    cardId: 'C-after-cursor-delete',
+    ts: 1700000060001,
+    payload: { status: 'active' },
+  })
+  assert.equal(recoveredPlain.line, expectedLine)
+  assert.equal(recoveredPlain.ref, `library:cards:${expectedLine}`)
+  assert.equal(fs.existsSync(cursorPath), true, 'sidecar cursor file must be rebuilt on recovery')
+
+  expectedLine += 1
+  const recoveredDedupe = appendCardEvent(cardsLogPath, {
+    dedupeKey: 'dk:after-cursor-delete',
+    op: 'feedback_snapshot',
+    cardId: 'C-after-cursor-delete',
+    ts: 1700000060002,
+    payload: { helpful: 2 },
+  })
+  assert.equal(recoveredDedupe.line, expectedLine)
+  assert.equal(recoveredDedupe.ref, `library:cards:${expectedLine}`)
+
+  const resolved = readByRef(recoveredDedupe.ref, { repoRoot, env: {} })
+  assert.equal(resolved?.raw.cardId, 'C-after-cursor-delete')
+  assert.equal(resolved?.raw.dedupeKey, 'dk:after-cursor-delete')
 })
