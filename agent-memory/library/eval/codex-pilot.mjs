@@ -38,7 +38,18 @@ const LEGACY_ENV_KEYS = [
   'WORKBUDDY_MEM_HOME',
   'ZCODE_MEM_HOME',
   'AGENT_MEMORY_ONNX_MODEL_DIR',
+  'MEMORY_CASE_SOURCES',
+  'MEMORY_CASE_RECALL',
+  'MEMORY_CASE_RESTORE',
 ]
+
+const OS_ALLOWLIST_ENV_RE = /^(PATH|SYSTEMROOT|SYSTEMDRIVE|WINDIR|COMSPEC|PATHEXT|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL|TERM)$/i
+const STRIPPED_REAL_CODEX_KEYS = new Set([
+  ...LEGACY_ENV_KEYS,
+  'OPENAI_API_KEY',
+  'OPENAI_BASE_URL',
+  'CODEX_API_KEY',
+].map(key => key.toUpperCase()))
 
 function round1(value) {
   return Number(Number(value).toFixed(1))
@@ -81,8 +92,12 @@ function removeDbFiles(dbPath) {
 function createIsolatedEnv(tempRoot, libraryHome, extra = {}) {
   const isolatedHome = path.join(tempRoot, 'isolated-home')
   fs.mkdirSync(isolatedHome, { recursive: true })
-  const env = { ...process.env }
-  for (const key of LEGACY_ENV_KEYS) delete env[key]
+  const stripped = new Set(LEGACY_ENV_KEYS.map(key => key.toUpperCase()))
+  const env = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || stripped.has(key.toUpperCase())) continue
+    env[key] = value
+  }
   return {
     ...env,
     HOME: isolatedHome,
@@ -96,8 +111,128 @@ function createIsolatedEnv(tempRoot, libraryHome, extra = {}) {
   }
 }
 
-function rpc(method, params = {}, id = 1) {
-  return { jsonrpc: '2.0', id, method, params }
+export function buildRealCodexEnv({ codexHome, libraryHome, baseEnv = process.env, extra = {} } = {}) {
+  const resolvedCodexHome = path.resolve(codexHome)
+  const resolvedLibraryHome = path.resolve(libraryHome)
+  const legacyLedger = path.join(resolvedCodexHome, 'legacy-ledger')
+  const appDataDir = path.join(resolvedCodexHome, 'appdata')
+  const localAppDataDir = path.join(resolvedCodexHome, 'local-appdata')
+  const tempDir = path.join(resolvedCodexHome, 'temp')
+  for (const dir of [resolvedCodexHome, legacyLedger, appDataDir, localAppDataDir, tempDir]) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+
+  const env = {}
+  for (const [key, value] of Object.entries(baseEnv ?? {})) {
+    if (value === undefined) continue
+    if (OS_ALLOWLIST_ENV_RE.test(key) && !STRIPPED_REAL_CODEX_KEYS.has(key.toUpperCase())) {
+      env[key] = value
+    }
+  }
+  Object.assign(env, {
+    HOME: resolvedCodexHome,
+    USERPROFILE: resolvedCodexHome,
+    APPDATA: appDataDir,
+    LOCALAPPDATA: localAppDataDir,
+    TEMP: tempDir,
+    TMP: tempDir,
+    CODEX_HOME: resolvedCodexHome,
+    CODEX_MEMORY_HOME: legacyLedger,
+    AGENT_MEMORY_HOME: resolvedLibraryHome,
+    AGENT_MEMORY_INJECT_MODE: 'auto',
+    MEMORY_CASE_RECALL: 'manual',
+    MEMORY_DISABLE_MAINTENANCE: '1',
+    GIT_ALLOW_PROTOCOL: 'file',
+    GIT_TERMINAL_PROMPT: '0',
+    ...extra,
+  })
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase()
+    if (STRIPPED_REAL_CODEX_KEYS.has(upper) && upper !== 'MEMORY_CASE_RECALL') {
+      delete env[key]
+    }
+  }
+  return env
+}
+
+export function buildRealCodexExecArgs({ endpoint, sandboxMode = 'read-only', platform = process.platform } = {}) {
+  const args = [
+    'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--trust', '--sandbox', sandboxMode,
+    '-c', 'approval_policy="never"',
+  ]
+  if (platform === 'win32') {
+    args.push('-c', 'windows.sandbox="unelevated"')
+  }
+  args.push(
+    '-m', 'gpt-5',
+    '-c', 'model_provider="probe"',
+    '-c', 'model_providers.probe.name="Probe"',
+    '-c', `model_providers.probe.base_url="${endpoint}"`,
+    '-c', 'model_providers.probe.wire_api="responses"',
+  )
+  return args
+}
+
+function hasCommandOnPath(command, env = process.env, platform = process.platform) {
+  const pathKey = Object.keys(env ?? {}).find(key => key.toLowerCase() === 'path')
+  const rawPath = pathKey ? String(env[pathKey] ?? '') : ''
+  if (!rawPath) return false
+  const dirs = rawPath.split(path.delimiter).filter(Boolean)
+  const pathextKey = Object.keys(env ?? {}).find(key => key.toLowerCase() === 'pathext')
+  const exts = platform === 'win32'
+    ? String((pathextKey && env[pathextKey]) || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : ['']
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const name = platform === 'win32' && !command.toLowerCase().endsWith(ext.toLowerCase())
+        ? command + ext
+        : command
+      try {
+        if (fs.statSync(path.join(dir, name)).isFile()) return true
+      } catch {}
+    }
+  }
+  return false
+}
+
+export function selectReadProbeCommands({
+  platform = process.platform,
+  env = process.env,
+  hasRg,
+  targetA = 'src/pilot-target-a.mjs',
+  targetB = 'src/pilot-target-b.mjs',
+  marker = 'PILOT_MARKER',
+} = {}) {
+  const rgAvailable = typeof hasRg === 'boolean' ? hasRg : hasCommandOnPath('rg', env, platform)
+  if (platform === 'win32') {
+    return [
+      rgAvailable ? `rg -n "${marker}" ${targetA}` : `Select-String -Pattern "${marker}" -Path ${targetA}`,
+      `Get-Content ${targetB}`,
+    ]
+  }
+  return [
+    rgAvailable ? `rg -n "${marker}" ${targetA}` : `grep -n "${marker}" ${targetA}`,
+    `cat ${targetB}`,
+  ]
+}
+
+export function formatRpcMessage(method, params, id, { omitJsonRpc = false } = {}) {
+  const msg = omitJsonRpc ? {} : { jsonrpc: '2.0' }
+  if (id !== undefined) msg.id = id
+  msg.method = method
+  if (params !== undefined) msg.params = params
+  return msg
+}
+
+export function resolveCodexExecutable(codexExe) {
+  if (typeof codexExe !== 'string' || !codexExe.trim()) {
+    throw new Error('Missing codexExe path for real Codex CLI pilot')
+  }
+  const resolved = path.resolve(codexExe.trim())
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new Error(`Codex executable not found: ${resolved}`)
+  }
+  return resolved
 }
 
 function createProcessTracker() {
@@ -109,8 +244,22 @@ function createProcessTracker() {
     const child = spawn(command, args, { windowsHide: true, ...options })
     if (Number.isInteger(child.pid) && child.pid > 0) pidSet.add(child.pid)
     active.add(child)
+    let pipeDrainTimer = null
+    const destroyPipes = () => {
+      try { child.stdout?.destroy() } catch {}
+      try { child.stderr?.destroy() } catch {}
+    }
+    // On Windows an inherited stdio pipe in a grandchild can stay open after the child exits.
+    child.once('exit', () => {
+      pipeDrainTimer = setTimeout(destroyPipes, 150)
+      pipeDrainTimer.unref?.()
+    })
     const closed = new Promise(resolve => {
       const done = () => {
+        if (pipeDrainTimer) {
+          clearTimeout(pipeDrainTimer)
+          pipeDrainTimer = null
+        }
         active.delete(child)
         resolve()
       }
@@ -130,12 +279,10 @@ function createProcessTracker() {
         child.once('error', resolve)
       }
     })
-    if (child.exitCode !== null || child.signalCode !== null) {
-      await closed
-      return
+    const destroyPipes = () => {
+      try { child.stdout?.destroy() } catch {}
+      try { child.stderr?.destroy() } catch {}
     }
-    try { child.stdin?.end() } catch {}
-
     const waitBounded = ms => new Promise(resolve => {
       let settled = false
       const timer = setTimeout(() => {
@@ -153,11 +300,24 @@ function createProcessTracker() {
       })
     })
 
-    if (await waitBounded(graceMs)) return
-    try { child.kill() } catch {}
-    if (await waitBounded(2000)) return
-    try { child.kill('SIGKILL') } catch {}
-    await waitBounded(1000)
+    if (child.exitCode !== null || child.signalCode !== null) {
+      destroyPipes()
+      await waitBounded(250)
+      return
+    }
+
+    child.once('exit', destroyPipes)
+    try {
+      try { child.stdin?.end() } catch {}
+      if (await waitBounded(graceMs)) return
+      try { child.kill() } catch {}
+      if (await waitBounded(2000)) return
+      try { child.kill('SIGKILL') } catch {}
+      await waitBounded(1000)
+    } finally {
+      child.off('exit', destroyPipes)
+      destroyPipes()
+    }
   }
 
   async function terminateAll() {
@@ -172,7 +332,7 @@ function createProcessTracker() {
   }
 }
 
-function startJsonRpcClient(command, args, { env, cwd, tracker }) {
+function startJsonRpcClient(command, args, { env, cwd, tracker, omitJsonRpc = false }) {
   const child = tracker.spawnTracked(command, args, {
     cwd,
     env,
@@ -184,6 +344,7 @@ function startJsonRpcClient(command, args, { env, cwd, tracker }) {
   let stderr = ''
   let closed = false
 
+  child.stdin.on('error', () => {})
   child.stderr.setEncoding('utf8')
   child.stderr.on('data', chunk => { stderr += chunk })
 
@@ -226,7 +387,7 @@ function startJsonRpcClient(command, args, { env, cwd, tracker }) {
       }, timeoutMs)
       pending.set(id, { resolve, reject, timer })
       try {
-        child.stdin.write(JSON.stringify(rpc(method, params, id)) + '\n')
+        child.stdin.write(JSON.stringify(formatRpcMessage(method, params, id, { omitJsonRpc })) + '\n')
       } catch (err) {
         pending.delete(id)
         clearTimeout(timer)
@@ -237,7 +398,7 @@ function startJsonRpcClient(command, args, { env, cwd, tracker }) {
 
   function notify(method, params) {
     if (closed) return
-    const payload = params === undefined ? { jsonrpc: '2.0', method } : { jsonrpc: '2.0', method, params }
+    const payload = formatRpcMessage(method, params, undefined, { omitJsonRpc })
     try {
       child.stdin.write(JSON.stringify(payload) + '\n')
     } catch {}
@@ -1133,7 +1294,12 @@ async function trustPluginHooks(codexExe, codexHome, cwd, env, pluginIds, tracke
   const targetIds = new Set(pluginIds)
 
   async function inspectHooks() {
-    const client = startJsonRpcClient(codexExe, ['app-server', '--stdio'], { cwd, env, tracker })
+    const client = startJsonRpcClient(codexExe, ['app-server', '--stdio'], {
+      cwd,
+      env,
+      tracker,
+      omitJsonRpc: true,
+    })
     try {
       const init = await client.request('initialize', {
         clientInfo: { name: 'memory-library-pilot', version: '0.1.0' },
@@ -1170,6 +1336,9 @@ async function trustPluginHooks(codexExe, codexHome, cwd, env, pluginIds, tracke
   }
 
   const verified = await inspectHooks()
+  if (verified.length !== hooks.length) {
+    throw new Error(`Hook count changed after trust registration: expected ${hooks.length}, got ${verified.length}`)
+  }
   const untrusted = verified.filter(h => h.trustStatus !== 'trusted')
   if (untrusted.length > 0) {
     throw new Error(`Hooks failed trust verification: ${JSON.stringify(untrusted.map(h => [h.pluginId, h.eventName, h.trustStatus]))}`)
@@ -1211,12 +1380,7 @@ function sendSseResponse(res, responseId, output, deltaText) {
 
 export async function runRealCodexCliPilot(opts = {}) {
   const { codexExe, pairs = 3, repoRoot = DEFAULT_REPO_ROOT } = opts ?? {}
-  if (typeof codexExe !== 'string' || !codexExe.trim()) {
-    throw new Error('Missing codexExe path for real Codex CLI pilot')
-  }
-  if (!fs.existsSync(codexExe) || !fs.statSync(codexExe).isFile()) {
-    throw new Error(`Codex executable not found: ${codexExe}`)
-  }
+  const resolvedCodexExe = resolveCodexExecutable(codexExe)
   if (!Number.isInteger(pairs) || pairs < 1) {
     throw new RangeError(`pairs must be a positive integer, got: ${pairs}`)
   }
@@ -1349,42 +1513,18 @@ export async function runRealCodexCliPilot(opts = {}) {
       mode: 'auto',
     })
 
-    const makeCodexEnv = codexHome => {
-      const legacyLedger = path.join(codexHome, 'legacy-ledger')
-      fs.mkdirSync(legacyLedger, { recursive: true })
-      const env = { ...process.env }
-      for (const key of LEGACY_ENV_KEYS) delete env[key]
-      return {
-        ...env,
-        CODEX_HOME: codexHome,
-        CODEX_MEMORY_HOME: legacyLedger,
-        AGENT_MEMORY_HOME: libraryHome,
-        AGENT_MEMORY_INJECT_MODE: 'auto',
-        MEMORY_DISABLE_MAINTENANCE: '1',
-      }
-    }
-
-    const baseExecArgs = sandboxMode => [
-      'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--trust', '--sandbox', sandboxMode,
-      '-m', 'gpt-5',
-      '-c', 'model_provider="probe"',
-      '-c', 'model_providers.probe.name="Probe"',
-      '-c', `model_providers.probe.base_url="${endpoint}"`,
-      '-c', 'model_providers.probe.wire_api="responses"',
-    ]
+    const makeCodexEnv = codexHome => buildRealCodexEnv({ codexHome, libraryHome })
+    const baseExecArgs = sandboxMode => buildRealCodexExecArgs({ endpoint, sandboxMode })
 
     // Prepare isolated baseline and enabled CODEX_HOMEs
     const baselineHome = path.join(tempRoot, 'codex-home-baseline')
     const enabledHome = path.join(tempRoot, 'codex-home-enabled')
-    fs.mkdirSync(baselineHome, { recursive: true })
-    fs.mkdirSync(enabledHome, { recursive: true })
-
     const baselineEnv = makeCodexEnv(baselineHome)
     const enabledEnv = makeCodexEnv(enabledHome)
 
-    await runCodexCli(codexExe, ['plugin', 'marketplace', 'add', libMarketRoot], { cwd: projectCwd, env: enabledEnv, tracker })
-    await runCodexCli(codexExe, ['plugin', 'add', 'codex-memory-library@local-agent-memory-library'], { cwd: projectCwd, env: enabledEnv, tracker })
-    await trustPluginHooks(codexExe, enabledHome, projectCwd, enabledEnv, ['codex-memory-library@local-agent-memory-library'], tracker)
+    await runCodexCli(resolvedCodexExe, ['plugin', 'marketplace', 'add', libMarketRoot], { cwd: projectCwd, env: enabledEnv, tracker })
+    await runCodexCli(resolvedCodexExe, ['plugin', 'add', 'codex-memory-library@local-agent-memory-library'], { cwd: projectCwd, env: enabledEnv, tracker })
+    await trustPluginHooks(resolvedCodexExe, enabledHome, projectCwd, enabledEnv, ['codex-memory-library@local-agent-memory-library'], tracker)
 
     // 1. Paired Cold-Start Delta (AB / BA interleaved)
     const coldStartBaselineMs = []
@@ -1394,7 +1534,7 @@ export async function runRealCodexCliPilot(opts = {}) {
     const measureColdStart = async env => {
       scenario = { launchMs: performance.now(), firstRequestMs: null, requests: [], scriptedCommands: [], providerError: null }
       await runCodexCli(
-        codexExe,
+        resolvedCodexExe,
         [...baseExecArgs('read-only'), 'Cold start pilot probe. Reply only PILOT_PROBE_OK. Do not call tools.'],
         { cwd: projectCwd, env, tracker },
       )
@@ -1419,22 +1559,17 @@ export async function runRealCodexCliPilot(opts = {}) {
     }
     const coldStartDeltaP95Ms = percentile(coldStartDeltaMs, 0.95)
 
-    // 2. Actual /responses HTTP Delivery Verification (zero-error rg & Get-Content/cat)
-    const readCmdB = process.platform === 'win32'
-      ? 'Get-Content src/pilot-target-b.mjs'
-      : 'cat src/pilot-target-b.mjs'
+    // 2. Actual /responses HTTP Delivery Verification (zero-error search + file read)
+    const [readCmdA, readCmdB] = selectReadProbeCommands({ env: enabledEnv })
     scenario = {
       launchMs: performance.now(),
       firstRequestMs: null,
       requests: [],
-      scriptedCommands: [
-        'rg -n "PILOT_MARKER" src/pilot-target-a.mjs',
-        readCmdB,
-      ],
+      scriptedCommands: [readCmdA, readCmdB],
       providerError: null,
     }
     await runCodexCli(
-      codexExe,
+      resolvedCodexExe,
       [...baseExecArgs('read-only'), 'Inspect the synthetic target files and reply PILOT_PROBE_OK.'],
       { cwd: projectCwd, env: enabledEnv, tracker, timeoutMs: 45_000 },
     )
@@ -1456,7 +1591,6 @@ export async function runRealCodexCliPilot(opts = {}) {
     // 3. Dual-Plugin Coexistence Check (legacy codex-memory + new codex-memory-library)
     let coexistenceOk = false
     const coexistHome = path.join(tempRoot, 'codex-home-coexist')
-    fs.mkdirSync(coexistHome, { recursive: true })
     const coexistEnv = makeCodexEnv(coexistHome)
     const legacyInstallPath = path.resolve(resolvedRepo, 'codex-memory', 'install.mjs')
     const { buildMarketplace } = await import(pathToFileURL(legacyInstallPath).href)
@@ -1465,13 +1599,13 @@ export async function runRealCodexCliPilot(opts = {}) {
       fromRepo: true,
     })
 
-    await runCodexCli(codexExe, ['plugin', 'marketplace', 'add', legacyMarketRoot], { cwd: projectCwd, env: coexistEnv, tracker })
-    await runCodexCli(codexExe, ['plugin', 'add', 'codex-memory@local-agent-memory'], { cwd: projectCwd, env: coexistEnv, tracker })
-    await runCodexCli(codexExe, ['plugin', 'marketplace', 'add', libMarketRoot], { cwd: projectCwd, env: coexistEnv, tracker })
-    await runCodexCli(codexExe, ['plugin', 'add', 'codex-memory-library@local-agent-memory-library'], { cwd: projectCwd, env: coexistEnv, tracker })
+    await runCodexCli(resolvedCodexExe, ['plugin', 'marketplace', 'add', legacyMarketRoot], { cwd: projectCwd, env: coexistEnv, tracker })
+    await runCodexCli(resolvedCodexExe, ['plugin', 'add', 'codex-memory@local-agent-memory'], { cwd: projectCwd, env: coexistEnv, tracker })
+    await runCodexCli(resolvedCodexExe, ['plugin', 'marketplace', 'add', libMarketRoot], { cwd: projectCwd, env: coexistEnv, tracker })
+    await runCodexCli(resolvedCodexExe, ['plugin', 'add', 'codex-memory-library@local-agent-memory-library'], { cwd: projectCwd, env: coexistEnv, tracker })
 
     const trustedBoth = await trustPluginHooks(
-      codexExe,
+      resolvedCodexExe,
       coexistHome,
       projectCwd,
       coexistEnv,
@@ -1489,7 +1623,7 @@ export async function runRealCodexCliPilot(opts = {}) {
       providerError: null,
     }
     const coexistRun = await runCodexCli(
-      codexExe,
+      resolvedCodexExe,
       [...baseExecArgs('read-only'), 'Dual-plugin coexistence check. Reply PILOT_PROBE_OK.'],
       { cwd: projectCwd, env: coexistEnv, tracker, timeoutMs: 45_000 },
     )
@@ -1507,7 +1641,7 @@ export async function runRealCodexCliPilot(opts = {}) {
 
     return {
       passed,
-      codexExe,
+      codexExe: resolvedCodexExe,
       coldStartBaselineMs,
       coldStartEnabledMs,
       coldStartDeltaMs,
