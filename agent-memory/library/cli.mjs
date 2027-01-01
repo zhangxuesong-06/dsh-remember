@@ -11,6 +11,7 @@ import { withOwnerLock } from './ledger/lock.mjs'
 import { discoverSources, loadRegistry, registerAgent } from './ledger/sources.mjs'
 import { openLibraryDb, verifyPath } from './catalog/db.mjs'
 import { bootstrapLibrary, syncSources } from './catalog/sync.mjs'
+import { refreshShelves } from './catalog/shelves.mjs'
 import { handleHookEvent } from './hook-core.mjs'
 import { createMcpHandler } from './mcp-server.mjs'
 
@@ -492,12 +493,15 @@ export function cmdAgents(flags = {}, runtimeOpts = {}) {
 export function cmdSync(flags = {}, runtimeOpts = {}) {
   const opts = buildCoreOpts(flags, runtimeOpts)
   const useBounded = Boolean(flags.bounded || flags.budgetMs || flags.maxRows || flags.maxBytes)
-  if (!useBounded) {
-    const totals = bootstrapLibrary(opts)
-    return { mode: 'full', ...totals }
-  }
   const config = loadConfig(opts)
   const paths = resolvePaths(opts)
+  if (!useBounded) {
+    const totals = bootstrapLibrary(opts)
+    using db = openLibraryDb(paths.dbPath, { busyTimeoutMs: config.writeBusyTimeoutMs })
+    refreshShelves(db, { force: true })
+    const shelves = db.prepare('SELECT count(*) AS n FROM shelves').get().n
+    return { mode: 'full', ...totals, shelves }
+  }
   using db = openLibraryDb(paths.dbPath, { busyTimeoutMs: config.writeBusyTimeoutMs })
   // Rely on syncSources to replay library:cards under the same time/row/byte budgets.
   const stats = syncSources(db, {

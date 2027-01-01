@@ -18,6 +18,7 @@ import {
 } from './cli.mjs'
 import { resolvePaths } from './config.mjs'
 import { openLibraryDb } from './catalog/db.mjs'
+import { createMcpHandler } from './mcp-server.mjs'
 
 const CLI_PATH = path.resolve(import.meta.dirname, 'cli.mjs')
 const ADAPTERS_DIR = path.resolve(import.meta.dirname, 'adapters')
@@ -420,4 +421,72 @@ export default createAdapter({
   fs.writeFileSync(emptyFixture, JSON.stringify({ payloads: [] }), 'utf8')
   const emptyRes = await testAdapter(customAdapterPath, { fixture: emptyFixture })
   assert.equal(emptyRes.passed, false)
+})
+
+test('cli sync refreshes P5 shelves and interoperates with library_shelves and recall --shelf', async (t) => {
+  const root = makeSandbox(t, 'shelves-cli')
+  const libHome = path.join(root, 'lib')
+  const projA = path.join(root, 'proj-a')
+
+  const c1 = await cmdArchive({
+    home: libHome,
+    kind: 'playbook',
+    title: 'Retry batch rule',
+    summary: 'Same batch retry allows KEEP_LAST.',
+    anchors: { file: ['src/retry.mjs'] },
+    cwd: projA,
+    scope: 'workspace',
+  })
+  const c2 = await cmdArchive({
+    home: libHome,
+    kind: 'decision',
+    title: 'Retry backoff limit',
+    summary: 'Keep retry backoff under 500ms on same batch.',
+    anchors: { file: ['src/retry.mjs'] },
+    cwd: projA,
+    scope: 'workspace',
+  })
+  await cmdArchive({
+    home: libHome,
+    kind: 'decision',
+    title: 'Unrelated UI spacing',
+    summary: 'Keep panel padding at 16px.',
+    anchors: { file: ['src/ui.css'] },
+    cwd: projA,
+    scope: 'workspace',
+  })
+  await cmdArchive({
+    home: libHome,
+    kind: 'decision',
+    title: 'Global UTF-8 rule',
+    summary: 'Always use UTF-8 without BOM globally.',
+    scope: 'global',
+  })
+
+  const synced = cmdSync({ home: libHome })
+  assert.equal(synced.mode, 'full')
+  assert.ok(synced.shelves >= 1, `expected shelves >= 1, got ${synced.shelves}`)
+
+  const handler = createMcpHandler({ repoRoot: libHome, env: { ...process.env, AGENT_MEMORY_HOME: libHome }, includeLegacy: false, agent: 'cli' })
+  let shelfId = null
+  try {
+    const res = await handler.handleMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'library_shelves', arguments: { cwd: projA } },
+    })
+    const body = JSON.parse(res.result.content[0].text)
+    assert.ok(Array.isArray(body.shelves) && body.shelves.length >= 1)
+    const target = body.shelves.find(s => s.top_anchors?.includes('file:src/retry.mjs') || s.label?.includes('retry') || s.card_count >= 2)
+    assert.ok(target?.id, `expected clustered shelf for src/retry.mjs, got ${JSON.stringify(body.shelves)}`)
+    shelfId = target.id
+  } finally {
+    handler.close()
+  }
+
+  const recalled = await cmdRecall({ home: libHome, cwd: projA, shelf: shelfId, query: 'retry' })
+  const ids = recalled.cards.map(c => c.id)
+  assert.ok(ids.includes(c1.card.id))
+  assert.ok(ids.includes(c2.card.id))
 })

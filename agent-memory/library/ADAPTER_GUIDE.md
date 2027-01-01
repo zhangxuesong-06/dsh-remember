@@ -22,7 +22,9 @@
 }
 ```
 
-可用工具：`library_recall`、`library_read`、`library_trace`、`library_archive`、`library_remember`、`library_stats`、`library_shelves`（当前为 P5 占位入口，返回空目录）。
+可用工具：`library_recall`、`library_read`、`library_trace`、`library_archive`、`library_remember`、`library_stats`、`library_shelves`（按 `cwd` 浏览当前项目和全局自发书架，返回主题、高频锚点、卡片数与代表标题，可将书架 `id` 传给 `library_recall` 的 `shelf` 参数）。
+
+- **可选本地 CPU ONNX q8 语义召回**：配置 `AGENT_MEMORY_ONNX_MODEL_DIR` 指向本地 q8 模型目录后，仅由常驻 MCP（`library_recall` / `library_archive`）与离线 `node agent-memory/library/index.mjs --bootstrap` 按需启用；热路径钩子（T1/T2/T3）永不加载 ONNX，未配置或模型缺失时零报错静默回退纯 SQLite 检索。
 
 - 检索遵循**三档隔离**：传 `cwd` 查当前项目精确路径 + `global`；省略 `cwd` 仅查 `global`；仅在用户明确要求跨项目时传 `all_workspaces: true`。
 - 收到 `[记忆索书单 #C-...]` 且可能适用或拟采纳时，作答前调 `library_read({ id: "C-..." })` 核验 L0 原文与边界。
