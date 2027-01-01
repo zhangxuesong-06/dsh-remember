@@ -168,7 +168,7 @@ function acquireClaimLock(lockFile, { timeoutMs = 250 } = {}) {
       try {
         const stat = fs.statSync(lockFile)
         if (Date.now() - stat.mtimeMs > 5000) {
-          try { fs.unlinkSync(lockFile) } catch {}
+          fs.unlinkSync(lockFile)
           continue
         }
       } catch {}

@@ -6,8 +6,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildCodexLibraryPlugin, mergeCodexConfig, renderCodexLibraryPluginFiles } from './codex-plugin.mjs'
-import { buildZcodeLibraryPlugin, renderZcodeLibraryPluginFiles } from './zcode.mjs'
+import { withOwnerLock } from '../ledger/lock.mjs'
+import { assertCodexPluginDirectory, buildCodexLibraryPlugin, mergeCodexConfig, planCodexLibraryPlugin } from './codex-plugin.mjs'
+import { assertZcodePluginDirectory, buildZcodeLibraryPlugin, renderZcodeLibraryPluginFiles } from './zcode.mjs'
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 const VALID_TARGETS = new Set(['codex', 'zcode', 'antigravity', 'all'])
@@ -89,19 +90,24 @@ function renameWithRetry(src, dest, maxRetries = 5) {
   }
 }
 
-function backupAndWriteText(filePath, content, { dryRun = false } = {}) {
-  const exists = fs.existsSync(filePath)
-  const previous = exists ? fs.readFileSync(filePath, 'utf8') : null
+function backupAndWriteText(filePath, content, { dryRun = false, originalPath = filePath } = {}) {
+  const previous = fs.existsSync(originalPath) ? fs.readFileSync(originalPath, 'utf8') : null
   const changed = previous !== content
-  if (dryRun || !changed) {
+  let current = previous
+  if (originalPath !== filePath) current = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : null
+  if (dryRun || (!changed && current === content)) {
     return { path: filePath, changed, dryRun, backup: null }
   }
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   let backup = null
-  if (exists) {
+  if (changed && previous !== null) {
     const base = `${filePath}.bak-${formatTimestamp()}`
     backup = fs.existsSync(base) ? `${base}-${crypto.randomBytes(3).toString('hex')}` : base
-    fs.copyFileSync(filePath, backup)
+    fs.copyFileSync(originalPath, backup, fs.constants.COPYFILE_EXCL)
+  }
+  // The host CLI may already have written the complete config during registration.
+  if (current === content) {
+    return { path: filePath, changed, dryRun, backup }
   }
   const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
   try {
@@ -111,7 +117,7 @@ function backupAndWriteText(filePath, content, { dryRun = false } = {}) {
     try { fs.rmSync(tmp, { force: true }) } catch {}
     throw error
   }
-  return { path: filePath, changed: true, dryRun: false, backup }
+  return { path: filePath, changed, dryRun, backup }
 }
 
 function copyTree(src, dest) {
@@ -152,16 +158,19 @@ function replaceDirAtomic(dest, buildFn) {
 
 function resolveExecutableWin32(exe) {
   if (process.platform !== 'win32') return exe
-  if (exe.includes('\\') || exe.includes('/') || path.extname(exe)) {
+  if (exe.includes('\\') || exe.includes('/')) {
     return fs.existsSync(exe) ? path.resolve(exe) : null
   }
-  const where = spawnSync('where.exe', [exe], { encoding: 'utf8', windowsHide: true, timeout: 5000 })
-  if (where.error || where.status !== 0) return null
-  const lines = String(where.stdout ?? '').split(/\r?\n/).map(l => l.trim()).filter(l => l && fs.existsSync(l))
-  if (!lines.length) return null
-  const preferred = lines.find(l => /\.(?:exe|com)$/i.test(l))
-  const shim = lines.find(l => /\.(?:cmd|bat)$/i.test(l))
-  return preferred || shim || lines[0]
+  // Resolve directly so PATH entries with non-ASCII characters survive Windows code pages.
+  const dirs = [process.cwd(), ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean)]
+  const extensions = path.extname(exe) ? [''] : ['.exe', '.com', '.cmd', '.bat']
+  for (const ext of extensions) {
+    for (const dir of dirs) {
+      const candidate = path.resolve(dir.replace(/^"|"$/g, ''), exe + ext)
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate
+    }
+  }
+  return null
 }
 
 function registerCodexPlugin({ exe, marketplaceRoot, pluginId, home }) {
@@ -178,14 +187,19 @@ function registerCodexPlugin({ exe, marketplaceRoot, pluginId, home }) {
     return { ok: false, error: err, args: ['plugin', 'marketplace', 'add', marketplaceRoot] }
   }
   const isCmdShim = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(resolvedExe)
-  const quoteCmdArg = arg => `"${String(arg).replace(/"/g, '""')}"`
+  // Expand variable references once, keeping literal %NAME%, ! and & in paths intact.
+  const shimCommand = args => [resolvedExe, ...args].map((arg, index) => {
+    const key = 'CODEX_INSTALL_ARG_' + index
+    env[key] = arg
+    return '"%' + key + '%"'
+  }).join(' ')
   const commands = [
     ['plugin', 'marketplace', 'add', marketplaceRoot],
     ['plugin', 'add', pluginId],
   ]
   for (const args of commands) {
     const result = isCmdShim
-      ? spawnSync('cmd.exe', ['/d', '/s', '/c', `"${[resolvedExe, ...args].map(quoteCmdArg).join(' ')}"`], {
+      ? spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', '"' + shimCommand(args) + '"'], {
           env,
           encoding: 'utf8',
           windowsHide: true,
@@ -212,8 +226,58 @@ function registerCodexPlugin({ exe, marketplaceRoot, pluginId, home }) {
   return { ok: true, resolvedExe }
 }
 
+// Both plugin commands can mutate the host configuration. Save only the files and
+// versioned plugin directories owned by this install before handing control to the CLI.
+function withCodexRollback(configPath, targets, install) {
+  const work = fs.mkdtempSync(path.join(path.dirname(configPath), '.library-install-'))
+  const entries = [configPath, ...targets].map((target, i) => ({
+    target, saved: path.join(work, String(i)), existed: fs.existsSync(target),
+  }))
+  let keep = false
+  try {
+    for (const { target, saved, existed } of entries) {
+      if (existed) fs.cpSync(target, saved, { recursive: true, preserveTimestamps: true })
+    }
+    try {
+      return install(entries[0].saved)
+    } catch (error) {
+      const failures = []
+      for (const { target, saved, existed } of entries.reverse()) {
+        try {
+          if (target === configPath && fs.existsSync(target)) {
+            if (existed && fs.readFileSync(saved).equals(fs.readFileSync(target))) continue
+            // The CLI or another host may have edited the TOML since our snapshot.
+            const recoveryPath = target + '.failed-' + crypto.randomUUID()
+            renameWithRetry(target, recoveryPath)
+            error.recoveryPath = recoveryPath
+            error.message += '\nRegistration-time config saved at ' + recoveryPath
+          } else if (fs.existsSync(target)) {
+            renameWithRetry(target, saved + '.failed')
+          }
+          if (existed) renameWithRetry(saved, target)
+        } catch (failure) {
+          failures.push(failure)
+        }
+      }
+      if (failures.length) {
+        keep = true
+        throw new AggregateError([error, ...failures], 'Codex rollback incomplete, saved files in ' + work)
+      }
+      throw error
+    }
+  } finally {
+    if (!keep) fs.rmSync(work, { recursive: true, force: true, maxRetries: 5 })
+  }
+}
+
 export function installCodex(opts = {}) {
   const home = path.resolve(opts.home ?? os.homedir())
+  const run = () => installCodexAtHome(home, opts)
+  if (opts.dryRun) return run()
+  return withOwnerLock(path.join(home, '.codex'), '.library-install.lock', { timeoutMs: 2000 }, run)
+}
+
+function installCodexAtHome(home, opts) {
   const repoRoot = path.resolve(opts.repo ?? opts.repoRoot ?? DEFAULT_REPO_ROOT)
   const mode = normalizeMode(opts.mode)
   const transport = opts.transport ?? 'combined'
@@ -225,82 +289,60 @@ export function installCodex(opts = {}) {
 
   const marketplaceRoot = path.join(home, '.codex', 'local-marketplace-library')
   const configPath = path.join(home, '.codex', 'config.toml')
+  const configStat = fs.lstatSync(configPath, { throwIfNoEntry: false })
+  if (configStat && !configStat.isFile()) throw new Error('Expected a regular Codex config: ' + configPath)
   const pluginName = 'codex-memory-library'
   const marketplaceName = 'local-agent-memory-library'
   const pluginId = `${pluginName}@${marketplaceName}`
-  const pluginDir = path.join(marketplaceRoot, 'plugins', pluginName)
-
-  const existingToml = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : ''
-  const nextToml = mergeCodexConfig(existingToml, { enabled: true, pluginName, marketplaceName })
+  const buildOptions = { repoRoot, transport, libraryHome, pluginName, marketplaceName, mode }
+  const plan = planCodexLibraryPlugin(marketplaceRoot, buildOptions)
+  const { pluginDir, marketplacePath, pluginFiles, totalBytes } = plan
+  const plugin = { marketplaceRoot, pluginDir, transport, dryRun, totalBytes, files: [...pluginFiles.keys()] }
+  const packageChanged = !snapshotsEqual(snapshotDir(pluginDir), pluginFiles) ||
+    !fs.existsSync(marketplacePath) || fs.readFileSync(marketplacePath, 'utf8') !== plan.marketplaceJson
   const nextCommands = [
     `codex plugin marketplace add "${marketplaceRoot}"`,
     `codex plugin add ${pluginId}`,
   ]
-
-  const rendered = renderCodexLibraryPluginFiles({
-    repoRoot,
-    transport,
-    libraryHome,
-    pluginName,
-    marketplaceName,
-    ...(mode !== null ? { mode } : {}),
-  })
-  const expectedSnap = new Map()
-  for (const [relPath, content] of rendered.pluginFiles) {
-    expectedSnap.set(`plugins/${pluginName}/${relPath}`.replaceAll('\\', '/'), content)
+  const targets = packageChanged ? [marketplacePath, pluginDir] : []
+  const { version } = JSON.parse(pluginFiles.get('.codex-plugin/plugin.json'))
+  const cacheDir = path.join(home, '.codex', 'plugins', 'cache', marketplaceName, pluginName, version)
+  let cached = null
+  if (!packageOnly) {
+    assertCodexPluginDirectory(cacheDir, pluginName)
+    if (fs.existsSync(cacheDir)) cached = snapshotDir(cacheDir)
+    targets.push(cacheDir)
   }
-  expectedSnap.set('.agents/plugins/marketplace.json', rendered.marketplaceJson)
 
-  const beforeSnap = snapshotDir(marketplaceRoot)
-  const pluginChanged = !snapshotsEqual(beforeSnap, expectedSnap)
-  let plugin = { marketplaceRoot, pluginDir, transport, dryRun, totalBytes: rendered.totalBytes, files: [...rendered.pluginFiles.keys()] }
+  function apply(originalPath) {
+    if (!dryRun && packageChanged) buildCodexLibraryPlugin(marketplaceRoot, buildOptions)
+    let registration = { status: packageOnly ? 'package_only' : 'dry_run', nextCommands }
+    if (!dryRun && !packageOnly) {
+      const exe = codexExe || 'codex'
+      const reg = registerCodexPlugin({ exe, marketplaceRoot, pluginId, home })
+      if (reg.ok) {
+        registration = { status: 'registered', codexExe: reg.resolvedExe }
+      } else if (!codexExe && reg.error?.code === 'ENOENT') {
+        registration = { status: 'skipped_no_cli', nextCommands }
+      } else {
+        const detail = reg.error?.message || reg.stderr || reg.stdout || `exit code ${reg.status}`
+        throw new Error(`Codex CLI 插件注册失败 (${exe} ${reg.args.join(' ')}): ${detail}`)
+      }
+    }
 
-  if (!dryRun) {
-    if (pluginChanged) {
-      const built = buildCodexLibraryPlugin(marketplaceRoot, {
-        repoRoot,
-        transport,
-        libraryHome,
-        pluginName,
-        marketplaceName,
-        ...(mode !== null ? { mode } : {}),
-      })
-      plugin = { ...plugin, totalBytes: built.totalBytes, files: built.files }
+    const current = fs.existsSync(configPath) ? fs.readFileSync(configPath, 'utf8') : ''
+    const next = mergeCodexConfig(current, { enabled: true, pluginName, marketplaceName })
+    const config = backupAndWriteText(configPath, next, { dryRun, originalPath })
+    // A package-only upgrade can leave the CLI's active version behind the marketplace.
+    const cacheChanged = !packageOnly && (cached ? !snapshotsEqual(cached, pluginFiles) : dryRun || fs.existsSync(cacheDir))
+    const pluginChanged = packageChanged || cacheChanged
+    return {
+      target: 'codex', transport, mode, dryRun, changed: pluginChanged || config.changed,
+      pluginChanged, plugin, config, registration,
     }
   }
 
-  let registration
-  if (dryRun) {
-    registration = { status: packageOnly ? 'package_only' : 'dry_run', nextCommands }
-  } else if (packageOnly) {
-    registration = { status: 'package_only', nextCommands }
-  } else {
-    const exe = codexExe || 'codex'
-    const reg = registerCodexPlugin({ exe, marketplaceRoot, pluginId, home })
-    if (reg.ok) {
-      registration = { status: 'registered', codexExe: reg.resolvedExe || exe }
-    } else if (!codexExe && reg.error?.code === 'ENOENT') {
-      registration = { status: 'skipped_no_cli', nextCommands }
-    } else {
-      const detail = reg.error?.message || reg.stderr || reg.stdout || `exit code ${reg.status}`
-      throw new Error(`Codex CLI 插件注册失败 (${exe} ${reg.args.join(' ')}): ${detail}`)
-    }
-  }
-
-  // Write config.toml LAST so a failing Codex CLI registration never leaves an unregistered plugin enabled.
-  const configResult = backupAndWriteText(configPath, nextToml, { dryRun })
-
-  return {
-    target: 'codex',
-    transport,
-    mode,
-    dryRun,
-    changed: pluginChanged || configResult.changed,
-    pluginChanged,
-    plugin,
-    config: configResult,
-    registration,
-  }
+  return dryRun ? apply(configPath) : withCodexRollback(configPath, targets, apply)
 }
 
 export function installZcode(opts = {}) {
@@ -323,17 +365,24 @@ export function installZcode(opts = {}) {
   const cacheMarketManifest = path.join(cacheMarketDir, 'marketplace.json')
   const cachePluginDir = path.join(pluginRoot, 'cache', ZCODE_MARKET_ID, ZCODE_PLUGIN_NAME, ZCODE_PLUGIN_VERSION)
 
-  // Validate all existing JSON files before writing anything.
+  // Validate both the source and the replicated cache before replacing any directory.
+  for (const dir of [marketPluginDir, cacheMarketPluginDir, cachePluginDir]) {
+    assertZcodePluginDirectory(dir, ZCODE_PLUGIN_NAME)
+  }
   const prevMarket = readJsonStrict(marketManifestPath, { plugins: [] })
+  const prevCacheMarket = readJsonStrict(cacheMarketManifest, null)
   const prevKnown = readJsonStrict(knownPath, { version: 1, marketplaces: [] })
   const prevInstalled = readJsonStrict(installedPath, { version: 1, plugins: [] })
   const prevConfig = readJsonStrict(configPath, {})
 
-  if (prevMarket.name && prevMarket.name !== ZCODE_MARKET_ID) {
-    throw new Error(`Refusing to overwrite unrelated ZCode marketplace manifest: ${marketManifestPath}`)
-  }
-  if (Object.hasOwn(prevMarket, 'plugins') && !Array.isArray(prevMarket.plugins)) {
-    throw new Error(`Invalid ZCode marketplace plugins array: ${marketManifestPath}`)
+  for (const [file, market] of [[marketManifestPath, prevMarket], [cacheMarketManifest, prevCacheMarket]]) {
+    if (!market) continue
+    if ((file === cacheMarketManifest || Object.hasOwn(market, 'name')) && market.name !== ZCODE_MARKET_ID) {
+      throw new Error(`Refusing to overwrite unrelated ZCode marketplace manifest: ${file}`)
+    }
+    if (Object.hasOwn(market, 'plugins') && !Array.isArray(market.plugins)) {
+      throw new Error(`Invalid ZCode marketplace plugins array: ${file}`)
+    }
   }
   if (Object.hasOwn(prevKnown, 'marketplaces') && !Array.isArray(prevKnown.marketplaces)) {
     throw new Error(`Invalid ZCode known_marketplaces array: ${knownPath}`)
@@ -341,6 +390,18 @@ export function installZcode(opts = {}) {
   if (Object.hasOwn(prevInstalled, 'plugins') && !Array.isArray(prevInstalled.plugins)) {
     throw new Error(`Invalid ZCode installed_plugins array: ${installedPath}`)
   }
+
+  function configMap(parent, key) {
+    if (!Object.hasOwn(parent, key)) return {}
+    const value = parent[key]
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error(`Invalid ZCode ${key} object: ${configPath}`)
+    }
+    return value
+  }
+  const prevPluginsCfg = configMap(prevConfig, 'plugins')
+  const prevExtra = configMap(prevPluginsCfg, 'extraKnownMarketplaces')
+  const prevEnabled = configMap(prevPluginsCfg, 'enabledPlugins')
 
   const rendered = renderZcodeLibraryPluginFiles({
     repoRoot,
@@ -437,15 +498,6 @@ export function installZcode(opts = {}) {
   else installedList.push(installedEntry)
   const nextInstalledText = JSON.stringify({ ...prevInstalled, version: prevInstalled.version ?? 1, plugins: installedList }, null, 2) + '\n'
 
-  const prevPluginsCfg = prevConfig.plugins && typeof prevConfig.plugins === 'object' && !Array.isArray(prevConfig.plugins)
-    ? prevConfig.plugins
-    : {}
-  const prevExtra = prevPluginsCfg.extraKnownMarketplaces && typeof prevPluginsCfg.extraKnownMarketplaces === 'object' && !Array.isArray(prevPluginsCfg.extraKnownMarketplaces)
-    ? prevPluginsCfg.extraKnownMarketplaces
-    : {}
-  const prevEnabled = prevPluginsCfg.enabledPlugins && typeof prevPluginsCfg.enabledPlugins === 'object' && !Array.isArray(prevPluginsCfg.enabledPlugins)
-    ? prevPluginsCfg.enabledPlugins
-    : {}
   const nextConfig = {
     ...prevConfig,
     plugins: {
@@ -516,9 +568,10 @@ export function installAntigravity(opts = {}) {
     },
   }
 
-  const prevServers = origMcp.mcpServers && typeof origMcp.mcpServers === 'object' && !Array.isArray(origMcp.mcpServers)
-    ? origMcp.mcpServers
-    : {}
+  const { mcpServers: prevServers = {} } = origMcp
+  if (!prevServers || typeof prevServers !== 'object' || Array.isArray(prevServers)) {
+    throw new Error(`Invalid Antigravity mcpServers object: ${mcpPath}`)
+  }
   const mcpEnv = (libraryHome || mode !== null)
     ? {
         ...(libraryHome ? { AGENT_MEMORY_HOME: libraryHome } : {}),

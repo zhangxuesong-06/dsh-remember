@@ -232,6 +232,42 @@ registerHooks({ resolve(name, context, next) {
   }
 })
 
+test('install.mjs: reject unrelated ZCode cache directories and invalid manifests before any writes', () => {
+  const market = '.zcode/cli/plugins/marketplaces/hx-local-library'
+  const cache = '.zcode/cli/plugins/cache/hx-local-library/zcode-memory-library/0.1.0'
+  for (const [file, content, error] of [
+    [market + '/plugins/zcode-memory-library/keep.txt', 'legacy', /Refusing to overwrite/],
+    [cache + '/keep.txt', 'legacy', /Refusing to overwrite/],
+    [cache + '/.zcode-plugin/plugin.json', '{"name":"other"}', /Refusing to overwrite/],
+    [market + '/marketplace.json', '{bad', /不是有效 JSON/],
+    [market + '/marketplace.json', '{"name":"other"}', /unrelated ZCode marketplace/],
+    [market + '/marketplace.json', '{"name":"hx-local-library","plugins":{}}', /plugins array/],
+  ]) {
+    assertInstallRejected('zcode', file, content, error)
+  }
+})
+
+test('install.mjs: reject malformed plugin and MCP maps without resetting legacy entries', () => {
+  for (const plugins of [['old'], { enabledPlugins: ['old'] }, { extraKnownMarketplaces: ['old'] }]) {
+    assertInstallRejected('zcode', '.zcode/cli/config.json', JSON.stringify({ plugins }), /Invalid ZCode/)
+  }
+  assertInstallRejected('antigravity', '.gemini/config/mcp_config.json', '{"mcpServers":["old"]}', /Invalid Antigravity/)
+})
+
+function assertInstallRejected(target, relativePath, content, error) {
+  using box = sandbox()
+  const home = path.join(box.root, 'home')
+  const file = path.join(home, relativePath)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, content)
+  const before = fs.readdirSync(home, { recursive: true }).sort()
+  for (const dryRun of [true, false]) {
+    assert.throws(() => installLibrary({ target, home, libraryHome: box.libraryHome, dryRun }), error, relativePath)
+    assert.deepEqual(fs.readdirSync(home, { recursive: true }).sort(), before)
+    assert.equal(fs.readFileSync(file, 'utf8'), content)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 2. Antigravity two-step relay adapter
 // ---------------------------------------------------------------------------
@@ -400,6 +436,47 @@ test('antigravity: two-step relay delivers T2/T3/T1 via strict protojson, clears
   assert.equal(classifyAntigravityTool('write_file', { Path: 'a.mjs' }, '', cwd).eventType, 'tool_write')
   assert.equal(resolveScratchDir({ artifactDirectoryPath: artifactDir, conversationId: sid }), scratchDir)
   assert.equal(popPendingSlip(scratchDir, 'never-existed'), null)
+})
+
+for (const mode of ['shadow', 'off']) {
+  test('antigravity: discard a pending auto slip after switching to ' + mode, async () => {
+    using box = sandbox()
+    const cwd = path.join(box.root, 'project')
+    const scratchDir = path.join(box.root, 'scratch')
+    const conversationId = 'ag-mode-switch'
+    const shared = { conversationId, cwd, scratchDir }
+    seedCard(box, cwd)
+    fs.writeFileSync(box.configPath, JSON.stringify({ mode: 'auto' }))
+    await handleAntigravityPayload({
+      ...shared, hookEventName: 'PostToolUse',
+      toolCall: { id: 'tc-switch', name: 'read_file', args: { Path: 'src/gateway.mjs' } },
+    }, box.opts)
+    const pending = pendingFilePath(scratchDir, conversationId)
+    assert.ok(fs.existsSync(pending))
+
+    fs.writeFileSync(box.configPath, JSON.stringify({ mode }))
+    assert.deepEqual(await handleAntigravityPayload({
+      ...shared, hookEventName: 'PreInvocation', invocationNum: 1,
+    }, box.opts), {})
+    assert.equal(fs.existsSync(pending), false)
+  })
+}
+
+test('antigravity: failed stale lock removal respects the pending slip timeout', t => {
+  using box = sandbox()
+  const sid = 'ag-held-lock'
+  const pending = writePendingSlip(box.root, { sid, injectText: 'held-slip' })
+  const lockFile = pending + '.lock'
+  fs.writeFileSync(lockFile, '')
+  fs.utimesSync(lockFile, 0, 0)
+  // Limit simulated failures so a regression cannot spin the test runner forever.
+  const blocked = t.mock.method(fs, 'unlinkSync', () => {
+    throw Object.assign(new Error('held lock'), { code: 'EPERM' })
+  }, { times: 2 })
+  assert.equal(popPendingSlip(box.root, sid, { timeoutMs: 0 }), null)
+  assert.equal(blocked.mock.callCount(), 1)
+  blocked.mock.restore()
+  assert.equal(popPendingSlip(box.root, sid)?.injectText, 'held-slip')
 })
 
 test('antigravity: PreInvocation(invocationNum > 0) startup guard, < 1 ms fast path, spaces path via cmd.exe and fail-open', async () => {
@@ -926,6 +1003,114 @@ test('zcode: PostToolUseFailure unwraps exit status header to match T3_failure e
   }, autoOpts(box))
   assert.equal(out?.hookSpecificOutput?.hookEventName, 'PostToolUseFailure')
   assert.ok(out.hookSpecificOutput.additionalContext.includes(errCard.id))
+})
+
+function codexRegistrationFixture(box) {
+  const home = path.join(box.root, 'demo home')
+  const codexHome = path.join(home, '.codex')
+  const config = path.join(codexHome, 'config.toml')
+  const original = '[plugins."codex-memory@local-agent-memory"]\nenabled = true\n'
+  fs.mkdirSync(codexHome, { recursive: true })
+  fs.writeFileSync(config, original)
+  const script = path.join(box.root, 'register.mjs')
+  const codexExe = path.join(box.root, process.platform === 'win32' ? 'codex.cmd' : 'codex')
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs'",
+    "import path from 'node:path'",
+    "const root = process.env.CODEX_HOME",
+    "const cfg = path.join(root, 'config.toml')",
+    "const market = '[marketplaces.local-agent-memory-library]'",
+    "if (process.argv[3] === 'marketplace') {",
+    "  if (!fs.existsSync(cfg) || !fs.readFileSync(cfg, 'utf8').includes(market)) fs.appendFileSync(cfg, '\\n' + market + '\\nsource_type = \"local\"\\n')",
+    "  fs.writeFileSync(path.join(root, 'seen-path'), process.argv[5])",
+    "} else if (fs.existsSync(path.join(root, 'fail'))) {",
+    "  fs.appendFileSync(cfg, '# partial registration')",
+    "  const cache = path.join(root, 'plugins/cache/local-agent-memory-library/codex-memory-library/0.1.0')",
+    "  fs.mkdirSync(cache, { recursive: true })",
+    "  fs.writeFileSync(path.join(cache, '.mcp.json'), 'partial')",
+    "  process.exit(2)",
+    "}",
+  ].join('\n'))
+  fs.writeFileSync(codexExe, process.platform === 'win32'
+    ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`
+    : `#!/bin/sh\n"${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 })
+  const opts = { target: 'codex', home, codexExe, libraryHome: box.libraryHome, mode: 'shadow' }
+  return { opts, config, codexHome, original }
+}
+
+test('Codex registration preserves CLI edits and backs up the pre-registration TOML once', () => {
+  using box = sandbox()
+  const { opts, config, original, codexHome } = codexRegistrationFixture(box)
+  const first = installLibrary(opts).results.codex
+  assert.equal(fs.readFileSync(first.config.backup, 'utf8'), original)
+  const configured = fs.readFileSync(config, 'utf8')
+  assert.ok(configured.includes(original))
+  assert.ok(configured.includes('[marketplaces.local-agent-memory-library]'))
+  assert.equal(installLibrary(opts).changed, false)
+  assert.deepEqual(fs.readdirSync(codexHome).filter(f => f.startsWith('config.toml.bak-')), [path.basename(first.config.backup)])
+})
+
+test('Codex registration rolls back a partially written config and a failed mode upgrade', () => {
+  using box = sandbox()
+  const { opts, config, codexHome } = codexRegistrationFixture(box)
+  const { plugin } = installLibrary(opts).results.codex
+  const before = fs.readFileSync(config)
+  const manifest = path.join(plugin.pluginDir, '.mcp.json')
+  const shadow = fs.readFileSync(manifest)
+  const cacheDir = path.join(codexHome, 'plugins/cache/local-agent-memory-library/codex-memory-library/0.1.0')
+  fs.cpSync(plugin.pluginDir, cacheDir, { recursive: true })
+  fs.writeFileSync(path.join(codexHome, 'fail'), '')
+  assert.throws(() => installLibrary({ ...opts, mode: 'auto' }), error => {
+    assert.match(error.message, /Codex CLI 插件注册失败/)
+    assert.match(fs.readFileSync(error.recoveryPath, 'utf8'), /# partial registration/)
+    return true
+  })
+  assert.deepEqual(fs.readFileSync(config), before)
+  assert.deepEqual(fs.readFileSync(manifest), shadow)
+  assert.deepEqual(fs.readFileSync(path.join(cacheDir, '.mcp.json')), shadow)
+  assert.equal(fs.readdirSync(codexHome).some(name => name.startsWith('.library-install')), false)
+})
+
+test('Codex registration detects a stale CLI cache after a package-only update', () => {
+  using box = sandbox()
+  const { opts, codexHome } = codexRegistrationFixture(box)
+  const { plugin } = installLibrary(opts).results.codex
+  const cacheDir = path.join(codexHome, 'plugins/cache/local-agent-memory-library/codex-memory-library/0.1.0')
+  fs.cpSync(plugin.pluginDir, cacheDir, { recursive: true })
+  installLibrary({ ...opts, mode: 'auto', packageOnly: true })
+  const preview = installLibrary({ ...opts, mode: 'auto', dryRun: true })
+  assert.equal(preview.changed, true)
+  assert.equal(preview.results.codex.pluginChanged, true)
+  assert.equal(installLibrary({ ...opts, mode: 'auto', packageOnly: true, dryRun: true }).changed, false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(cacheDir, '.mcp.json'), 'utf8'))
+    .mcpServers['agent-memory-library'].env.AGENT_MEMORY_INJECT_MODE, 'shadow')
+})
+
+test('Codex registration resolves bare .cmd on PATH and preserves literal Windows path arguments', { skip: process.platform !== 'win32' }, () => {
+  using box = sandbox('p4 shim ')
+  const { opts } = codexRegistrationFixture(box)
+  const home = path.join(box.root, 'A & B (%USERNAME%) !')
+  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, 'install.mjs'),
+    '--target', 'codex', '--home', home, '--library-home', box.libraryHome, '--codex-exe', 'codex.cmd'], {
+    cwd: opts.home, env: isolatedEnv(box, { PATH: box.root }), encoding: 'utf8', windowsHide: true, timeout: 10000,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(fs.readFileSync(path.join(home, '.codex', 'seen-path'), 'utf8'), path.join(home, '.codex', 'local-marketplace-library'))
+})
+
+test('Codex registration retains sibling listings and ignores unrelated marketplace files on reinstall', () => {
+  using box = sandbox()
+  const opts = { target: 'codex', home: box.root, packageOnly: true }
+  const { marketplaceRoot } = installLibrary(opts).results.codex.plugin
+  const file = path.join(marketplaceRoot, '.agents', 'plugins', 'marketplace.json')
+  const listing = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const sibling = { name: 'other', source: { source: 'local', path: './plugins/other' } }
+  listing.plugins.push(sibling)
+  fs.writeFileSync(file, JSON.stringify(listing))
+  fs.writeFileSync(path.join(marketplaceRoot, 'README.md'), 'extra')
+  installLibrary({ ...opts, mode: 'auto' })
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).plugins[1], sibling)
+  assert.equal(installLibrary({ ...opts, mode: 'auto' }).changed, false)
 })
 
 test('install.mjs: codex .cmd stub registration & rollback safety, zcode guards/tx bump, and dynamic config.json mode across all 3 hosts', () => {

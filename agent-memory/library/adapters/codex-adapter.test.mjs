@@ -671,6 +671,44 @@ test('codex-plugin: builds < 4 KiB stdio companion plugin and live MCP + stdio s
   assert.ok(cmdHooks.hooks.PostToolUse[0].hooks[0].commandWindows.includes('codex.mjs'))
 })
 
+test('codex-plugin: command hooks honor explicit library and mode over inherited settings', () => {
+  using box = sandbox()
+  const libraryHome = path.join(box.root, '显式库 A & B')
+  const opts = { ...box.opts, repoRoot: libraryHome }
+  const { dbPath, cardsLogPath } = resolvePaths(opts)
+  const cwd = path.join(box.root, 'project')
+  fs.mkdirSync(cwd)
+  using db = openLibraryDb(dbPath)
+  const { card } = archiveCard(db, cardsLogPath, {
+    kind: 'playbook', title: 'Command', summary: '检查文件约束', confidence: 0.9,
+    cwd, anchors: { file: ['src/file.js'] },
+  }, opts)
+  const env = isolatedEnv(box, { AGENT_MEMORY_INJECT_MODE: 'auto' })
+  const marketplace = path.join(box.root, 'marketplace-cmd')
+  for (const mode of ['shadow', 'off', undefined]) {
+    const built = buildCodexLibraryPlugin(marketplace, { transport: 'command', libraryHome, mode })
+    assert.ok(built.totalBytes < 4096)
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(built.pluginDir, 'hooks', 'hooks.json'), 'utf8'))
+    const entry = hooks.PostToolUse[0].hooks[0]
+    assert.deepEqual(hooks.UserPromptSubmit[0].hooks[0], entry)
+    assert.deepEqual(hooks.Stop[0].hooks[0], entry)
+    const command = process.platform === 'win32' ? entry.commandWindows : entry.command
+    const result = spawnSync(command, {
+      shell: true, cwd, env, encoding: 'utf8', windowsHide: true, timeout: 8000,
+      input: JSON.stringify({
+        hook_event_name: 'PostToolUse', session_id: mode ?? 'inherit', turn_id: 't1', cwd,
+        tool_name: 'Bash', tool_input: { command: 'cat src/file.js' }, tool_response: 'export {}',
+      }),
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const output = JSON.parse(result.stdout)
+    if (mode) assert.deepEqual(output, {})
+    else assert.ok(output.hookSpecificOutput?.additionalContext.includes(card.id))
+    assert.equal(fs.existsSync(box.dbPath), false, 'must not open the inherited library')
+  }
+  assert.deepEqual(db.prepare('SELECT mode FROM injection_log ORDER BY id').all().map(row => row.mode), ['shadow', 'auto'])
+})
+
 test('codex: combined MCP requires opt-in and validates the original dispatch thread and event', async () => {
   using box = sandbox()
   const plain = createMcpHandler({ ...box.opts, agent: 'codex' })
@@ -766,6 +804,22 @@ test('codex-plugin: combined MCP delivers a hidden T2 dispatch and reads its car
   const opened = JSON.parse(read.result.content[0].text).card
   assert.equal(opened.id, card.id)
   assert.equal(opened.opened_count, 1)
+})
+
+test('codex-plugin: mergeCodexConfig updates spaced TOML headers and quoted enabled keys in place', () => {
+  const key = 'codex-memory-library@local-agent-memory-library'
+  for (const header of ['[ plugins . "' + key + '" ]', '["plugins" . \'' + key + '\']', '[plugins."' + key + '"]']) {
+    for (const enabled of ['enabled', '"enabled"', "'enabled'"]) {
+      const existing = [
+        header + ' # companion', '  ' + enabled + ' = false # preserve',
+        '[plugins."codex-memory@local-agent-memory"]', 'enabled = false', '',
+      ].join('\r\n')
+      const merged = mergeCodexConfig(existing)
+      assert.equal(merged, existing.replace('false # preserve', 'true # preserve'))
+      assert.equal(mergeCodexConfig(merged), merged)
+      assert.equal(mergeCodexConfig(merged, { enabled: false }), existing)
+    }
+  }
 })
 
 test('codex-plugin: mergeCodexConfig preserves legacy codex-memory and is idempotent', () => {

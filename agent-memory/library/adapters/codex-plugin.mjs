@@ -74,12 +74,22 @@ description: 收到 [记忆索书单 #C-...] 时若可能适用或拟采纳，�
 - 经 \`library_read\` 核验已足以裁决时直接作答，不必追加 \`library_recall\`；若当前工作区无命中结果，不要在多个记忆库间反复换词重试，直接依据当前源码独立判断。
 `
 
-function buildHooksManifest(repoRoot, transport) {
+function buildHooksManifest(repoRoot, transport, envOverride) {
   const codexAdapterPath = path.resolve(repoRoot, 'agent-memory', 'library', 'adapters', 'codex.mjs').replaceAll('\\', '/')
 
   if (transport === 'command') {
-    const command = `node "${codexAdapterPath}"`
-    const entry = () => [{ hooks: [{ type: 'command', command, commandWindows: command, timeout: 15 }] }]
+    const home = envOverride?.AGENT_MEMORY_HOME
+    const mode = envOverride?.AGENT_MEMORY_INJECT_MODE
+    if (mode && !['off', 'shadow', 'auto'].includes(mode)) throw new Error(`Unsupported inject mode: ${mode}`)
+    const hookCommand = quote => {
+      const args = ['node', quote(codexAdapterPath)]
+      if (home) args.push('--home', quote(home))
+      if (mode) args.push('--mode', mode)
+      return args.join(' ')
+    }
+    const command = hookCommand(value => `'${value.replaceAll("'", "'\\''")}'`)
+    const commandWindows = hookCommand(value => `"${value.replaceAll('\\', '/')}"`)
+    const entry = () => [{ hooks: [{ type: 'command', command, commandWindows, timeout: 15 }] }]
     return {
       hooks: {
         UserPromptSubmit: entry(),
@@ -166,7 +176,7 @@ export function renderCodexLibraryPluginFiles(opts = {}) {
     skills: './skills/',
   }
   const mcpJson = buildMcpManifest(resolvedRepo, transport, envOverride)
-  const hooksJson = buildHooksManifest(resolvedRepo, transport)
+  const hooksJson = buildHooksManifest(resolvedRepo, transport, envOverride)
 
   const entries = [
     ['.codex-plugin/plugin.json', JSON.stringify(pluginJson, null, 2) + '\n'],
@@ -201,33 +211,47 @@ export function renderCodexLibraryPluginFiles(opts = {}) {
   }
 }
 
-export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
+export function assertCodexPluginDirectory(pluginDir, pluginName) {
+  const stat = fs.lstatSync(pluginDir, { throwIfNoEntry: false })
+  if (!stat) return
+  if (stat.isDirectory()) {
+    if (!fs.readdirSync(pluginDir).length) return
+    const marker = path.join(pluginDir, '.codex-plugin', 'plugin.json')
+    try {
+      if (JSON.parse(fs.readFileSync(marker, 'utf8')).name === pluginName) return
+    } catch {}
+  }
+  throw new Error(`Refusing to overwrite unrelated directory: ${pluginDir}`)
+}
+
+export function planCodexLibraryPlugin(marketplaceRoot, opts = {}) {
   if (typeof marketplaceRoot !== 'string' || !marketplaceRoot.trim()) {
     throw new TypeError('marketplaceRoot must be a non-empty string')
   }
   const rendered = renderCodexLibraryPluginFiles(opts)
-  const { pluginName, marketplaceName, pluginFiles, marketplaceJson, totalBytes } = rendered
+  const { pluginName, marketplaceName } = rendered
   const resolvedRoot = path.resolve(marketplaceRoot)
   const pluginDir = path.join(resolvedRoot, 'plugins', pluginName)
-
-  const existingStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false })
-  if (existingStat?.isDirectory() && fs.readdirSync(pluginDir).length > 0) {
-    const marker = path.join(pluginDir, '.codex-plugin', 'plugin.json')
-    let existingName = null
-    try { existingName = JSON.parse(fs.readFileSync(marker, 'utf8')).name } catch {}
-    if (existingName !== pluginName) {
-      throw new Error(`Refusing to overwrite unrelated directory: ${pluginDir}`)
-    }
-  }
+  assertCodexPluginDirectory(pluginDir, pluginName)
 
   const marketplacePath = path.join(resolvedRoot, '.agents', 'plugins', 'marketplace.json')
   if (fs.existsSync(marketplacePath)) {
-    let existingMarketName = null
-    try { existingMarketName = JSON.parse(fs.readFileSync(marketplacePath, 'utf8')).name } catch {}
-    if (existingMarketName !== marketplaceName) {
+    const existing = JSON.parse(fs.readFileSync(marketplacePath, 'utf8').replace(/^\uFEFF/, ''))
+    if (existing?.name !== marketplaceName || !Array.isArray(existing.plugins)) {
       throw new Error(`Refusing to overwrite unrelated marketplace manifest: ${marketplacePath}`)
     }
+    const [listing] = JSON.parse(rendered.marketplaceJson).plugins
+    const index = existing.plugins.findIndex(entry => entry?.name === pluginName)
+    if (index < 0) existing.plugins.push(listing)
+    else existing.plugins[index] = listing
+    rendered.marketplaceJson = JSON.stringify(existing, null, 2) + '\n'
   }
+  return { ...rendered, marketplaceRoot: resolvedRoot, pluginDir, marketplacePath }
+}
+
+export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
+  const { marketplaceRoot: resolvedRoot, pluginDir, marketplacePath, pluginFiles, marketplaceJson, totalBytes } =
+    planCodexLibraryPlugin(marketplaceRoot, opts)
 
   replaceDirAtomic(pluginDir, (staging) => {
     for (const [relPath, content] of pluginFiles) {
@@ -271,9 +295,9 @@ export function mergeCodexConfig(existingToml = '', opts = {}) {
   const lines = source.replace(/\r\n/g, '\n').split('\n')
   if (hasTrailingNewline) lines.pop()
 
-  const targetHeaderRe = new RegExp(`^\\s*\\[plugins\\.\\s*(?:"${escapeRegex(pluginKey)}"|'${escapeRegex(pluginKey)}')\\s*\\]\\s*(?:#.*)?$`)
+  const targetHeaderRe = new RegExp(`^\\s*\\[\\s*(?:plugins|"plugins"|'plugins')\\s*\\.\\s*(?:"${escapeRegex(pluginKey)}"|'${escapeRegex(pluginKey)}')\\s*\\]\\s*(?:#.*)?$`)
   const anyHeaderRe = /^\s*\[/
-  const enabledKeyRe = /^(\s*enabled\s*=\s*)(?:true|false)(\s*(?:#.*)?)$/
+  const enabledKeyRe = /^(\s*(?:enabled|"enabled"|'enabled')\s*=\s*)(?:true|false)(\s*(?:#.*)?)$/
 
   const startIdx = lines.findIndex(line => targetHeaderRe.test(line))
   if (startIdx >= 0) {

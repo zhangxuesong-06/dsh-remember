@@ -157,7 +157,10 @@ export async function handleAntigravityPayload(payload, opts = {}) {
       if (invNum > 0) {
         // Strict fast path: never import hook-core.mjs, node:sqlite, or codex.mjs.
         const pending = popPendingSlip(scratchDir, sid, { now })
-        return pending?.injectText ? toInjectSteps(pending.injectText) : {}
+        if (!pending) return {}
+        // A mode change after PostToolUse must also silence an already queued slip.
+        const mode = opts.config?.mode ?? (await import('../config.mjs')).loadConfig(opts).mode
+        return mode === 'auto' ? toInjectSteps(pending.injectText) : {}
       }
 
       // New turn: discard any stale leftover slip from a previously interrupted turn.

@@ -1,6 +1,7 @@
 import { writeSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { parseArgs } from 'node:util'
 import { createAdapter } from './sdk.mjs'
 
 const READ_TOOLS = new Set([
@@ -806,17 +807,33 @@ async function runStdioLoop() {
   }
 }
 
+function commandOptions() {
+  const { values: { home, mode } } = parseArgs({
+    options: { home: { type: 'string' }, mode: { type: 'string' } },
+  })
+  const env = { ...process.env }
+  if (home !== undefined) {
+    if (!home.trim()) throw new Error('Empty library home')
+    env.AGENT_MEMORY_HOME = path.resolve(home)
+  }
+  if (mode !== undefined) {
+    if (!['off', 'shadow', 'auto'].includes(mode)) throw new Error(`Unsupported inject mode: ${mode}`)
+    env.AGENT_MEMORY_INJECT_MODE = mode
+  }
+  return { env }
+}
+
 if (import.meta.main) {
   process.stdin.on('error', () => {})
   process.stdout.on('error', () => {})
   try {
-    if (process.argv.includes('--stdio')) {
+    if (process.argv[2] === '--stdio') {
       await runStdioLoop()
     } else {
-      await codexAdapter.runStdioCommand()
+      await codexAdapter.runStdioCommand(commandOptions())
     }
   } catch {
-    if (!process.argv.includes('--stdio')) {
+    if (process.argv[2] !== '--stdio') {
       writeLine('{}\n')
     }
   }

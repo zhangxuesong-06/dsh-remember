@@ -330,21 +330,26 @@ export function renderZcodeLibraryPluginFiles(opts = {}) {
   return { pluginName, files, totalBytes }
 }
 
+export function assertZcodePluginDirectory(pluginDir, pluginName) {
+  const existing = fs.lstatSync(pluginDir, { throwIfNoEntry: false })
+  if (!existing) return
+  if (existing.isDirectory()) {
+    if (fs.readdirSync(pluginDir).length === 0) return
+    const marker = path.join(pluginDir, '.zcode-plugin', 'plugin.json')
+    try {
+      if (JSON.parse(fs.readFileSync(marker, 'utf8')).name === pluginName) return
+    } catch { /* Missing or unreadable ownership marker. */ }
+  }
+  throw new Error(`Refusing to overwrite unrelated directory: ${pluginDir}`)
+}
+
 export function buildZcodeLibraryPlugin(pluginDir, opts = {}) {
   if (typeof pluginDir !== 'string' || !pluginDir.trim()) {
     throw new TypeError('pluginDir must be a non-empty string')
   }
   const { pluginName, files, totalBytes } = renderZcodeLibraryPluginFiles(opts)
   const resolvedDir = path.resolve(pluginDir)
-  const existingStat = fs.lstatSync(resolvedDir, { throwIfNoEntry: false })
-  if (existingStat?.isDirectory() && fs.readdirSync(resolvedDir).length > 0) {
-    const marker = path.join(resolvedDir, '.zcode-plugin', 'plugin.json')
-    let existingName = null
-    try { existingName = JSON.parse(fs.readFileSync(marker, 'utf8')).name } catch {}
-    if (existingName !== pluginName) {
-      throw new Error(`Refusing to overwrite unrelated directory: ${resolvedDir}`)
-    }
-  }
+  assertZcodePluginDirectory(resolvedDir, pluginName)
 
   replaceDirAtomic(resolvedDir, (staging) => {
     for (const [relPath, content] of files) {
