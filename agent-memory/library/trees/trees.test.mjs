@@ -253,9 +253,9 @@ test('call slip budgets UTF-8 bytes across CJK and astral symbols while preservi
     const slip = renderCallSlip(card, { key: '目录🧩'.repeat(64), trigger: 'T2_read' }, { maxBytes })
     assert.ok(Buffer.byteLength(slip) <= maxBytes)
     assert.ok(slip.includes('#' + card.id))
-    assert.ok(slip.includes('先调 library_read("C-0123abcd")'))
-    assert.match(slip, /核对.*原文/)
-    assert.match(slip, /排除.*采用编号填 NONE/)
+    assert.match(slip, /可能适用须?先调 library_read/)
+    assert.ok(slip.includes('library_read("C-0123abcd") 核对原文'))
+    assert.match(slip, /排除.*填 NONE。$/)
     assert.ok(!slip.includes('\uFFFD') && slip.isWellFormed())
     if (maxBytes === 320) assert.ok(slip.includes('已迁移'))
   }
@@ -263,13 +263,21 @@ test('call slip budgets UTF-8 bytes across CJK and astral symbols while preservi
   assert.equal(renderCallSlip(card, {}, { maxBytes: NaN }), renderCallSlip(card))
 })
 
-test('full slips require exact readback and distinguish rejection from adoption', () => {
+test('compact slips retain the conditional read instruction even at the byte boundary', () => {
+  const card = { id: 'C-0123abcd', kind: 'dead_end', summary: '中文🪁'.repeat(80) }
+  const minimum = '[#C-0123abcd]\n可能适用先调 library_read("C-0123abcd") 核对原文；排除填 NONE。'
+  const maxBytes = Buffer.byteLength(minimum)
+  assert.equal(renderCallSlip(card, {}, { maxBytes }), minimum)
+  assert.equal(renderCallSlip(card, {}, { maxBytes: maxBytes - 1 }), '')
+})
+
+test('full slips distinguish an index summary from verified evidence', () => {
   const card = { id: 'C-0123abcd', kind: 'playbook', summary: '同一批次允许重传。'.repeat(30) }
   const slip = renderCallSlip(card, { key: 'src/sink.mjs' }, { maxBytes: 1024 })
   assert.ok(slip.startsWith('[记忆索书单 #C-0123abcd | playbook | 命中: src/sink.mjs]'))
-  assert.ok(slip.includes('须先调 library_read("C-0123abcd") 核对 L0 原文'))
-  assert.match(slip, /核实即停搜，勿查旧库/)
-  assert.match(slip, /排除.*采用编号填 NONE.*禁填旧编号/)
+  assert.ok(slip.includes('\n摘要(非全文): 同一批次'))
+  assert.ok(slip.endsWith('可能适用须先调 library_read("C-0123abcd") 核对原文与参数；明确不适用可直接排除，编号填 NONE。'))
+  assert.doesNotMatch(slip, /结论:|停搜|勿查旧库/)
   assert.ok(Buffer.byteLength(slip) <= 320)
 })
 

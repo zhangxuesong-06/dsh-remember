@@ -38,10 +38,9 @@ const noMatches = { empty: true, hint: '所选范围无匹配记录。停止检�
 const readHint = '停止检索，对照源码核实适用条件。只有实际沿用旧方案才填写其编号。条件不同、另选方案或仅据旧记录排除时，采用编号必须填 NONE，即使旧记录也支持该判断。'
 
 function indexHint(cards) {
-  const prefix = '仅为索引摘要。采用或排除前须先调 library_read'
-  if (!cards.length) return prefix + '(ref) 核对 L0 原文。'
-  const id = cards.length === 1 ? JSON.stringify(cards[0].id) : 'id'
-  return prefix + '(' + id + ') 按卡片 id 核对 L0 原文和适用条件，勿用摘录 ref 代替卡片 id。'
+  let target = cards.length ? 'id' : 'ref'
+  if (cards.length === 1) target = JSON.stringify(cards[0].id)
+  return `仅为索引摘要。可能适用或拟采纳前须先调 library_read(${target}) 核对 L0 原文和适用条件；明确不适用可直接排除。`
 }
 
 async function openRuntime(opts) {

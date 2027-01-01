@@ -22,10 +22,10 @@ function tool(name, description, properties, required = []) {
 }
 
 export const LIBRARY_TOOLS = [
-  tool('library_recall', '传 cwd 查当前项目卡片与索引摘要，采用或排除前须用 library_read 核验，查空即停。', {
+  tool('library_recall', '传 cwd 查当前项目卡片与索引摘要，可能适用时须用 library_read 核验，明确不适用可直接排除，查空即停。', {
     query: string, ...searchScope, kind, scope, shelf: string, include_demoted: { type: 'boolean' }, limit,
   }, ['query']),
-  tool('library_read', '用 id 核验索书单卡片与原文，或用 ref 读原文。核实即停搜，排除时采用编号填 NONE。', { id: string, ref: string }),
+  tool('library_read', '收到 [记忆索书单 #C-...] 且可能适用时，作答前必先用 id 调本工具核对 L0 原文与参数/边界；也支持用 ref 精确读原文。', { id: string, ref: string }),
   tool('library_trace', '按区分大小写的连续字面串查已编目原文。', {
     query: string, source: string, ...searchScope, limit,
   }, ['query']),

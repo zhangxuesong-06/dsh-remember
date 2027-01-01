@@ -46,6 +46,9 @@ test('handshake is lazy, notification-safe and only lists library tools', async 
     assert.deepEqual((await handler.handleMessage(rpc('ping'))).result, {})
     const tools = (await handler.handleMessage(rpc('tools/list'))).result.tools
     assert.deepEqual(tools, LIBRARY_TOOLS)
+    assert.equal(tools.find(t => t.name === 'library_read').description,
+      '收到 [记忆索书单 #C-...] 且可能适用时，作答前必先用 id 调本工具核对 L0 原文与参数/边界；也支持用 ref 精确读原文。')
+    assert.doesNotMatch(tools.find(t => t.name === 'library_recall').description, /采用或排除前须/)
     assert.deepEqual(tools.map(t => t.name).sort(), ['archive', 'read', 'recall', 'remember', 'shelves', 'stats', 'trace'].map(s => 'library_' + s))
     assert.ok(tools.every(t => t.inputSchema.type === 'object'))
     assert.equal((await handler.handleMessage(rpc('server/discover'))).error.code, -32601)
@@ -150,7 +153,7 @@ test('an excerpt links to a readable card even when only the original contains t
     const params = { query, cwd }
     const excerpt = await call(handler, 'library_recall', params)
     assert.equal(excerpt.chunks[0].ref, ref)
-    assert.match(excerpt.hint, /索引摘要.*library_read.*ref/)
+    assert.equal(excerpt.hint, '仅为索引摘要。可能适用或拟采纳前须先调 library_read(ref) 核对 L0 原文和适用条件；明确不适用可直接排除。')
     const archive = project => call(handler, 'library_archive', {
       cwd: project, scope: 'workspace', title: 'procedure', kind: 'playbook',
       summary: 'Confirm the version before applying.', evidence_refs: [ref],
@@ -159,7 +162,7 @@ test('an excerpt links to a readable card even when only the original contains t
     const local = await archive(cwd)
     const recall = await call(handler, 'library_recall', params)
     assert.deepEqual(recall.cards.map(c => c.id), [local.card.id])
-    assert.ok(recall.hint.includes(local.card.id))
+    assert.equal(recall.hint, `仅为索引摘要。可能适用或拟采纳前须先调 library_read("${local.card.id}") 核对 L0 原文和适用条件；明确不适用可直接排除。`)
     assert.ok(!JSON.stringify(recall).includes(foreign.card.id))
     assert.deepEqual((await call(handler, 'library_recall', { ...params, kind: 'decision' })).cards, [])
     for (const args of [{ id: local.card.id }, { ref }]) {
@@ -199,7 +202,8 @@ test('recall and trace require exact workspace identity unless explicitly search
       const params = { query, ...args, limit: 20 }
       const recall = await call(handler, 'library_recall', params)
       assert.deepEqual(recall.cards.map(card => Number(card.title.at(-1))).sort(), expected)
-      assert.match(recall.hint, /索引摘要.*library_read/)
+      assert.match(recall.hint, /索引摘要.*可能适用或拟采纳.*library_read.*明确不适用可直接排除/)
+      if (expected.length > 1) assert.ok(recall.hint.includes('library_read(id)'))
       const trace = await call(handler, 'library_trace', params)
       for (const rows of [recall.chunks, trace.matches]) {
         assert.deepEqual(rows.filter(r => r.source === 'client').map(r => r.ref).sort(), originals.map(i => 'client:' + i))
