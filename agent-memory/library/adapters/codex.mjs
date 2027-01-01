@@ -84,7 +84,7 @@ function extractQueryFromInput(toolInput) {
   return undefined
 }
 
-const EXIT_CODE_LINE_RE = /^(?:Process exited with code (\d+)|Exit code(?::\s*|\s+)(\d+)|\[exit code:\s*(\d+)\])(?=\s|$)/im
+const EXIT_CODE_LINE_RE = /^(?:Process exited with code (\d+)|Exit (?:code|status)(?::\s*|\s+)(\d+)|\[exit code:\s*(\d+)\])(?=\s|$)/im
 const CODEX_TERMINAL_OUTPUT_RE = /^Chunk ID:[^\r\n]*\r?\nWall time:[^\r\n]*\r?\nProcess exited with code \d+[^\r\n]*(?:\r?\nOriginal token count:[^\r\n]*)?\r?\nOutput:\r?\n([\s\S]*)$/i
 const SAFE_STDERR_REDIR_RE = /^(?:&1|\s*(?:\/dev\/null|\$null|nul))(?=$|[\s;|&])/i
 
@@ -92,9 +92,12 @@ function unwrapFailureBody(text) {
   const codexBody = text.match(CODEX_TERMINAL_OUTPUT_RE)
   if (codexBody && codexBody[1].trim()) return codexBody[1].trim()
   const lines = text.trim().split(/\r?\n/)
-  if (lines.length > 1 && EXIT_CODE_LINE_RE.test(lines[0].trim())) {
-    const rest = lines.slice(1).join('\n').trim()
-    if (rest) return rest
+  let start = 0
+  while (start < lines.length && (!lines[start].trim() || EXIT_CODE_LINE_RE.test(lines[start].trim()))) {
+    start++
+  }
+  if (start > 0 && start < lines.length) {
+    return lines.slice(start).join('\n').trim()
   }
   return text.trim()
 }

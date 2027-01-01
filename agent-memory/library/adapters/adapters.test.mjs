@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
+import { Worker } from 'node:worker_threads'
 
 import { archiveCard, openLibraryDb, resolvePaths } from '../index.mjs'
 import { pendingFilePath, popPendingSlip, writePendingSlip } from './sdk.mjs'
@@ -104,12 +105,13 @@ test('zcode: event normalization covers compact, prompt, Read/Grep/Glob/Bash/Wri
     cwd,
     tool_name: 'Bash',
     tool_input: { command: 'node src/a.mjs' },
-    error: 'Z_DATA_ERROR',
-    error_details: 'incorrect header check',
+    error: 'exit status 2',
+    error_details: 'Error: Z_DATA_ERROR: incorrect header check\n    at inflate (src/a.mjs:12:3)',
   })
   assert.equal(failEv?.eventType, 'tool_fail')
-  assert.equal(failEv.tool.exitCode, 1)
-  assert.ok(failEv.tool.errorText.includes('Z_DATA_ERROR'))
+  assert.equal(failEv.tool.exitCode, 2)
+  assert.ok(failEv.tool.errorText.includes('Z_DATA_ERROR'), failEv.tool.errorText)
+  assert.ok(failEv.tool.errorText.includes('at inflate'), failEv.tool.errorText)
 
   assert.equal(toZcodeStandardEvent({ hook_event_name: 'Stop', session_id: 's1', cwd })?.eventType, 'stop')
   assert.deepEqual(fromZcodeCoreResult({ injectText: 'hi' }, { hook_event_name: 'Stop' }), {})
@@ -446,29 +448,45 @@ registerHooks({ resolve(name, context, next) {
   const medianMs = samples[Math.floor(samples.length / 2)]
   assert.ok(medianMs < 1, `Expected PreInvocation fast path median < 1 ms, got ${medianMs.toFixed(3)} ms`)
 
-  // Windows cmd.exe invocation with spaces in --home + malformed stdin fail-open
+  // Windows cmd.exe invocation with spaces in --home: full PostToolUse -> PreInvocation relay + malformed stdin fail-open
+  const relayCard = seedCard(box, 'E:/sample/ag-cmd-relay', 'src/cmd-relay.mjs', 'CMD_RELAY_LIMIT 须按单步校验。')
   const cmdHome = box.libraryHome
-  const payload = JSON.stringify({
+  const runAgCmd = (payload) => {
+    const body = typeof payload === 'string' ? payload : JSON.stringify(payload)
+    return process.platform === 'win32'
+      ? spawnSync('cmd.exe', ['/d', '/s', '/c', `node "${AG_ENTRY}" --home "${cmdHome}" --mode auto`], {
+          input: body,
+          encoding: 'utf8',
+          windowsVerbatimArguments: true,
+          timeout: 8000,
+        })
+      : spawnSync(process.execPath, [AG_ENTRY, '--home', cmdHome, '--mode', 'auto'], {
+          input: body,
+          encoding: 'utf8',
+          timeout: 8000,
+        })
+  }
+  const cmdPost = runAgCmd({
+    hookEventName: 'PostToolUse',
+    conversationId: 'ag-cmd-1',
+    artifactDirectoryPath: artifactDir,
+    cwd: 'E:/sample/ag-cmd-relay',
+    stepIdx: 1,
+    toolCall: { id: 'tc-cmd-1', name: 'read_file', args: { Path: 'src/cmd-relay.mjs' } },
+  })
+  assert.equal(cmdPost.status, 0, cmdPost.stderr)
+  assert.equal(cmdPost.stdout, '{}\n')
+  assert.equal(cmdPost.stderr, '')
+  const cmdPre = runAgCmd({
     hookEventName: 'PreInvocation',
     conversationId: 'ag-cmd-1',
     artifactDirectoryPath: artifactDir,
+    cwd: 'E:/sample/ag-cmd-relay',
     invocationNum: 1,
   })
-  const res = process.platform === 'win32'
-    ? spawnSync('cmd.exe', ['/d', '/s', '/c', `node "${AG_ENTRY}" --home "${cmdHome}" --mode shadow`], {
-        input: payload,
-        encoding: 'utf8',
-        windowsVerbatimArguments: true,
-        timeout: 8000,
-      })
-    : spawnSync(process.execPath, [AG_ENTRY, '--home', cmdHome, '--mode', 'shadow'], {
-        input: payload,
-        encoding: 'utf8',
-        timeout: 8000,
-      })
-  assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.stdout, '{}\n')
-  assert.equal(res.stderr, '')
+  assert.equal(cmdPre.status, 0, cmdPre.stderr)
+  assert.equal(cmdPre.stderr, '')
+  assert.ok(JSON.parse(cmdPre.stdout).injectSteps?.[0]?.systemMessage?.systemMessage?.includes(relayCard.id))
 
   const badRes = spawnSync(process.execPath, [AG_ENTRY, '--home', cmdHome, '--mode', 'auto'], {
     input: '{corrupt-json',
@@ -522,9 +540,10 @@ test('install.mjs: dry-run, backup, legacy preservation, idempotency, corrupt ab
   assert.equal(fs.readFileSync(agHooksPath, 'utf8').includes('antigravity-memory-library'), false)
   assert.equal(fs.existsSync(path.join(home, '.codex', 'local-marketplace-library')), false)
 
-  // Real install in shadow mode across all 3 hosts
-  const installed = installLibrary({ target: 'all', home, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow' })
+  // Real install in shadow mode across all 3 hosts (packageOnly for deterministic local check)
+  const installed = installLibrary({ target: 'all', home, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow', packageOnly: true })
   assert.equal(installed.changed, true)
+  assert.equal(installed.results.codex.registration.status, 'package_only')
   assert.ok(installed.results.codex.plugin.totalBytes < 4096)
   assert.ok(installed.results.zcode.plugin.totalBytes < 4096)
   assert.ok(installed.results.codex.config.backup && fs.existsSync(installed.results.codex.config.backup))
@@ -553,12 +572,31 @@ test('install.mjs: dry-run, backup, legacy preservation, idempotency, corrupt ab
   const nextAgMcp = JSON.parse(fs.readFileSync(agMcpPath, 'utf8'))
   assert.deepEqual(nextAgMcp.mcpServers['antigravity-memory'], { command: 'node', args: ['legacy.mjs'] })
   assert.ok(nextAgMcp.mcpServers['agent-memory-library'])
+  assert.equal(nextAgMcp.mcpServers['agent-memory-library'].timeoutMs, undefined)
+  assert.ok(nextAgHooks['antigravity-memory-library'].PostToolUse[0].matcher.includes('bash'))
+  assert.ok(nextAgHooks['antigravity-memory-library'].PostToolUse[0].matcher.includes('exec_command'))
 
-  // Idempotency on second install
-  const second = installLibrary({ target: 'all', home, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow' })
+  // Idempotency on second install (including codex + zcode plugin files and cacheTransactionId)
+  const firstTx = JSON.parse(fs.readFileSync(zcodeInstPath, 'utf8'))
+    .plugins.find(p => p.id === 'zcode-memory-library@hx-local-library').cacheTransactionId
+  const second = installLibrary({ target: 'all', home, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow', packageOnly: true })
+  assert.equal(second.changed, false)
+  assert.equal(second.results.codex.changed, false)
   assert.equal(second.results.codex.config.changed, false)
   assert.equal(second.results.zcode.changed, false)
   assert.equal(second.results.antigravity.changed, false)
+  const secondTx = JSON.parse(fs.readFileSync(zcodeInstPath, 'utf8'))
+    .plugins.find(p => p.id === 'zcode-memory-library@hx-local-library').cacheTransactionId
+  assert.equal(secondTx, firstTx)
+
+  // Accurate --dry-run upgrade detection (shadow -> auto) without modifying on-disk files
+  const dryUpgrade = installLibrary({ target: 'all', home, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'auto', dryRun: true })
+  assert.equal(dryUpgrade.changed, true)
+  assert.equal(dryUpgrade.results.codex.pluginChanged, true)
+  assert.equal(dryUpgrade.results.zcode.pluginChanged, true)
+  assert.equal(dryUpgrade.results.antigravity.changed, true)
+  assert.ok(fs.readFileSync(path.join(installed.results.zcode.plugin.cachePluginDir, 'hooks', 'hooks.json'), 'utf8').includes('shadow'))
+  assert.ok(JSON.parse(fs.readFileSync(agHooksPath, 'utf8'))['antigravity-memory-library'].PreInvocation[0].command.includes('--mode shadow'))
 
   // Corrupt JSON config aborts without overwriting
   const corruptHome = path.join(box.root, 'corrupt-home')
@@ -670,4 +708,404 @@ test('install.mjs: dry-run, backup, legacy preservation, idempotency, corrupt ab
   for (const name of ['codex', 'zcode', 'antigravity']) {
     assert.equal(fs.existsSync(path.join(box.libraryHome, name, 'stream.jsonl')), false)
   }
+})
+
+// ---------------------------------------------------------------------------
+// 4. Hardening regressions (turn exclusions, parallel slip merge, ZCode T3,
+//    installer CLI registration, mode-upgrade tx bump, dynamic config mode)
+// ---------------------------------------------------------------------------
+
+test('antigravity: preserves prompt exclusions across PreInvocation(0) -> PostToolUse and merges parallel slips up to maxSlipsPerTurn=2', async () => {
+  using box = sandbox()
+  const cwd = 'E:/sample/ag-hardening'
+  const artifactDir = path.join(box.root, 'artifacts')
+  const scratchDir = path.join(artifactDir, 'scratch')
+  let c1, c2
+  {
+    using db = openLibraryDb(box.dbPath)
+    archiveCard(db, box.cardsLogPath, {
+      cwd,
+      kind: 'dead_end',
+      title: '排除测试卡',
+      summary: '非静态页面禁止使用此写法。',
+      exclusions: ['纯静态页面'],
+      confidence: 0.9,
+      anchors: { file: ['src/blocked.mjs'] },
+    }, box.opts)
+    c1 = archiveCard(db, box.cardsLogPath, {
+      cwd,
+      kind: 'playbook',
+      title: '并行卡 1',
+      summary: '读 p1 前核对字节序。',
+      confidence: 0.9,
+      anchors: { file: ['src/p1.mjs'] },
+    }, box.opts).card
+    c2 = archiveCard(db, box.cardsLogPath, {
+      cwd,
+      kind: 'playbook',
+      title: '并行卡 2',
+      summary: '读 p2 前核对超时配置。',
+      confidence: 0.9,
+      anchors: { file: ['src/p2.mjs'] },
+    }, box.opts).card
+    archiveCard(db, box.cardsLogPath, {
+      cwd,
+      kind: 'playbook',
+      title: '并行卡 3',
+      summary: '读 p3 前核对重试上限。',
+      confidence: 0.9,
+      anchors: { file: ['src/p3.mjs'] },
+    }, box.opts)
+  }
+
+  // 1. Prompt exclusion survives from PreInvocation(0) into subsequent PostToolUse
+  const exclSid = 'ag-excl-1'
+  await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 0,
+    initialNumSteps: 0,
+    lastUserInput: '请检查纯静态页面下的 src/blocked.mjs 布局',
+  }, { ...autoOpts(box), now: 1000 })
+  await handleAntigravityPayload({
+    hookEventName: 'PostToolUse',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    stepIdx: 1,
+    toolCall: { id: 'tc-b1', name: 'read_file', args: { Path: 'src/blocked.mjs' } },
+  }, { ...autoOpts(box), now: 1100 })
+  assert.equal(fs.existsSync(pendingFilePath(scratchDir, exclSid)), false)
+  assert.deepEqual(await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 1,
+  }, { ...autoOpts(box), now: 1200 }), {})
+
+  // 2. Concurrent worker_threads race on mergePendingSlip preserves BOTH slips with zero leftovers
+  const parSid = 'ag-par-workers'
+  const sdkUrl = pathToFileURL(path.join(import.meta.dirname, 'sdk.mjs')).href
+  const sab = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 2)
+  const ctrl = new Int32Array(sab)
+  const workerCode = `
+    import { parentPort, workerData } from 'node:worker_threads'
+    const { mergePendingSlip } = await import(workerData.sdkUrl)
+    const ctrl = new Int32Array(workerData.sab)
+    Atomics.add(ctrl, 1, 1)
+    Atomics.notify(ctrl, 1)
+    while (Atomics.load(ctrl, 0) === 0) Atomics.wait(ctrl, 0, 0, 50)
+    mergePendingSlip(workerData.scratchDir, workerData.sid, (existing) => {
+      if (!existing?.injectText) {
+        return { injectText: workerData.slip, cards: [workerData.cardId], ttlMs: 30000, ts: 2000 }
+      }
+      return {
+        injectText: existing.injectText + '\\n\\n' + workerData.slip,
+        cards: [...new Set([...(existing.cards ?? []), workerData.cardId])],
+        ttlMs: 30000,
+        ts: 2000,
+      }
+    }, { now: 2000, timeoutMs: 1000 })
+    parentPort.postMessage('ok')
+  `
+  const slip1 = `[记忆索书单 #${c1.id} | playbook]\n摘要: 1`
+  const slip2 = `[记忆索书单 #${c2.id} | playbook]\n摘要: 2`
+  const workers = [
+    new Worker(workerCode, { eval: true, workerData: { sdkUrl, sab, scratchDir, sid: parSid, slip: slip1, cardId: c1.id } }),
+    new Worker(workerCode, { eval: true, workerData: { sdkUrl, sab, scratchDir, sid: parSid, slip: slip2, cardId: c2.id } }),
+  ]
+  const donePromise = Promise.all(workers.map(w => new Promise((resolve, reject) => {
+    w.once('message', resolve)
+    w.once('error', reject)
+  })))
+  while (Atomics.load(ctrl, 1) < 2) Atomics.wait(ctrl, 1, Atomics.load(ctrl, 1), 20)
+  Atomics.store(ctrl, 0, 1)
+  Atomics.notify(ctrl, 0)
+  await donePromise
+  const mergedWorkerPre = await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: parSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 1,
+  }, { ...autoOpts(box), now: 2100 })
+  const mergedWorkerText = mergedWorkerPre.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+  assert.ok(mergedWorkerText.includes(c1.id) && mergedWorkerText.includes(c2.id), mergedWorkerText)
+  assert.deepEqual(fs.readdirSync(scratchDir), [])
+
+  // 3. Turn-scoped maxSlipsPerTurn=2 across 3 distinct PostToolUse reads
+  const turnSid = 'ag-turn-limit'
+  await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: turnSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 0,
+    initialNumSteps: 0,
+    lastUserInput: '帮我检查这三个模块的依赖情况',
+  }, { ...autoOpts(box), now: 3000 })
+  for (const [stepIdx, file] of [[1, 'src/p1.mjs'], [2, 'src/p2.mjs'], [3, 'src/p3.mjs']]) {
+    assert.deepEqual(await handleAntigravityPayload({
+      hookEventName: 'PostToolUse',
+      conversationId: turnSid,
+      artifactDirectoryPath: artifactDir,
+      cwd,
+      stepIdx,
+      toolCall: { id: `tc-p${stepIdx}`, name: 'read_file', args: { Path: file } },
+    }, { ...autoOpts(box), now: 3000 + stepIdx * 100 }), {})
+  }
+  const mergedPre = await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: turnSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 1,
+  }, { ...autoOpts(box), now: 3500 })
+  const mergedText = mergedPre.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+  assert.ok(mergedText.includes(c1.id), `Expected merged slip to retain ${c1.id}: ${mergedText}`)
+  assert.ok(mergedText.includes(c2.id), `Expected merged slip to retain ${c2.id}: ${mergedText}`)
+  assert.equal((mergedText.match(/\[记忆索书单 #/g) ?? []).length, 2, `Expected exactly 2 slips (maxSlipsPerTurn=2): ${mergedText}`)
+  assert.equal(fs.existsSync(pendingFilePath(scratchDir, turnSid)), false)
+
+  // 4. /compact resets evaluated dedupe and blocked_json so card can fire again in same session
+  await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 0,
+    initialNumSteps: 2,
+    lastUserInput: '/compact',
+  }, { ...autoOpts(box), now: 4000 })
+  await handleAntigravityPayload({
+    hookEventName: 'PostToolUse',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    stepIdx: 3,
+    toolCall: { id: 'tc-b2', name: 'read_file', args: { Path: 'src/blocked.mjs' } },
+  }, { ...autoOpts(box), now: 4100 })
+  const afterCompactPre = await handleAntigravityPayload({
+    hookEventName: 'PreInvocation',
+    conversationId: exclSid,
+    artifactDirectoryPath: artifactDir,
+    cwd,
+    invocationNum: 1,
+  }, { ...autoOpts(box), now: 4200 })
+  assert.ok(afterCompactPre.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('非静态页面'))
+})
+
+test('zcode: PostToolUseFailure unwraps exit status header to match T3_failure error anchor', async () => {
+  using box = sandbox()
+  const cwd = 'E:/sample/zcode-t3'
+  let errCard
+  {
+    using db = openLibraryDb(box.dbPath)
+    errCard = archiveCard(db, box.cardsLogPath, {
+      cwd,
+      kind: 'playbook',
+      title: 'Z_DATA_ERROR 解压排障',
+      summary: '核对压缩头部字节与分块边界。',
+      confidence: 0.9,
+      anchors: { error: ['error: z_data_error: incorrect header check'] },
+    }, box.opts).card
+  }
+  const out = await zcodeAdapter.runPayload({
+    hook_event_name: 'PostToolUseFailure',
+    session_id: 'zc-t3-1',
+    turn_id: 't1',
+    cwd,
+    tool_use_id: 'u-t3',
+    tool_name: 'Bash',
+    tool_input: { command: 'node src/inflate.mjs' },
+    error: 'exit status 2',
+    error_details: 'Error: Z_DATA_ERROR: incorrect header check\n    at inflate (src/inflate.mjs:12:3)',
+  }, autoOpts(box))
+  assert.equal(out?.hookSpecificOutput?.hookEventName, 'PostToolUseFailure')
+  assert.ok(out.hookSpecificOutput.additionalContext.includes(errCard.id))
+})
+
+test('install.mjs: codex .cmd stub registration & rollback safety, zcode guards/tx bump, and dynamic config.json mode across all 3 hosts', () => {
+  using box = sandbox('library inst space ')
+  const home = path.join(box.root, 'inst home')
+  const cwd = 'E:/sample/dyn-mode'
+  const card = seedCard(box, cwd)
+
+  // 1. Codex registration via stub .cmd/.sh (including space in home) runs both commands with isolated CODEX_HOME
+  const logFile = path.join(box.root, 'codex-stub.jsonl')
+  const stubScript = path.join(box.root, 'codex-stub.mjs')
+  fs.writeFileSync(stubScript, [
+    "import fs from 'node:fs'",
+    `fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME }) + '\\n')`,
+    "if (process.env.STUB_FAIL === '1') { console.error('boom'); process.exit(2) }",
+  ].join('\n'), 'utf8')
+  const stubExe = process.platform === 'win32'
+    ? path.join(box.root, 'codex-stub.cmd')
+    : path.join(box.root, 'codex-stub.sh')
+  if (process.platform === 'win32') {
+    fs.writeFileSync(stubExe, `@echo off\r\n"${process.execPath}" "${stubScript}" %*\r\n`, 'utf8')
+  } else {
+    fs.writeFileSync(stubExe, `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`, { mode: 0o755 })
+  }
+
+  const codexStubRes = installLibrary({
+    target: 'codex',
+    home,
+    repo: REPO_ROOT,
+    libraryHome: box.libraryHome,
+    mode: 'shadow',
+    codexExe: stubExe,
+  })
+  assert.equal(codexStubRes.results.codex.registration.status, 'registered')
+  const stubCalls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+  assert.equal(stubCalls.length, 2)
+  assert.deepEqual(stubCalls[0].argv.slice(0, 3), ['plugin', 'marketplace', 'add'])
+  assert.deepEqual(stubCalls[1].argv, ['plugin', 'add', 'codex-memory-library@local-agent-memory-library'])
+  assert.equal(stubCalls[0].codexHome, path.join(home, '.codex'))
+
+  // Failing explicit --codex-exe MUST throw and leave config.toml untouched
+  const failHome = path.join(box.root, 'fail-home')
+  const failCfg = path.join(failHome, '.codex', 'config.toml')
+  fs.mkdirSync(path.dirname(failCfg), { recursive: true })
+  fs.writeFileSync(failCfg, 'model = "gpt-5"\n', 'utf8')
+  const prevFailEnv = process.env.STUB_FAIL
+  process.env.STUB_FAIL = '1'
+  try {
+    assert.throws(
+      () => installLibrary({
+        target: 'codex',
+        home: failHome,
+        repo: REPO_ROOT,
+        libraryHome: box.libraryHome,
+        codexExe: stubExe,
+      }),
+      /Codex CLI 插件注册失败/,
+    )
+  } finally {
+    if (prevFailEnv === undefined) delete process.env.STUB_FAIL
+    else process.env.STUB_FAIL = prevFailEnv
+  }
+  assert.equal(fs.readFileSync(failCfg, 'utf8'), 'model = "gpt-5"\n')
+
+  const pkgOnlyRes = installLibrary({
+    target: 'codex',
+    home: path.join(box.root, 'pkg-home'),
+    repo: REPO_ROOT,
+    libraryHome: box.libraryHome,
+    mode: 'shadow',
+    packageOnly: true,
+  })
+  assert.equal(pkgOnlyRes.results.codex.registration.status, 'package_only')
+  const pkgOnlySecond = installLibrary({
+    target: 'codex',
+    home: path.join(box.root, 'pkg-home'),
+    repo: REPO_ROOT,
+    libraryHome: box.libraryHome,
+    mode: 'shadow',
+    packageOnly: true,
+  })
+  assert.equal(pkgOnlySecond.results.codex.changed, false)
+
+  // 2. ZCode corrupt JSON, non-array schema, and conflicting marketplace guards
+  const badZHome = path.join(box.root, 'bad-zcode-home')
+  const badMarket = path.join(badZHome, '.zcode', 'local-marketplace-library', 'marketplace.json')
+  fs.mkdirSync(path.dirname(badMarket), { recursive: true })
+  fs.writeFileSync(badMarket, '{bad', 'utf8')
+  assert.throws(() => installLibrary({ target: 'zcode', home: badZHome, repo: REPO_ROOT }), /不是有效 JSON/)
+  assert.equal(fs.readFileSync(badMarket, 'utf8'), '{bad')
+  fs.writeFileSync(badMarket, JSON.stringify({ name: 'other-market', plugins: [] }), 'utf8')
+  assert.throws(() => installLibrary({ target: 'zcode', home: badZHome, repo: REPO_ROOT }), /unrelated ZCode marketplace/)
+  fs.writeFileSync(badMarket, JSON.stringify({ name: 'hx-local-library', plugins: 'oops' }), 'utf8')
+  assert.throws(() => installLibrary({ target: 'zcode', home: badZHome, repo: REPO_ROOT }), /Invalid ZCode marketplace plugins array/)
+
+  // 3. ZCode mode upgrade shadow -> auto bumps cacheTransactionId and updates cached hooks.json
+  const zHome = path.join(box.root, 'zcode-home')
+  const zFirst = installLibrary({ target: 'zcode', home: zHome, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow' })
+  assert.equal(zFirst.results.zcode.changed, true)
+  const instPath = path.join(zHome, '.zcode', 'cli', 'plugins', 'installed_plugins.json')
+  const tx1 = JSON.parse(fs.readFileSync(instPath, 'utf8')).plugins[0].cacheTransactionId
+  const zSame = installLibrary({ target: 'zcode', home: zHome, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'shadow' })
+  assert.equal(zSame.results.zcode.changed, false)
+  assert.equal(JSON.parse(fs.readFileSync(instPath, 'utf8')).plugins[0].cacheTransactionId, tx1)
+  const zAuto = installLibrary({ target: 'zcode', home: zHome, repo: REPO_ROOT, libraryHome: box.libraryHome, mode: 'auto' })
+  assert.equal(zAuto.results.zcode.changed, true)
+  assert.equal(zAuto.results.zcode.pluginChanged, true)
+  const tx2 = JSON.parse(fs.readFileSync(instPath, 'utf8')).plugins[0].cacheTransactionId
+  assert.notEqual(tx2, tx1)
+  const cachedHooks = fs.readFileSync(path.join(zAuto.results.zcode.plugin.cachePluginDir, 'hooks', 'hooks.json'), 'utf8')
+  assert.ok(cachedHooks.includes('auto'), `Expected cached hooks.json to include auto: ${cachedHooks}`)
+
+  // 4. Omitting mode leaves manifests free of hard-coded AGENT_MEMORY_INJECT_MODE / --mode
+  const dynHome = path.join(box.root, 'dyn-home')
+  const dyn = installLibrary({ target: 'all', home: dynHome, repo: REPO_ROOT, libraryHome: box.libraryHome, packageOnly: true })
+  const codexMcp = JSON.parse(fs.readFileSync(path.join(dyn.results.codex.plugin.pluginDir, '.mcp.json'), 'utf8'))
+  assert.equal(codexMcp.mcpServers['agent-memory-library'].env?.AGENT_MEMORY_INJECT_MODE, undefined)
+  const zcodeHooks = fs.readFileSync(path.join(dyn.results.zcode.plugin.cachePluginDir, 'hooks', 'hooks.json'), 'utf8')
+  assert.equal(zcodeHooks.includes('--mode'), false)
+  assert.equal(dyn.results.antigravity.command.includes('--mode'), false)
+
+  // Editing <libraryHome>/library/config.json dynamically flips ALL 3 hosts (ZCode, Codex, Antigravity) without reinstall
+  const cfgPath = path.join(box.libraryHome, 'library', 'config.json')
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true })
+  fs.writeFileSync(cfgPath, JSON.stringify({ mode: 'auto' }), 'utf8')
+  const cleanEnv = { ...process.env, HOME: dynHome, USERPROFILE: dynHome }
+  delete cleanEnv.AGENT_MEMORY_INJECT_MODE
+  delete cleanEnv.AGENT_MEMORY_HOME
+
+  // ZCode
+  const zHook = JSON.parse(zcodeHooks).hooks.PostToolUse[0].hooks[0]
+  const zDynOut = spawnSync(zHook.command, zHook.args, {
+    input: JSON.stringify({
+      hook_event_name: 'PostToolUse', session_id: 'dyn-z1', turn_id: 't1', cwd,
+      tool_name: 'Read', tool_input: { file_path: 'src/gateway.mjs' }, tool_response: 'ok',
+    }),
+    encoding: 'utf8', env: cleanEnv, windowsHide: true, timeout: 8000,
+  })
+  assert.equal(zDynOut.status, 0, zDynOut.stderr)
+  assert.ok(JSON.parse(zDynOut.stdout).hookSpecificOutput.additionalContext.includes(card.id))
+
+  // Codex (combined)
+  const cSrv = codexMcp.mcpServers['agent-memory-library']
+  const cDynOut = spawnSync(cSrv.command, cSrv.args, {
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25' } },
+      {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: {
+          name: 'dispatch', _meta: { threadId: 'dyn-c1' },
+          arguments: {
+            hook_event_name: 'PostToolUse', session_id: 'dyn-c1', turn_id: 't1', cwd,
+            tool_name: 'Bash', tool_input: { command: 'Get-Content src/gateway.mjs' }, tool_response: 'ok',
+          },
+        },
+      },
+    ].map(m => JSON.stringify(m)).join('\n') + '\n',
+    encoding: 'utf8', env: { ...cleanEnv, ...(cSrv.env ?? {}) }, windowsHide: true, timeout: 8000,
+  })
+  assert.equal(cDynOut.status, 0, cDynOut.stderr)
+  const cReply = cDynOut.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l))[1]
+  assert.ok(JSON.parse(cReply.result.content[0].text).hookSpecificOutput.additionalContext.includes(card.id))
+
+  // Antigravity
+  const agCmd = dyn.results.antigravity.command
+  const agArt = path.join(box.root, 'dyn-ag-art')
+  const runAgDyn = (payload) => process.platform === 'win32'
+    ? spawnSync('cmd.exe', ['/d', '/s', '/c', agCmd], {
+        input: JSON.stringify(payload), env: cleanEnv, encoding: 'utf8', windowsVerbatimArguments: true, timeout: 8000,
+      })
+    : spawnSync('/bin/sh', ['-c', agCmd], { input: JSON.stringify(payload), env: cleanEnv, encoding: 'utf8', timeout: 8000 })
+  const agPost = runAgDyn({
+    hookEventName: 'PostToolUse', conversationId: 'dyn-a1', artifactDirectoryPath: agArt, cwd,
+    stepIdx: 1, toolCall: { id: 'tc-dyn', name: 'read_file', args: { Path: 'src/gateway.mjs' } },
+  })
+  assert.equal(agPost.status, 0, agPost.stderr)
+  assert.equal(agPost.stdout, '{}\n')
+  const agPre = runAgDyn({
+    hookEventName: 'PreInvocation', conversationId: 'dyn-a1', artifactDirectoryPath: agArt, cwd, invocationNum: 1,
+  })
+  assert.equal(agPre.status, 0, agPre.stderr)
+  assert.ok(JSON.parse(agPre.stdout).injectSteps?.[0]?.systemMessage?.systemMessage?.includes(card.id))
 })

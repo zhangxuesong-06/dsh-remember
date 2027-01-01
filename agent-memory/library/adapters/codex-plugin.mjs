@@ -1,7 +1,60 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
+const NTFS_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY'])
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
+
+function renameWithRetry(src, dest, maxRetries = 5) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(src, dest)
+      return
+    } catch (error) {
+      if (attempt >= maxRetries || !NTFS_RETRY_CODES.has(error?.code)) throw error
+      Atomics.wait(SLEEP_ARR, 0, 0, 15)
+    }
+  }
+}
+
+function replaceDirAtomic(dest, buildFn) {
+  const parent = path.dirname(dest)
+  fs.mkdirSync(parent, { recursive: true })
+  const staging = `${dest}.staging-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  const backup = `${dest}.old-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  try {
+    buildFn(staging)
+    const hadOld = fs.existsSync(dest)
+    if (hadOld) renameWithRetry(dest, backup)
+    try {
+      renameWithRetry(staging, dest)
+    } catch (error) {
+      if (hadOld) {
+        try { renameWithRetry(backup, dest) } catch {}
+      }
+      throw error
+    }
+    if (hadOld) {
+      try { fs.rmSync(backup, { recursive: true, force: true }) } catch {}
+    }
+  } catch (error) {
+    try { fs.rmSync(staging, { recursive: true, force: true }) } catch {}
+    throw error
+  }
+}
+
+function writeFileAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  const tmp = `${filePath}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  try {
+    fs.writeFileSync(tmp, content, 'utf8')
+    renameWithRetry(tmp, filePath)
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }) } catch {}
+    throw error
+  }
+}
 const SHARED_ENV_VARS = [
   'AGENT_MEMORY_HOME',
   'AGENT_MEMORY_INJECT_MODE',
@@ -81,10 +134,7 @@ function buildMcpManifest(repoRoot, transport, envOverride) {
   return { mcpServers }
 }
 
-export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
-  if (typeof marketplaceRoot !== 'string' || !marketplaceRoot.trim()) {
-    throw new TypeError('marketplaceRoot must be a non-empty string')
-  }
+export function renderCodexLibraryPluginFiles(opts = {}) {
   const {
     repoRoot = DEFAULT_REPO_ROOT,
     transport = 'combined',
@@ -99,8 +149,65 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
     throw new Error(`Unsupported transport: ${transport}`)
   }
 
-  const resolvedRoot = path.resolve(marketplaceRoot)
   const resolvedRepo = path.resolve(repoRoot)
+  const envOverride = (libraryHome || hasExplicitMode)
+    ? {
+        ...(libraryHome ? { AGENT_MEMORY_HOME: path.resolve(libraryHome) } : {}),
+        ...(hasExplicitMode ? { AGENT_MEMORY_INJECT_MODE: mode } : {}),
+      }
+    : null
+
+  const pluginJson = {
+    name: pluginName,
+    version: '0.1.0',
+    description: 'Companion Memory Library plugin (T2 zero-error recall + library_* MCP)',
+    hooks: './hooks/hooks.json',
+    mcpServers: './.mcp.json',
+    skills: './skills/',
+  }
+  const mcpJson = buildMcpManifest(resolvedRepo, transport, envOverride)
+  const hooksJson = buildHooksManifest(resolvedRepo, transport)
+
+  const entries = [
+    ['.codex-plugin/plugin.json', JSON.stringify(pluginJson, null, 2) + '\n'],
+    ['.mcp.json', JSON.stringify(mcpJson, null, 2) + '\n'],
+    ['hooks/hooks.json', JSON.stringify(hooksJson) + '\n'],
+    ['skills/memory-library/SKILL.md', SKILL_CONTENT],
+  ]
+
+  const pluginFiles = new Map()
+  let totalBytes = 0
+  for (const [relPath, content] of entries) {
+    pluginFiles.set(relPath, content)
+    totalBytes += Buffer.byteLength(content, 'utf8')
+  }
+
+  const marketplaceJson = JSON.stringify({
+    name: marketplaceName,
+    plugins: [{
+      name: pluginName,
+      source: { source: 'local', path: `./plugins/${pluginName}` },
+      policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
+      category: 'Productivity',
+    }],
+  }, null, 2) + '\n'
+
+  return {
+    pluginName,
+    marketplaceName,
+    pluginFiles,
+    marketplaceJson,
+    totalBytes,
+  }
+}
+
+export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
+  if (typeof marketplaceRoot !== 'string' || !marketplaceRoot.trim()) {
+    throw new TypeError('marketplaceRoot must be a non-empty string')
+  }
+  const rendered = renderCodexLibraryPluginFiles(opts)
+  const { pluginName, marketplaceName, pluginFiles, marketplaceJson, totalBytes } = rendered
+  const resolvedRoot = path.resolve(marketplaceRoot)
   const pluginDir = path.join(resolvedRoot, 'plugins', pluginName)
 
   const existingStat = fs.lstatSync(pluginDir, { throwIfNoEntry: false })
@@ -122,57 +229,21 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
     }
   }
 
-  const envOverride = (libraryHome || hasExplicitMode)
-    ? {
-        ...(libraryHome ? { AGENT_MEMORY_HOME: path.resolve(libraryHome) } : {}),
-        ...(hasExplicitMode ? { AGENT_MEMORY_INJECT_MODE: mode } : {}),
-      }
-    : null
+  replaceDirAtomic(pluginDir, (staging) => {
+    for (const [relPath, content] of pluginFiles) {
+      const fullPath = path.join(staging, relPath)
+      fs.mkdirSync(path.dirname(fullPath), { recursive: true })
+      fs.writeFileSync(fullPath, content, 'utf8')
+    }
+  })
 
-  const pluginJson = {
-    name: pluginName,
-    version: '0.1.0',
-    description: 'Companion Memory Library plugin (T2 zero-error recall + library_* MCP)',
-    hooks: './hooks/hooks.json',
-    mcpServers: './.mcp.json',
-    skills: './skills/',
-  }
-  const mcpJson = buildMcpManifest(resolvedRepo, transport, envOverride)
-  const hooksJson = buildHooksManifest(resolvedRepo, transport)
-
-  const pluginFiles = [
-    ['.codex-plugin/plugin.json', JSON.stringify(pluginJson, null, 2) + '\n'],
-    ['.mcp.json', JSON.stringify(mcpJson, null, 2) + '\n'],
-    ['hooks/hooks.json', JSON.stringify(hooksJson) + '\n'],
-    ['skills/memory-library/SKILL.md', SKILL_CONTENT],
-  ]
-
-  let totalBytes = 0
-  const files = []
-  for (const [relPath, content] of pluginFiles) {
-    const fullPath = path.join(pluginDir, relPath)
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true })
-    fs.writeFileSync(fullPath, content, 'utf8')
-    totalBytes += Buffer.byteLength(content, 'utf8')
-    files.push(relPath)
-  }
-
-  fs.mkdirSync(path.dirname(marketplacePath), { recursive: true })
-  fs.writeFileSync(marketplacePath, JSON.stringify({
-    name: marketplaceName,
-    plugins: [{
-      name: pluginName,
-      source: { source: 'local', path: `./plugins/${pluginName}` },
-      policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
-      category: 'Productivity',
-    }],
-  }, null, 2) + '\n', 'utf8')
+  writeFileAtomic(marketplacePath, marketplaceJson)
 
   return {
     marketplaceRoot: resolvedRoot,
     pluginDir,
     totalBytes,
-    files,
+    files: [...pluginFiles.keys()],
   }
 }
 

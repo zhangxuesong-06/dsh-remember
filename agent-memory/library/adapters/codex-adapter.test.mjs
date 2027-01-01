@@ -1164,4 +1164,14 @@ test('audit fixes: Codex Chunk-ID failure unwrapping, PowerShell -Path:/sort -uo
     () => buildCodexLibraryPlugin(marketRoot),
     /marketplace/i,
   )
+
+  // 4. buildCodexLibraryPlugin refuses to clobber an unrelated non-empty pluginDir
+  const unrelatedRoot = path.join(box.root, 'unrelated-plugin-market')
+  const unrelatedPluginDir = path.join(unrelatedRoot, 'plugins', 'codex-memory-library', '.codex-plugin')
+  fs.mkdirSync(unrelatedPluginDir, { recursive: true })
+  fs.writeFileSync(path.join(unrelatedPluginDir, 'plugin.json'), JSON.stringify({ name: 'some-other-plugin' }), 'utf8')
+  assert.throws(
+    () => buildCodexLibraryPlugin(unrelatedRoot),
+    /Refusing to overwrite unrelated directory/,
+  )
 })

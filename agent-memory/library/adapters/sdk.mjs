@@ -134,92 +134,57 @@ export function createAdapter({ name, toStandardEvent, fromCoreResult, emptyOutp
   return { name, runPayload, runStdioCommand }
 }
 
+const NTFS_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY'])
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4))
+
+function renameWithRetry(src, dest, maxRetries = 5) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(src, dest)
+      return
+    } catch (error) {
+      if (attempt >= maxRetries || !NTFS_RETRY_CODES.has(error?.code)) throw error
+      Atomics.wait(SLEEP_ARR, 0, 0, 10)
+    }
+  }
+}
+
 export function pendingFilePath(scratchDir, sid) {
   return path.join(scratchDir, `.mem-lib-pending-${sha256(String(sid)).slice(0, 12)}.json`)
 }
 
-export function writePendingSlip(scratchDir, { sid, injectText, cards = [], ttlMs = 30000, ts = Date.now() } = {}) {
-  if (typeof scratchDir !== 'string' || !scratchDir.trim()) {
-    throw new TypeError('scratchDir must be a non-empty string')
-  }
-  if (sid === undefined || sid === null || String(sid).trim() === '') {
-    throw new TypeError('sid must be non-empty')
-  }
-  fs.mkdirSync(scratchDir, { recursive: true })
-  const target = pendingFilePath(scratchDir, sid)
-  const tmp = `${target}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
-  const payload = {
-    sid: String(sid),
-    injectText,
-    cards: Array.isArray(cards) ? cards : [],
-    ts,
-    ttlMs,
-  }
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8')
-    fs.renameSync(tmp, target)
-  } catch (error) {
-    try { fs.unlinkSync(tmp) } catch {}
-    throw error
-  }
-  return target
-}
-
-function acquireClaimLock(lockFile) {
-  try {
-    return fs.openSync(lockFile, 'wx')
-  } catch (error) {
-    if (error?.code !== 'EEXIST') return null
+function acquireClaimLock(lockFile, { timeoutMs = 250 } = {}) {
+  const deadline = Date.now() + Math.max(0, timeoutMs)
+  for (;;) {
     try {
-      const stat = fs.statSync(lockFile)
-      if (Date.now() - stat.mtimeMs > 5000) {
-        try { fs.unlinkSync(lockFile) } catch {}
-        return fs.openSync(lockFile, 'wx')
+      return fs.openSync(lockFile, 'wx')
+    } catch (error) {
+      if (error?.code === 'ENOENT' || NTFS_RETRY_CODES.has(error?.code)) {
+        if (Date.now() >= deadline) return null
+        Atomics.wait(SLEEP_ARR, 0, 0, 5)
+        continue
       }
-    } catch {}
-    return null
+      if (error?.code !== 'EEXIST') return null
+      try {
+        const stat = fs.statSync(lockFile)
+        if (Date.now() - stat.mtimeMs > 5000) {
+          try { fs.unlinkSync(lockFile) } catch {}
+          continue
+        }
+      } catch {}
+      if (Date.now() >= deadline) return null
+      Atomics.wait(SLEEP_ARR, 0, 0, 5)
+    }
   }
 }
 
-export function popPendingSlip(scratchDir, sid, { now = Date.now() } = {}) {
-  if (typeof scratchDir !== 'string' || !scratchDir.trim() || sid === undefined || sid === null || String(sid) === '') {
-    return null
-  }
-  const file = pendingFilePath(scratchDir, sid)
-  try {
-    fs.accessSync(file)
-  } catch {
-    return null
-  }
-
-  // Guard fs.renameSync with an exclusive lock file because Windows MoveFileExW opens
-  // the source with FILE_SHARE_DELETE, allowing racing renames on the same inode to both succeed.
-  const lockFile = `${file}.lock`
-  const lockFd = acquireClaimLock(lockFile)
-  if (lockFd === null) return null
-
-  const claimed = `${file}.claim-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
-  let claimedOk = false
-  try {
-    fs.renameSync(file, claimed)
-    claimedOk = true
-  } catch {
-    claimedOk = false
-  } finally {
-    try { fs.closeSync(lockFd) } catch {}
-    try { fs.unlinkSync(lockFile) } catch {}
-  }
-  if (!claimedOk) return null
-
+function readValidSlip(file, sid, now) {
   let raw
   try {
-    raw = fs.readFileSync(claimed, 'utf8')
+    raw = fs.readFileSync(file, 'utf8')
   } catch {
     return null
-  } finally {
-    try { fs.unlinkSync(claimed) } catch {}
   }
-
   let data
   try {
     data = JSON.parse(raw)
@@ -239,5 +204,120 @@ export function popPendingSlip(scratchDir, sid, { now = Date.now() } = {}) {
     cards: Array.isArray(data.cards) ? data.cards : [],
     ts,
     ttlMs,
+  }
+}
+
+function writeSlipUnlocked(target, sid, { injectText, cards = [], ttlMs = 30000, ts = Date.now() }) {
+  const tmp = `${target}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  const payload = {
+    sid: String(sid),
+    injectText,
+    cards: Array.isArray(cards) ? cards : [],
+    ts,
+    ttlMs,
+  }
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8')
+    renameWithRetry(tmp, target)
+  } catch (error) {
+    try { fs.unlinkSync(tmp) } catch {}
+    throw error
+  }
+  return target
+}
+
+export function writePendingSlip(scratchDir, { sid, injectText, cards = [], ttlMs = 30000, ts = Date.now(), timeoutMs = 250 } = {}) {
+  if (typeof scratchDir !== 'string' || !scratchDir.trim()) {
+    throw new TypeError('scratchDir must be a non-empty string')
+  }
+  if (sid === undefined || sid === null || String(sid).trim() === '') {
+    throw new TypeError('sid must be non-empty')
+  }
+  fs.mkdirSync(scratchDir, { recursive: true })
+  const target = pendingFilePath(scratchDir, sid)
+  const lockFile = `${target}.lock`
+  const lockFd = acquireClaimLock(lockFile, { timeoutMs })
+  if (lockFd === null) {
+    const err = new Error('Pending slip lock timeout')
+    err.code = 'ELOCKED'
+    throw err
+  }
+  try {
+    return writeSlipUnlocked(target, sid, { injectText, cards, ttlMs, ts })
+  } finally {
+    try { fs.closeSync(lockFd) } catch {}
+    try { fs.unlinkSync(lockFile) } catch {}
+  }
+}
+
+export function mergePendingSlip(scratchDir, sid, mergeFn, { now = Date.now(), timeoutMs = 250 } = {}) {
+  if (typeof scratchDir !== 'string' || !scratchDir.trim()) {
+    throw new TypeError('scratchDir must be a non-empty string')
+  }
+  if (sid === undefined || sid === null || String(sid).trim() === '') {
+    throw new TypeError('sid must be non-empty')
+  }
+  if (typeof mergeFn !== 'function') {
+    throw new TypeError('mergeFn must be a function')
+  }
+  fs.mkdirSync(scratchDir, { recursive: true })
+  const target = pendingFilePath(scratchDir, sid)
+  const lockFile = `${target}.lock`
+  const lockFd = acquireClaimLock(lockFile, { timeoutMs })
+  if (lockFd === null) {
+    const err = new Error('Pending slip lock timeout')
+    err.code = 'ELOCKED'
+    throw err
+  }
+  try {
+    const existing = fs.existsSync(target) ? readValidSlip(target, sid, now) : null
+    const next = mergeFn(existing)
+    if (!next || typeof next.injectText !== 'string' || !next.injectText) return null
+    return writeSlipUnlocked(target, sid, {
+      injectText: next.injectText,
+      cards: Array.isArray(next.cards) ? next.cards : [],
+      ttlMs: typeof next.ttlMs === 'number' && Number.isFinite(next.ttlMs) ? next.ttlMs : 30000,
+      ts: typeof next.ts === 'number' && Number.isFinite(next.ts) ? next.ts : now,
+    })
+  } finally {
+    try { fs.closeSync(lockFd) } catch {}
+    try { fs.unlinkSync(lockFile) } catch {}
+  }
+}
+
+export function popPendingSlip(scratchDir, sid, { now = Date.now(), timeoutMs = 250 } = {}) {
+  if (typeof scratchDir !== 'string' || !scratchDir.trim() || sid === undefined || sid === null || String(sid) === '') {
+    return null
+  }
+  const file = pendingFilePath(scratchDir, sid)
+  try {
+    fs.accessSync(file)
+  } catch {
+    return null
+  }
+
+  // Guard fs.renameSync with an exclusive lock file because Windows MoveFileExW opens
+  // the source with FILE_SHARE_DELETE, allowing racing renames on the same inode to both succeed.
+  const lockFile = `${file}.lock`
+  const lockFd = acquireClaimLock(lockFile, { timeoutMs })
+  if (lockFd === null) return null
+
+  const claimed = `${file}.claim-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  let claimedOk = false
+  try {
+    renameWithRetry(file, claimed)
+    claimedOk = true
+  } catch {
+    claimedOk = false
+  } finally {
+    try { fs.closeSync(lockFd) } catch {}
+    try { fs.unlinkSync(lockFile) } catch {}
+  }
+  if (!claimedOk) return null
+
+  try {
+    return readValidSlip(claimed, sid, now)
+  } finally {
+    try { fs.unlinkSync(claimed) } catch {}
   }
 }

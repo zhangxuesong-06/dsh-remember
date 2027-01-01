@@ -5,7 +5,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { popPendingSlip, writePendingSlip } from './sdk.mjs'
+import { mergePendingSlip, popPendingSlip } from './sdk.mjs'
 
 const READ_TOOLS = new Set([
   'read_file', 'view_file', 'grep_search', 'find_by_name', 'list_dir', 'view_file_outline', 'view_code_item',
@@ -107,9 +107,14 @@ export function classifyAntigravityTool(toolName, args, errText, cwd, classifyCo
       const response = error ? { isError: true, error } : ''
       const res = classifyCodexToolFn('run_command', { command }, response, cwd)
       if (error && res?.eventType === 'tool_fail' && res.tool?.errorText) {
-        const lines = res.tool.errorText.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-        const errLine = lines.find(l => !/^exit\s+status\s+\d+$/i.test(l) && !/^exit\s+code(?::\s*|\s+)\d+$/i.test(l))
-        if (errLine) return { ...res, tool: { ...res.tool, errorText: errLine } }
+        const lines = res.tool.errorText.split(/\r?\n/)
+        let start = 0
+        while (start < lines.length && (!lines[start].trim() || /^(?:exit\s+(?:status|code)(?::\s*|\s+)\d+|process exited with code \d+|\[exit code:\s*\d+\])(?=\s|$)/i.test(lines[start].trim()))) {
+          start++
+        }
+        if (start > 0 && start < lines.length) {
+          return { ...res, tool: { ...res.tool, errorText: clipError(lines.slice(start).join('\n')) } }
+        }
       }
       return res
     }
@@ -158,9 +163,22 @@ export async function handleAntigravityPayload(payload, opts = {}) {
       // New turn: discard any stale leftover slip from a previously interrupted turn.
       popPendingSlip(scratchDir, sid, { now })
       const text = extractUserRequest(payload.lastUserInput)
-      if (!text || /^\/\S{0,39}$/.test(text)) return {}
+      if (!text) return {}
       const cwd = resolveCwd(payload)
       const stepNum = Number.isSafeInteger(payload.initialNumSteps) ? payload.initialNumSteps : 0
+      if (/^\/compact$/i.test(text)) {
+        const handleHookEvent = opts.handleHookEvent ?? (await import('../hook-core.mjs')).handleHookEvent
+        await handleHookEvent({
+          adapter: 'antigravity',
+          eventType: 'compact',
+          sid,
+          turnId: `step:${stepNum}`,
+          cwd,
+          ts: now,
+        }, opts)
+        return {}
+      }
+      if (/^\/\S{0,39}$/.test(text)) return {}
       const handleHookEvent = opts.handleHookEvent ?? (await import('../hook-core.mjs')).handleHookEvent
       const res = await handleHookEvent({
         adapter: 'antigravity',
@@ -190,13 +208,15 @@ export async function handleAntigravityPayload(payload, opts = {}) {
       if (!classified) return {}
 
       const stepIdx = Number.isSafeInteger(payload.stepIdx) ? payload.stepIdx : 0
+      void stepIdx
       const callId = typeof call?.id === 'string' && call.id.trim() ? call.id.trim() : undefined
       const handleHookEvent = opts.handleHookEvent ?? (await import('../hook-core.mjs')).handleHookEvent
+      // Omit turnId so hook-core inherits the turn opened by PreInvocation(0),
+      // keeping promptExclusions (blocked_json) active and enforcing maxSlipsPerTurn = 2.
       const res = await handleHookEvent({
         adapter: 'antigravity',
         eventType: classified.eventType,
         sid,
-        turnId: `step:${stepIdx}`,
         cwd,
         ts: now,
         tool: {
@@ -206,13 +226,24 @@ export async function handleAntigravityPayload(payload, opts = {}) {
       }, opts)
 
       if (typeof res?.injectText === 'string' && res.injectText) {
-        writePendingSlip(scratchDir, {
-          sid,
-          injectText: res.injectText,
-          cards: Array.isArray(res.matchedCards) ? res.matchedCards : [],
-          ttlMs: 30000,
-          ts: now,
-        })
+        const newCards = Array.isArray(res.matchedCards) ? res.matchedCards : []
+        mergePendingSlip(scratchDir, sid, (existing) => {
+          if (!existing?.injectText) {
+            return { injectText: res.injectText, cards: newCards, ttlMs: 30000, ts: now }
+          }
+          const existingCards = Array.isArray(existing.cards) ? existing.cards : []
+          const alreadyPresent = existing.injectText.includes(res.injectText) ||
+            (newCards.length > 0 && newCards.every(id => existingCards.includes(id)))
+          if (alreadyPresent) {
+            return { ...existing, ts: now }
+          }
+          return {
+            injectText: `${existing.injectText}\n\n${res.injectText}`,
+            cards: [...new Set([...existingCards, ...newCards])],
+            ttlMs: 30000,
+            ts: now,
+          }
+        }, { now })
       }
       return {}
     }
@@ -257,6 +288,9 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       if (!value) throw new Error('--mode 缺少参数值')
       mode = value
     }
+  }
+  if (mode !== null && !['off', 'shadow', 'auto'].includes(mode)) {
+    throw new Error(`Unsupported inject mode: ${mode}`)
   }
   return { home, mode }
 }
