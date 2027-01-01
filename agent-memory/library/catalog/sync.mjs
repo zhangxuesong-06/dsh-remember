@@ -200,6 +200,20 @@ function syncOne(db, source, limits, stats, opts) {
   return batch.hasMore && batch.bytesRead > 0
 }
 
+function needsSync(db, sources, deadline) {
+  const rebuilding = db.prepare('SELECT 1 FROM rebuilds WHERE store_key=?')
+  for (const source of sources) {
+    if (Date.now() >= deadline) return false
+    if (rebuilding.get(source.storeKey)) return true
+    // A zero deadline runs the ledger's size, file identity and prefix checks
+    // without consuming any rows. Re-read the cursor inside the write transaction.
+    const cursor = cursorFor(db, source)
+    const probe = readIncremental(source.filePath, cursor, { deadlineMs: 0 })
+    if (probe.reset || probe.hasMore) return true
+  }
+  return false
+}
+
 export function syncSources(db, opts = {}) {
   const start = Date.now()
   const config = opts.config ?? loadConfig(opts)
@@ -210,7 +224,7 @@ export function syncSources(db, opts = {}) {
     bytesRead: 0, physicalLines: 0, skipped: 0, oversizedSkipped: 0, roundRobinCursor: 0 }
   if (Date.now() >= deadline || maxRows <= 0 || maxBytes <= 0) return stats
   const sources = discoverSources(opts)
-  if (!sources.length || Date.now() >= deadline) return stats
+  if (!sources.length || !needsSync(db, sources, deadline) || Date.now() >= deadline) return stats
   return withTransaction(db, () => {
     const saved = db.prepare("SELECT value FROM meta WHERE key='sync_round'").get()
     let next = (opts.roundRobinCursor ?? Number(saved?.value ?? 0)) % sources.length

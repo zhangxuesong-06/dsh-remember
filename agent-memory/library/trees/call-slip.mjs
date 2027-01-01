@@ -15,11 +15,9 @@ function clip(value, limit) {
 }
 
 export function renderCallSlip(card, { key = '' } = {}, { maxBytes = 320 } = {}) {
-  const budget = Math.min(320, maxBytes)
-  const read = `library_read("${card.id}")。`
-  const short = `[#${card.id}]\n${read}`
-  if (budget < bytes(short)) return ''
-  const tail = '核验: 如需 L0 原文与依据，调 ' + read
+  const budget = Number.isFinite(maxBytes) ? Math.min(320, maxBytes) : 320
+  const read = `library_read("${card.id}")`
+  const tail = `须先调 ${read} 核对 L0 原文，核实即停搜，勿查旧库。排除旧方案时采用编号填 NONE，禁填旧编号。`
   const head = `[记忆索书单 #${card.id} | ${card.kind} | 命中: ${clip(clean(key), 48)}]`
   const parts = [
     { label: '结论: ', text: clean(card.summary || card.title), minimum: 30 },
@@ -37,6 +35,10 @@ export function renderCallSlip(card, { key = '' } = {}, { maxBytes = 320 } = {})
   }
   const full = render()
   if (bytes(full) <= budget) return full
+  // Even a compact slip must keep the readback and rejection rules intact.
+  const compact = `先调 ${read} 核对原文。排除时采用编号填 NONE。`
+  const short = `[#${card.id}]\n${compact}`
+  if (budget < bytes(short)) return ''
   const summary = clip(clean(card.summary), budget - bytes(short) - 1)
-  return summary ? `[#${card.id}] ${summary}\n${read}` : short
+  return summary ? `[#${card.id}] ${summary}\n${compact}` : short
 }

@@ -1,6 +1,48 @@
-import { fstatSync, writeSync } from 'node:fs'
+import { fstatSync, realpathSync, writeSync } from 'node:fs'
+import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { CODEX_HOOK_TOOL, LIBRARY_TOOLS } from './mcp-tools.mjs'
+
+// Authorization is scoped to the host process and its identity line. A tool's
+// cwd or all_workspaces only narrows or widens the search within these grants.
+async function authorizedDshStores(opts, sources) {
+  const stores = new Set()
+  const registry = opts.registryJSON ?? (opts.env ?? process.env).MEMORY_CASE_SOURCES
+  if (!registry) return stores
+  const { caseRegistry, resolveCaseAlias } = await import('../../dsh-memory/lib/memory-method-recall.mjs')
+  const cwd = opts.cwd ?? process.cwd()
+  const roots = new Set()
+  for (const entry of Object.values(caseRegistry(registry))) {
+    if (entry?.adapter !== 'dsh' || (entry.methods !== undefined && entry.methods !== false)) continue
+    const grant = resolveCaseAlias(entry, cwd, opts.identityLine ?? null)
+    if (!grant?.project) continue
+    try {
+      // Two registrations under the same Git root may belong to different identities.
+      if (realpathSync.native(entry.fromProject) === realpathSync.native(cwd)) {
+        roots.add(realpathSync.native(grant.root))
+      }
+    } catch { /* A missing registration grants no access. */ }
+  }
+  if (!roots.size) return stores
+  for (const { source, filePath, storeKey, kind } of sources.discoverSources(opts)) {
+    if (source !== 'dsh') continue
+    try {
+      const file = realpathSync.native(filePath)
+      if (roots.has(path.dirname(file)) && path.basename(file) === kind + '.jsonl') stores.add(storeKey)
+    } catch { /* The ledger can disappear between discovery and lookup. */ }
+  }
+  return stores
+}
+
+const noMatches = { empty: true, hint: '所选范围无匹配记录。停止检索，勿换词或跨库重试，直接依据当前源码独立判断。' }
+const readHint = '停止检索，对照源码核实适用条件。只有实际沿用旧方案才填写其编号。条件不同、另选方案或仅据旧记录排除时，采用编号必须填 NONE，即使旧记录也支持该判断。'
+
+function indexHint(cards) {
+  const prefix = '仅为索引摘要。采用或排除前须先调 library_read'
+  if (!cards.length) return prefix + '(ref) 核对 L0 原文。'
+  const id = cards.length === 1 ? JSON.stringify(cards[0].id) : 'id'
+  return prefix + '(' + id + ') 按卡片 id 核对 L0 原文和适用条件，勿用摘录 ref 代替卡片 id。'
+}
 
 async function openRuntime(opts) {
   const [config, catalog, cards, anchors, sync, reader, sources] = await Promise.all([
@@ -17,58 +59,92 @@ async function openRuntime(opts) {
     throw error
   }
 
-  function read(ref) {
+  function readEvidence(ref, dshStores) {
     const row = reader.readByRef(ref, opts)
-    if (!row) throw new Error('找不到原始记录 ' + ref)
+    // A supersede or status event may carry another identity's recovery snapshot.
+    if (row?.source === 'library') {
+      const payload = row.raw.payload
+      for (const snapshot of [payload?.base, payload?.card ?? payload]) {
+        if (snapshot?.evidence_refs && !cards.canReadCard(db, snapshot, dshStores)) {
+          throw new Error('归档来源未授权')
+        }
+      }
+    }
     return row
   }
 
-  function readCard(id) {
+  function read(ref, dshStores) {
+    if (!cards.canReadRef(db, ref, dshStores)) throw new Error('原始记录不可用或来源未授权')
+    const row = readEvidence(ref, dshStores)
+    if (!row) throw new Error('找不到原始记录 ' + ref)
+    return { ...row, hint: readHint }
+  }
+
+  function readCard(id, dshStores) {
     const card = cards.getCard(db, id)
-    if (!card) throw new Error('找不到卡片 ' + id)
+    if (!card || !cards.canReadCard(db, card, dshStores)) throw new Error('卡片不可用或来源未授权')
     const expected = cards.evidenceHashes(db, id)
     const evidence = card.evidence_refs.map(ref => {
-      const row = reader.readByRef(ref, opts)
+      const row = readEvidence(ref, dshStores)
       if (!row) return { ref, missing: true }
       if (expected[ref] && expected[ref] !== cards.evidenceDigest(row.raw)) return { ref, changed: true }
       return row
     })
     if (evidence.some(row => row.changed || row.missing)) return { card, evidence }
-    return { card: cards.recordCardOpened(db, id, paths), evidence }
+    return { card: cards.recordCardOpened(db, id, paths), evidence, hint: readHint }
   }
 
-  function search(args, literal) {
-    const { query, cwd, source, kind, scope, shelf, limit = 8 } = args
+  function search(args, literal, dshStores) {
+    const { query, cwd, source, kind, scope, shelf, limit = 8, all_workspaces: allWorkspaces } = args
     if (!query.trim()) throw new Error('请输入查询内容')
-    const { wsHash, wsName } = config.workspaceInfo(cwd)
-    const filters = []
-    const parameters = []
-    if (cwd) {
-      filters.push("((l.ws_hash!='' AND l.ws_hash=?) OR (l.ws_hash='' AND l.ws_name!='' AND l.ws_name=?))")
-      parameters.push(wsHash, wsName)
+    const { wsHash } = config.workspaceInfo(cwd)
+    // The L0 projection of cards.jsonl only stores the card ID in meta_json.
+    // Resolve its owner for old and new databases alike, before applying limits.
+    const filters = ["(l.store_key!='library:cards' OR owner.id IS NOT NULL)",
+      "(l.source!='dsh' OR l.store_key IN (SELECT value FROM json_each(?)))"]
+    const parameters = [JSON.stringify([...dshStores])]
+    if (allWorkspaces !== true) {
+      if (wsHash) {
+        filters.push('coalesce(owner.ws_hash,l.ws_hash)=?')
+        parameters.push(wsHash)
+      } else if (cwd) {
+        filters.push('0')
+      } else {
+        filters.push("coalesce(owner.ws_hash,l.ws_hash)='' AND coalesce(owner.ws_name,l.ws_name)=''")
+      }
     }
     if (source) {
       filters.push('l.source=?')
       parameters.push(source)
     }
-    const extra = filters.length ? ' AND ' + filters.join(' AND ') : ''
-    const columns = 'l.ref,l.source,l.workspace,l.who,l.ts,l.kind,l.text'
-    if (literal) {
-      const matches = db.prepare(`SELECT ${columns} FROM current_chunks l
-        WHERE instr(l.text,?)>0 ${extra} ORDER BY l.ts DESC, l.rowid DESC LIMIT ?`)
-        .all(query, ...parameters, limit)
-      return { matches }
+    const terms = literal ? query : cards.ftsQuery(query)
+    const rows = []
+    if (terms) {
+      const from = literal ? 'current_chunks l' : 'l0_fts JOIN current_chunks l ON l.rowid=l0_fts.rowid'
+      const predicate = literal ? 'instr(l.text,?)>0' : 'l0_fts MATCH ?'
+      // Prefer the original evidence over an indexed copy of the card summary.
+      const order = literal ? 'l.ts DESC, l.rowid DESC' : "l.store_key='library:cards', rank"
+      const matches = db.prepare(`SELECT l.ref,l.source,l.workspace,l.who,l.ts,l.kind,l.text,
+        coalesce(owner.ws_hash,l.ws_hash) AS ws_hash, coalesce(owner.ws_name,l.ws_name) AS ws_name
+        FROM ${from} LEFT JOIN cards owner ON l.store_key='library:cards' AND owner.id=json_extract(l.meta_json,'$.cardId')
+        WHERE ${predicate} AND ${filters.join(' AND ')} ORDER BY ${order}`)
+      for (const row of matches.iterate(terms, ...parameters)) {
+        if (row.source === 'library' && !cards.canReadRef(db, row.ref, dshStores)) continue
+        if (!literal) row.text = Array.from(row.text).slice(0, 240).join('')
+        rows.push(row)
+        if (rows.length === limit) break
+      }
     }
+    if (literal) return rows.length ? { matches: rows } : { matches: [], ...noMatches }
     const statuses = args.include_demoted === false ? ['active', 'draft'] : ['active', 'draft', 'demoted']
     const candidates = cards.searchCards(db, {
       anchors: anchors.extractAnchorsFromText(query, { cwd }), text: query, cwd, scope, kind, shelf, statuses,
+      allWorkspaces, dshStores, evidenceRefs: rows.map(row => row.ref),
     })
     candidates.sort((a, b) => b.anchor + b.fts - a.anchor - a.fts || a.id.localeCompare(b.id))
     const recall = candidates.slice(0, limit).map(({ id }) => cards.getCard(db, id))
-    const terms = cards.ftsQuery(query)
-    const chunks = terms ? db.prepare(`SELECT ${columns} FROM l0_fts JOIN current_chunks l ON l.rowid=l0_fts.rowid
-      WHERE l0_fts MATCH ? ${extra} ORDER BY rank LIMIT ?`).all(terms, ...parameters, limit) : []
-    return { cards: recall, chunks: chunks.map(row => ({ ...row, text: Array.from(row.text).slice(0, 240).join('') })) }
+    const guidance = recall.length || rows.length ? { hint: indexHint(recall) } : noMatches
+    return { cards: recall, chunks: rows, ...guidance }
   }
 
   function stats() {
@@ -86,21 +162,25 @@ async function openRuntime(opts) {
 
   return {
     close: () => db.close(),
-    call(name, args) {
+    async call(name, args) {
+      const dshStores = await authorizedDshStores(opts, sources)
       if (name === 'library_read') {
         if (Boolean(args.id) === Boolean(args.ref)) throw new Error('请提供一个卡片 id 或物理 ref')
         const key = args.id || args.ref
-        return key.startsWith('C-') ? readCard(key) : read(key)
+        return key.startsWith('C-') ? readCard(key, dshStores) : read(key, dshStores)
       }
       if (name === 'library_archive' || name === 'library_remember') {
         const input = name === 'library_archive' ? args : {
           ...args, kind: 'decision', title: args.title || args.text, summary: args.text,
         }
-        return cards.archiveCard(db, paths.cardsLogPath, { ...input, source: opts.agent ?? 'mcp' }, opts)
+        if (input.evidence_refs?.some(ref => !cards.canReadRef(db, ref, dshStores))) {
+          throw new Error('原始记录不可用或来源未授权')
+        }
+        return cards.archiveCard(db, paths.cardsLogPath, { ...input, source: opts.agent ?? 'mcp' }, { ...opts, dshStores })
       }
       sync.syncSources(db, opts)
       if (name === 'library_stats') return stats()
-      return search(args, name === 'library_trace')
+      return search(args, name === 'library_trace', dshStores)
     },
   }
 }

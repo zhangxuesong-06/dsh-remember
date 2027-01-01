@@ -282,13 +282,16 @@ export function applyCardEvent(db, event, ref, opts = {}) {
 export function replayCardsLog(db, cardsLogPath, opts = {}) {
   const lookup = { repoRoot: path.dirname(path.dirname(cardsLogPath)), ...opts }
   verifyPath(cardsLogPath)
+  const state = db.prepare("SELECT value FROM meta WHERE key='cards_cursor'")
+  const readCursor = () => JSON.parse(state.get()?.value ?? 'null')
+  // A new MCP reader should not contend with a writer just to open the catalog.
+  // Archives already own the transaction and must check the latest cursor there.
+  if (!db.isTransaction && !readIncremental(cardsLogPath, readCursor(), { deadlineMs: 0 }).hasMore) return 0
   let count = 0
   let more
   do {
     more = withTransaction(db, () => {
-      const state = db.prepare("SELECT value FROM meta WHERE key='cards_cursor'").get()
-      const cursor = state ? JSON.parse(state.value) : null
-      const batch = readIncremental(cardsLogPath, cursor, { maxPhysicalLines: 2000, maxBytes: 8 * 1024 * 1024 })
+      const batch = readIncremental(cardsLogPath, readCursor(), { maxPhysicalLines: 2000, maxBytes: 8 * 1024 * 1024 })
       if (batch.missing || !batch.physicalLines) return false
       for (const { line, raw } of batch.rows) {
         if (applyCardEvent(db, raw, 'library:cards:' + line, lookup)) count++
@@ -327,9 +330,14 @@ export function archiveCard(db, cardsLogPath, input, opts = {}) {
     replayCardsLog(db, cardsLogPath, opts)
     const prior = previousEvent(db, input)
     if (prior) {
-      return { action: ACTIONS[prior.op], card: getCard(db, prior.card_id), conflicts: [], logRef: prior.ref }
+      const existing = getCard(db, prior.card_id)
+      if (opts.dshStores && (!existing || !canReadCard(db, existing, opts.dshStores))) {
+        throw new Error('归档来源未授权')
+      }
+      return { action: ACTIONS[prior.op], card: existing, conflicts: [], logRef: prior.ref }
     }
     const { op, old, conflicts } = decide(db, card, input.supersedes)
+    if (old && opts.dshStores && !canReadCard(db, old, opts.dshStores)) throw new Error('归档来源未授权')
     const seed = JSON.stringify([card.scope, card.ws_hash || card.ws_name, card.kind, card.title,
       card.summary, card.anchors, input.supersedes])
     let cardId = op === 'append_evidence' ? old.id : stableCardId(seed)
@@ -409,17 +417,44 @@ export function recordCardOpened(db, id, opts = {}) {
   })
 }
 
+// The host grants access to physical DSH ledgers, independently of search scope.
+// A card can cite multiple ledgers or another card's declaration.
+export function canReadRef(db, ref, dshStores, visiting = new Set()) {
+  const parsed = parseRef(ref)
+  if (!parsed) return false
+  if (parsed.source === 'dsh') {
+    const store = ['dsh', parsed.workspace, parsed.kind].filter(Boolean).join(':')
+    return dshStores?.has(store) === true
+  }
+  if (parsed.kind !== 'cards') return true
+  const owner = db.prepare(`SELECT c.id, c.source, c.evidence_json FROM card_events e
+    JOIN cards c ON c.id=e.card_id WHERE e.ref=?`).get(ref.trim())
+  if (!owner) return false
+  if (visiting.has(owner.id)) return true // A declaration normally cites its own physical line.
+  return canReadCard(db, owner, dshStores, visiting)
+}
+
+export function canReadCard(db, card, dshStores, visiting = new Set()) {
+  const refs = card.evidence_refs ?? JSON.parse(card.evidence_json)
+  if (card.source === 'dsh' && !refs.some(ref => ref.trim().startsWith('dsh:'))) return false
+  visiting.add(card.id)
+  const allowed = refs.every(ref => canReadRef(db, ref, dshStores, visiting))
+  visiting.delete(card.id)
+  return allowed
+}
+
 // Both interactive recall and automatic ranking use the same scoped posting
 // lists. Filter before LIMIT so another repository cannot crowd out a match.
-export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, statuses = ['active'] }) {
+export function searchCards(db, {
+  anchors, text, cwd, kind, scope, shelf, statuses = ['active'], allWorkspaces = false, dshStores, evidenceRefs = [],
+}) {
   const { wsHash, wsName } = workspaceInfo(cwd)
   const filters = ['c.status IN (SELECT value FROM json_each(?))',
     'NOT EXISTS (SELECT 1 FROM card_evidence e WHERE e.card_id=c.id AND e.stale=1)']
   const args = [JSON.stringify(statuses)]
-  if (cwd !== undefined) {
-    filters.push(`(c.scope='global' OR (c.ws_hash!='' AND c.ws_hash=?) OR
-      (c.ws_hash='' AND c.ws_name!='' AND c.ws_name=?))`)
-    args.push(wsHash, wsName)
+  if (allWorkspaces !== true) {
+    filters.push("(c.scope='global' OR (c.ws_hash!='' AND c.ws_hash=?))")
+    args.push(wsHash)
   }
   for (const [column, value] of [['kind', kind], ['scope', scope], ['shelf_id', shelf]]) {
     if (value) {
@@ -433,12 +468,13 @@ export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, status
     if (!matches.has(row.id)) matches.set(row.id, { id: row.id, hits: [], fts: 0, anchor: 0 })
     return matches.get(row.id)
   }
-  const lookup = db.prepare(`SELECT c.id, a.weight FROM card_anchors a JOIN cards c ON c.id=a.card_id
+  const lookup = db.prepare(`SELECT c.id, c.source, c.evidence_json, a.weight FROM card_anchors a JOIN cards c ON c.id=a.card_id
     WHERE a.anchor_type=? AND a.anchor_key=? AND (a.anchor_type!='basename' OR c.scope='workspace')
       AND ${where}`)
   for (const anchor of anchors.slice(0, 48)) {
     if (anchor.type === 'basename' && !wsName && !wsHash) continue
     for (const row of lookup.all(anchor.type, anchor.key, ...args)) {
+      if (!canReadCard(db, row, dshStores)) continue
       const hit = candidate(row)
       hit.hits.push(anchor)
       hit.anchor = Math.max(hit.anchor, Math.min(row.weight, anchor.weight))
@@ -446,15 +482,30 @@ export function searchCards(db, { anchors, text, cwd, kind, scope, shelf, status
   }
   const query = ftsQuery(text)
   if (query) {
-    const rows = db.prepare(`SELECT c.id, rank, f.tokens FROM cards_fts f JOIN cards c ON c.id=f.card_id
-      WHERE cards_fts MATCH ? AND ${where} ORDER BY rank LIMIT 64`).all(query, ...args)
+    const rows = db.prepare(`SELECT c.id, c.source, c.evidence_json, rank, f.tokens
+      FROM cards_fts f JOIN cards c ON c.id=f.card_id
+      WHERE cards_fts MATCH ? AND ${where} ORDER BY rank`).iterate(query, ...args)
     // A single common word can be the best result of a sparse query. Scale
     // relative BM25 by query coverage so that it cannot receive a perfect 1.
     const terms = unique(tok(text)).filter(term => term.length <= 128).slice(0, 32)
+    let bestRank, count = 0
     for (const row of rows) {
+      if (!canReadCard(db, row, dshStores)) continue
+      bestRank ??= row.rank
       const words = new Set(row.tokens.split(' '))
       const coverage = terms.filter(t => words.has(t)).length / terms.length
-      candidate(row).fts = row.rank / rows[0].rank * coverage
+      candidate(row).fts = row.rank / bestRank * coverage
+      if (++count === 64) break
+    }
+  }
+  // A term may occur only in the underlying evidence. Offer the same scoped
+  // readback as a title match, after cards with direct anchor or text hits.
+  if (evidenceRefs.length) {
+    const linked = db.prepare(`SELECT DISTINCT c.id, c.source, c.evidence_json
+      FROM card_evidence e JOIN cards c ON c.id=e.card_id
+      WHERE e.ref IN (SELECT value FROM json_each(?)) AND ${where}`)
+    for (const row of linked.iterate(JSON.stringify(evidenceRefs), ...args)) {
+      if (canReadCard(db, row, dshStores)) candidate(row)
     }
   }
   return [...matches.values()]

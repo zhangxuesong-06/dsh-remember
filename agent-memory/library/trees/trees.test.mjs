@@ -214,10 +214,22 @@ test('T1 symbols, T3 command/error requirement, platform and command exclusions,
   assert.equal(select(db, { eventType: 'tool_write', platform: 'win32', tool: { command: 'npm run build' } })[0].card.id, current.id)
 })
 
-test('workspace slug bridge, global basename isolation, pinned noise and explicit file exclusions', () => {
+test('T2 does not bridge a short workspace name into a matching full project path', () => {
   using box = sandbox()
   using db = openLibraryDb(box.dbPath)
-  const scoped = archive(db, box, { cwd: 'app', exclusions: ['file:src/parts/collector.mjs'] })
+  const legacy = archive(db, box, { cwd: 'app' })
+  assert.equal(legacy.ws_hash, '')
+  assert.equal(legacy.ws_name, 'app')
+  for (const workspace of [cwd, 'E:/two/app', 'C:/old/app']) {
+    const event = { eventType: 'tool_read', cwd: workspace, tool: { paths: ['src/parts/collector.mjs'] } }
+    assert.deepEqual(select(db, event), [])
+  }
+})
+
+test('global basename isolation, pinned noise and explicit file exclusions', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const scoped = archive(db, box, { exclusions: ['file:src/parts/collector.mjs'] })
   const read = (file, workspace = cwd) => select(db, { eventType: 'tool_read', cwd: workspace, tool: { paths: [file] } })
   assert.deepEqual(read('src/parts/collector.mjs'), [])
   db.prepare("UPDATE cards SET exclusions_json='[]' WHERE id=?").run(scoped.id)
@@ -241,11 +253,24 @@ test('call slip budgets UTF-8 bytes across CJK and astral symbols while preservi
     const slip = renderCallSlip(card, { key: '目录🧩'.repeat(64), trigger: 'T2_read' }, { maxBytes })
     assert.ok(Buffer.byteLength(slip) <= maxBytes)
     assert.ok(slip.includes('#' + card.id))
-    assert.ok(slip.endsWith('library_read("C-0123abcd")。'))
+    assert.ok(slip.includes('先调 library_read("C-0123abcd")'))
+    assert.match(slip, /核对.*原文/)
+    assert.match(slip, /排除.*采用编号填 NONE/)
     assert.ok(!slip.includes('\uFFFD') && slip.isWellFormed())
     if (maxBytes === 320) assert.ok(slip.includes('已迁移'))
   }
   assert.equal(renderCallSlip(card, { key: 'x' }, { maxBytes: 16 }), '')
+  assert.equal(renderCallSlip(card, {}, { maxBytes: NaN }), renderCallSlip(card))
+})
+
+test('full slips require exact readback and distinguish rejection from adoption', () => {
+  const card = { id: 'C-0123abcd', kind: 'playbook', summary: '同一批次允许重传。'.repeat(30) }
+  const slip = renderCallSlip(card, { key: 'src/sink.mjs' }, { maxBytes: 1024 })
+  assert.ok(slip.startsWith('[记忆索书单 #C-0123abcd | playbook | 命中: src/sink.mjs]'))
+  assert.ok(slip.includes('须先调 library_read("C-0123abcd") 核对 L0 原文'))
+  assert.match(slip, /核实即停搜，勿查旧库/)
+  assert.match(slip, /排除.*采用编号填 NONE.*禁填旧编号/)
+  assert.ok(Buffer.byteLength(slip) <= 320)
 })
 
 test('T1 never ranks shared path tokens as independent evidence for a sibling file', () => {

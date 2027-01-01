@@ -5,6 +5,10 @@ const kind = { type: 'string', enum: ['decision', 'playbook', 'dead_end', 'open_
 const scope = { type: 'string', enum: ['workspace', 'global'] }
 const limit = { type: 'integer', minimum: 1, maximum: 50 }
 const keys = { eventId: string, dedupeKey: string }
+const searchScope = {
+  cwd: { type: 'string', description: '当前项目绝对路径，省略时仅查全局记录。' },
+  all_workspaces: { type: 'boolean', default: false, description: '仅在用户明确要求跨项目查询时开启。' },
+}
 const anchors = {
   type: 'object', additionalProperties: false,
   properties: { file: strings, dir: strings, symbol: strings, cmd: strings, error: strings },
@@ -18,12 +22,12 @@ function tool(name, description, properties, required = []) {
 }
 
 export const LIBRARY_TOOLS = [
-  tool('library_recall', '按锚点与词项查卡片和原文摘录。提供 cwd 限定工作区。', {
-    query: string, cwd: string, kind, scope, shelf: string, include_demoted: { type: 'boolean' }, limit,
+  tool('library_recall', '传 cwd 查当前项目卡片与索引摘要，采用或排除前须用 library_read 核验，查空即停。', {
+    query: string, ...searchScope, kind, scope, shelf: string, include_demoted: { type: 'boolean' }, limit,
   }, ['query']),
-  tool('library_read', '用 id 展开卡片及全部证据，或用 ref 精确读取一条原文。', { id: string, ref: string }),
+  tool('library_read', '用 id 核验索书单卡片与原文，或用 ref 读原文。核实即停搜，排除时采用编号填 NONE。', { id: string, ref: string }),
   tool('library_trace', '按区分大小写的连续字面串查已编目原文。', {
-    query: string, source: string, cwd: string, limit,
+    query: string, source: string, ...searchScope, limit,
   }, ['query']),
   tool('library_archive', '归档有适用边界的结论。证据传物理 ref，省略时以本次声明为依据。', {
     kind, title: string, summary: string, action_hint: string, conditions: strings, exclusions: strings,

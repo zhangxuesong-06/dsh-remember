@@ -153,6 +153,58 @@ test('sync shares physical row, byte and time limits across sources, resumes fai
   assert.equal(db.prepare('SELECT text FROM l0_chunks WHERE ref=?').get('client0:1').text, 'replaced')
 })
 
+test('unchanged streams, cards and empty sources need no SQLite writer or sync_round update', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath, { busyTimeoutMs: 0 })
+  box.write('alpha/stream.jsonl', [{ text: 'seed' }])
+  fs.writeFileSync(path.join(box.repoRoot, 'alpha/tools.jsonl'), '')
+  archiveCard(db, box.cardsLogPath, idea, box.opts)
+  assert.equal(syncSources(db, box.opts).rowsAdded, 2)
+  const changes = () => db.prepare('SELECT total_changes() AS n').get().n
+  const previous = changes()
+  using writer = openLibraryDb(box.dbPath)
+  withTransaction(writer, () => {
+    const idle = syncSources(db, box.opts)
+    assert.equal(idle.storesScanned, 0)
+    assert.equal(idle.bytesRead, 0)
+  })
+  assert.equal(syncSources(db, box.opts).storesScanned, 0)
+  assert.equal(changes(), previous)
+  box.write('alpha/tools.jsonl', [{ text: 'first' }])
+  assert.equal(syncSources(db, box.opts).rowsAdded, 1)
+})
+
+test('a same-size replacement with an identical prefix and an in-place prefix rewrite both invalidate the cursor', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  const prefix = { text: 'a'.repeat(4100) }
+  const file = box.write('alpha/stream.jsonl', [prefix, { text: 'old' }])
+  assert.equal(syncSources(db, box.opts).rowsAdded, 2)
+  const next = box.write('alpha/replacement.jsonl', [prefix, { text: 'new' }])
+  fs.renameSync(next, file)
+  assert.deepEqual(syncSources(db, box.opts).resetStores, ['alpha:stream'])
+  assert.equal(db.prepare("SELECT text FROM current_chunks WHERE ref='alpha:2'").get().text, 'new')
+  box.write('alpha/stream.jsonl', [{ text: 'b'.repeat(4100) }, { text: 'new' }])
+  assert.deepEqual(syncSources(db, box.opts).resetStores, ['alpha:stream'])
+  assert.equal(db.prepare("SELECT text FROM current_chunks WHERE ref='alpha:1'").get().text, 'b'.repeat(4100))
+})
+
+test('EOF still drains a pending rebuild across limited sync calls', () => {
+  using box = sandbox()
+  using db = openLibraryDb(box.dbPath)
+  box.write('alpha/stream.jsonl', [{ text: 'first' }, { text: 'second' }, { text: 'last' }])
+  assert.equal(syncSources(db, box.opts).rowsAdded, 3)
+  box.write('alpha/stream.jsonl', [{ text: 'short' }])
+  const opts = { ...box.opts, maxTotalRows: 1 }
+  assert.equal(syncSources(db, opts).rowsAdded, 1)
+  assert.equal(syncSources(db, opts).retiredRows, 1)
+  assert.equal(syncSources(db, opts).retiredRows, 1)
+  syncSources(db, opts)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM rebuilds').get().n, 0)
+  assert.equal(db.prepare('SELECT count(*) AS n FROM l0_chunks').get().n, 1)
+  assert.equal(syncSources(db, opts).storesScanned, 0)
+})
+
 test('a first line larger than the whole Stop budget progresses without violating it or splitting UTF-8', () => {
   using box = sandbox()
   using db = openLibraryDb(box.dbPath)
