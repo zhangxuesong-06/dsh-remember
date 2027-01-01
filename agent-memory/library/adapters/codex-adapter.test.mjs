@@ -697,6 +697,26 @@ test('codex: combined MCP requires opt-in and validates the original dispatch th
   }
 })
 
+test('codex-plugin: defaults to combined transport (< 4 KiB) with single agent-memory-library server', () => {
+  using box = sandbox()
+  const built = buildCodexLibraryPlugin(path.join(box.root, 'marketplace-default'), {
+    repoRoot: REPO_ROOT,
+    libraryHome: box.repoRoot,
+  })
+  assert.ok(built.totalBytes > 0 && built.totalBytes < 4096, `Default plugin size ${built.totalBytes} bytes must be < 4096`)
+  const { mcpServers } = JSON.parse(fs.readFileSync(path.join(built.pluginDir, '.mcp.json'), 'utf8'))
+  assert.deepEqual(Object.keys(mcpServers), ['agent-memory-library'])
+  assert.ok(mcpServers['agent-memory-library'].args.includes('--codex-dispatch'))
+  assert.equal(mcpServers.codex_library_events, undefined)
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(built.pluginDir, 'hooks', 'hooks.json'), 'utf8'))
+  for (const name of ['UserPromptSubmit', 'PostToolUse', 'Stop']) {
+    const hook = hooks[name][0].hooks[0]
+    assert.equal(hook.type, 'mcp_tool')
+    assert.equal(hook.server, 'agent-memory-library')
+    assert.equal(hook.tool, 'dispatch')
+  }
+})
+
 test('codex-plugin: combined MCP delivers a hidden T2 dispatch and reads its card in the same process', () => {
   using box = sandbox()
   const cwd = 'E:/sample/combined'

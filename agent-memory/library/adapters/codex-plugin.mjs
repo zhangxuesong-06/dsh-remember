@@ -10,7 +10,7 @@ const SHARED_ENV_VARS = [
   'CODEX_HOME',
 ]
 
-const SKILL_CONTENT = `---
+export const SKILL_CONTENT = `---
 name: memory-library
 description: 收到 [记忆索书单 #C-...] 时若可能适用或拟采纳，作答前必先调 library_read("C-...") 核对 L0 原文与参数/边界；若摘要已明确不适用可直接排除。并支持跨会话记忆检索与归档。
 ---
@@ -87,7 +87,7 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
   }
   const {
     repoRoot = DEFAULT_REPO_ROOT,
-    transport = 'stdio',
+    transport = 'combined',
     pluginName = 'codex-memory-library',
     marketplaceName = 'local-agent-memory-library',
     libraryHome = null,
