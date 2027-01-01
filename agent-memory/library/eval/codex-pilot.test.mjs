@@ -11,6 +11,7 @@ import {
   buildRealCodexEnv,
   buildRealCodexExecArgs,
   formatRpcMessage,
+  hasDeliveredSlip,
   resolveCodexExecutable,
   runLocalCodexPilot,
   runRealCodexCliPilot,
@@ -19,6 +20,20 @@ import {
 
 const execFileAsync = promisify(execFile)
 const PILOT_ENTRY = path.join(import.meta.dirname, 'codex-pilot.mjs')
+
+test('hasDeliveredSlip checks one developer block for the exact card and unescaped read instruction', () => {
+  const heading = '[记忆索书单 #C-12345678 | playbook | 命中: src/item.mjs]'
+  const read = '核验: 调 library_read("C-12345678")。'
+  const message = text => ({ type: 'message', role: 'developer', content: [{ type: 'input_text', text }] })
+  const slip = message(heading + '\n' + read)
+  const match = input => hasDeliveredSlip(input, 'C-12345678')
+  assert.ok(match(JSON.parse(JSON.stringify([slip]))))
+  assert.equal(match([{ ...slip, role: 'user' }, { type: 'function_call_output', output: heading + read }]), false)
+  assert.equal(match([message(heading), message(read)]), false)
+  assert.equal(match([message(heading + read.replace('78', '79'))]), false)
+  assert.equal(match([message(heading.replace('78', '789') + read)]), false)
+  assert.equal(match(undefined), false)
+})
 
 function listPilotTempDirs() {
   const dir = fs.realpathSync.native(os.tmpdir())
@@ -114,6 +129,22 @@ test('CLI smoke test: codex-pilot.mjs --small exits 0 and emits valid JSON with 
   assert.equal(parsed.metrics.recoveryConsistency, 1)
   assert.equal(parsed.metrics.mcpToolCount, 7)
   assert.equal(parsed.metrics.stdioHookToolListCount, 0)
+})
+
+test('combined pilot counts the shared server once and keeps the seven public tools', async () => {
+  const { stdout } = await execFileAsync(process.execPath, [PILOT_ENTRY, '--small', '--combined'], {
+    encoding: 'utf8', timeout: 60_000, windowsHide: true,
+  })
+  const { metrics } = JSON.parse(stdout)
+  assert.equal(metrics.transport, 'combined')
+  assert.equal(metrics.stdioHookToolListCount, 7)
+  assert.equal(metrics.mcpToolCount, 7)
+  assert.equal(metrics.rssMb.libraryCodexStdio, 0)
+  assert.equal(metrics.rssMb.newLibraryTotal, metrics.rssMb.libraryMcp)
+  assert.ok(Math.abs(metrics.rssMb.combinedTotal - metrics.rssMb.libraryMcp - metrics.rssMb.legacyCodexStdio) < 0.2)
+  assert.equal(metrics.t2DeliveryRate, 1)
+  assert.equal(metrics.recoveryConsistency, 1)
+  assert.ok(metrics.stopRoundTripMs > 0)
 })
 
 test('buildRealCodexEnv isolates profile/temp dirs, strips secrets/legacy vars, and pins Git/recall flags', () => {

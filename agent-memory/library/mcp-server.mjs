@@ -125,8 +125,9 @@ function validate(schema, value) {
 }
 
 export function createMcpHandler(opts = {}) {
-  const tools = opts.codexHooks ? [...LIBRARY_TOOLS, CODEX_HOOK_TOOL] : LIBRARY_TOOLS
-  let runtime, loading
+  const codexDispatch = opts.codexDispatch === true
+  const tools = opts.codexHooks && !codexDispatch ? [...LIBRARY_TOOLS, CODEX_HOOK_TOOL] : LIBRARY_TOOLS
+  let runtime, loading, codexServer
   async function invoke(name, args) {
     if (name === 'library_shelves') return { shelves: [], message: '书架将在 P5 接通。' }
     if (name === CODEX_HOOK_TOOL.name) {
@@ -155,6 +156,14 @@ export function createMcpHandler(opts = {}) {
       case 'resources/list': return reply({ resources: [] })
       case 'prompts/list': return reply({ prompts: [] })
       case 'tools/call': {
+        // Forward the raw request so the hidden hook validates threadId against session_id.
+        if (codexDispatch && params?.name === 'dispatch') {
+          if (!codexServer) {
+            const { createCodexStdioServer } = await import('./adapters/codex.mjs')
+            codexServer = createCodexStdioServer(opts)
+          }
+          return codexServer.handleMessage(message)
+        }
         const tool = tools.find(t => t.name === params?.name)
         if (!tool) return fail(-32602, 'Unknown tool')
         const args = params.arguments ?? {}
@@ -186,6 +195,7 @@ async function serve() {
   const handler = createMcpHandler({
     agent: flag > 0 ? process.argv[flag + 1] : undefined,
     codexHooks: process.argv.includes('--codex-hooks'),
+    codexDispatch: process.argv.includes('--codex-dispatch'),
   })
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let first = true

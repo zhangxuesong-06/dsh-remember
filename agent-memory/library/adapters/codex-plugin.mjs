@@ -40,7 +40,7 @@ function buildHooksManifest(repoRoot, transport) {
     return [{
       hooks: [{
         type: 'mcp_tool',
-        server: 'codex_library_events',
+        server: transport === 'combined' ? 'agent-memory-library' : 'codex_library_events',
         tool: 'dispatch',
         input,
         timeout: 15,
@@ -68,8 +68,10 @@ function buildMcpManifest(repoRoot, transport, envOverride) {
     ...(envOverride ? { env: { ...envOverride } } : {}),
   })
 
+  const libraryArgs = [mcpServerPath, '--agent', 'codex']
+  if (transport === 'combined') libraryArgs.push('--codex-dispatch')
   const mcpServers = {
-    'agent-memory-library': makeEntry([mcpServerPath, '--agent', 'codex']),
+    'agent-memory-library': makeEntry(libraryArgs),
   }
   if (transport === 'stdio') {
     mcpServers.codex_library_events = makeEntry([codexAdapterPath, '--stdio'])
@@ -91,7 +93,7 @@ export function buildCodexLibraryPlugin(marketplaceRoot, opts = {}) {
   const hasExplicitMode = Object.hasOwn(opts, 'mode') && opts.mode !== undefined && opts.mode !== null
   const mode = hasExplicitMode ? String(opts.mode) : 'shadow'
 
-  if (transport !== 'stdio' && transport !== 'command') {
+  if (!['stdio', 'command', 'combined'].includes(transport)) {
     throw new Error(`Unsupported transport: ${transport}`)
   }
 

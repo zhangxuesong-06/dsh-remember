@@ -666,6 +666,83 @@ test('codex-plugin: builds < 4 KiB stdio companion plugin and live MCP + stdio s
   assert.ok(cmdHooks.hooks.PostToolUse[0].hooks[0].commandWindows.includes('codex.mjs'))
 })
 
+test('codex: combined MCP requires opt-in and validates the original dispatch thread and event', async () => {
+  using box = sandbox()
+  const plain = createMcpHandler({ ...box.opts, agent: 'codex' })
+  const combined = createMcpHandler({ ...box.opts, agent: 'codex', codexDispatch: true })
+  const event = { session_id: 's1', hook_event_name: 'Stop', cwd: box.root }
+  const dispatch = (threadId, raw = event) => rpc('tools/call', {
+    name: 'dispatch', _meta: { threadId }, arguments: raw,
+  }, 42)
+  try {
+    const normalList = await plain.handleMessage(rpc('tools/list'))
+    assert.deepEqual(await combined.handleMessage(rpc('tools/list')), normalList)
+    assert.equal((await plain.handleMessage(dispatch('s1'))).error?.code, -32602)
+    for (const threadId of [undefined, '', 's2']) {
+      const invalid = await combined.handleMessage(dispatch(threadId))
+      assert.equal(invalid.error?.code, -32602)
+      assert.equal(invalid.id, 42)
+    }
+    const ignored = await combined.handleMessage(dispatch('s1', { ...event, hook_event_name: 'Unsupported' }))
+    assert.deepEqual(ignored.result?.content, [{ type: 'text', text: '{}' }])
+    assert.equal(fs.existsSync(box.dbPath), false)
+  } finally {
+    plain.close()
+    combined.close()
+  }
+})
+
+test('codex-plugin: combined MCP delivers a hidden T2 dispatch and reads its card in the same process', () => {
+  using box = sandbox()
+  const cwd = 'E:/sample/combined'
+  let card
+  {
+    using db = openLibraryDb(box.dbPath)
+    card = archiveCard(db, box.cardsLogPath, {
+      kind: 'playbook', title: 'Style fallback', summary: 'Check the fallback color.',
+      cwd, confidence: 0.9, anchors: { file: ['src/styles.css'] },
+    }, box.opts).card
+  }
+  const { pluginDir } = buildCodexLibraryPlugin(path.join(box.root, 'marketplace'), {
+    transport: 'combined', libraryHome: box.repoRoot, mode: 'auto',
+  })
+  const { mcpServers } = JSON.parse(fs.readFileSync(path.join(pluginDir, '.mcp.json'), 'utf8'))
+  assert.deepEqual(Object.keys(mcpServers), ['agent-memory-library'])
+  const server = mcpServers['agent-memory-library']
+  assert.ok(server.args.includes('--codex-dispatch'))
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(pluginDir, 'hooks', 'hooks.json'), 'utf8'))
+  for (const name of ['UserPromptSubmit', 'PostToolUse', 'Stop']) {
+    const hook = hooks[name][0].hooks[0]
+    assert.equal(hook.type, 'mcp_tool')
+    assert.equal(hook.server, 'agent-memory-library')
+    assert.equal(hook.tool, 'dispatch')
+  }
+  const messages = [
+    rpc('tools/list'),
+    rpc('tools/call', {
+      name: 'dispatch', _meta: { threadId: 's1' },
+      arguments: {
+        hook_event_name: 'PostToolUse', session_id: 's1', turn_id: 't1', cwd,
+        tool_name: 'Bash', tool_input: { command: 'cat src/styles.css' }, tool_response: 'body {}',
+      },
+    }, 2),
+    rpc('tools/call', { name: 'library_read', arguments: { id: card.id } }, 3),
+  ]
+  const child = spawnSync(server.command, server.args, {
+    input: messages.map(message => JSON.stringify(message)).join('\n') + '\n',
+    encoding: 'utf8', env: isolatedEnv(box, server.env), windowsHide: true, timeout: 8000,
+  })
+  assert.equal(child.status, 0, child.stderr)
+  const [list, hook, read] = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+  assert.equal(list.result.tools.length, 7)
+  const output = JSON.parse(hook.result.content[0].text).hookSpecificOutput
+  assert.equal(output.hookEventName, 'PostToolUse')
+  assert.ok(output.additionalContext.includes('library_read("' + card.id + '")'))
+  const opened = JSON.parse(read.result.content[0].text).card
+  assert.equal(opened.id, card.id)
+  assert.equal(opened.opened_count, 1)
+})
+
 test('codex-plugin: mergeCodexConfig preserves legacy codex-memory and is idempotent', () => {
   const existing = [
     'model = "gpt-5"',

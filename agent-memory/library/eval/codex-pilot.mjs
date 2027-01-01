@@ -18,7 +18,6 @@ const execFileAsync = promisify(execFile)
 
 const DEFAULT_REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 const CODEX_ADAPTER_PATH = path.resolve(import.meta.dirname, '..', 'adapters', 'codex.mjs')
-const MCP_SERVER_PATH = path.resolve(import.meta.dirname, '..', 'mcp-server.mjs')
 const MIB = 1024 * 1024
 
 const EXPECTED_LIBRARY_TOOLS = Object.freeze([
@@ -155,7 +154,7 @@ export function buildRealCodexEnv({ codexHome, libraryHome, baseEnv = process.en
   return env
 }
 
-export function buildRealCodexExecArgs({ endpoint, sandboxMode = 'read-only', platform = process.platform } = {}) {
+export function buildRealCodexExecArgs({ endpoint, sandboxMode = 'read-only', platform = process.platform, model = 'gpt-5' } = {}) {
   const args = [
     'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--trust', '--sandbox', sandboxMode,
     '-c', 'approval_policy="never"',
@@ -164,7 +163,7 @@ export function buildRealCodexExecArgs({ endpoint, sandboxMode = 'read-only', pl
     args.push('-c', 'windows.sandbox="unelevated"')
   }
   args.push(
-    '-m', 'gpt-5',
+    '-m', model,
     '-c', 'model_provider="probe"',
     '-c', 'model_providers.probe.name="Probe"',
     '-c', `model_providers.probe.base_url="${endpoint}"`,
@@ -235,7 +234,7 @@ export function resolveCodexExecutable(codexExe) {
   return resolved
 }
 
-function createProcessTracker() {
+export function createProcessTracker() {
   const active = new Set()
   const pidSet = new Set()
   const closePromises = new WeakMap()
@@ -608,7 +607,7 @@ async function sampleProcessRssBytes(pids) {
   return { method: 'fallback', rssByPid }
 }
 
-async function runCheck2RecoveryAndMcp(tempRoot, tracker) {
+async function runCheck2RecoveryAndMcp(tempRoot, tracker, servers) {
   const feedbackRoot = path.join(tempRoot, 'feedback')
   const fbOpts = {
     repoRoot: feedbackRoot,
@@ -637,7 +636,7 @@ async function runCheck2RecoveryAndMcp(tempRoot, tracker) {
   let ok = true
 
   // Step 1: 5 consecutive zero-error T2 exposures -> demoted -> Stop flushes to cards.jsonl
-  const stdio1 = startJsonRpcClient(process.execPath, [CODEX_ADAPTER_PATH, '--stdio'], { env: fbEnv, tracker })
+  const stdio1 = startJsonRpcClient(process.execPath, servers.hookArgs, { env: fbEnv, tracker })
   try {
     await stdio1.request('initialize', { protocolVersion: '2025-11-25' })
     stdio1.notify('notifications/initialized')
@@ -704,7 +703,7 @@ async function runCheck2RecoveryAndMcp(tempRoot, tracker) {
   if (sixthOut?.hookSpecificOutput) ok = false
 
   // Step 3: Live MCP server lists exactly the 7 library_* tools & library_read recovers card to active + opened_count=1
-  const mcp = startJsonRpcClient(process.execPath, [MCP_SERVER_PATH, '--agent', 'codex'], { env: fbEnv, tracker })
+  const mcp = startJsonRpcClient(process.execPath, servers.libraryArgs, { env: fbEnv, tracker })
   try {
     await mcp.request('initialize', { protocolVersion: '2025-11-25' })
     mcp.notify('notifications/initialized')
@@ -760,15 +759,16 @@ async function runCheck2RecoveryAndMcp(tempRoot, tracker) {
   }
 }
 
-async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRoot, tracker) {
+async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRoot, tracker, servers) {
   const legacyStdioPath = path.resolve(repoRoot, 'codex-memory', 'stdio.mjs')
   if (!fs.existsSync(legacyStdioPath)) {
     throw new Error(`Legacy codex-memory stdio entrypoint not found: ${legacyStdioPath}`)
   }
   const env = createIsolatedEnv(tempRoot, corpusRoot)
   const legacyClient = startJsonRpcClient(process.execPath, [legacyStdioPath], { env, tracker })
-  const mcpClient = startJsonRpcClient(process.execPath, [MCP_SERVER_PATH, '--agent', 'codex'], { env, tracker })
-  const stdioClient = startJsonRpcClient(process.execPath, [CODEX_ADAPTER_PATH, '--stdio'], { env, tracker })
+  const mcpClient = startJsonRpcClient(process.execPath, servers.libraryArgs, { env, tracker })
+  const stdioClient = servers.combined ? mcpClient : startJsonRpcClient(process.execPath, servers.hookArgs, { env, tracker })
+  const residents = [...new Set([legacyClient, mcpClient, stdioClient])]
 
   try {
     // 1. Initialize + ping legacy codex-memory/stdio.mjs (strictly read-only)
@@ -794,9 +794,11 @@ async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRo
       throw new Error(`library_recall failed: ${JSON.stringify(recallRes)}`)
     }
 
-    // 3. Initialize + exercise PostToolUse dispatch on new codex.mjs --stdio
-    await stdioClient.request('initialize', { protocolVersion: '2025-11-25' })
-    stdioClient.notify('notifications/initialized')
+    // Exercise the same dispatch once in both layouts before sampling resident memory.
+    if (!servers.combined) {
+      await stdioClient.request('initialize', { protocolVersion: '2025-11-25' })
+      stdioClient.notify('notifications/initialized')
+    }
     const dispRes = await stdioClient.request('tools/call', {
       name: 'dispatch',
       _meta: { threadId: 'pilot-coexist-rss' },
@@ -813,11 +815,10 @@ async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRo
     })
     if (dispRes.error) throw new Error(`codex.mjs --stdio coexist dispatch failed: ${JSON.stringify(dispRes)}`)
 
-    // Sample OS RSS while all 3 resident Node processes are alive simultaneously
-    const { method, rssByPid } = await sampleProcessRssBytes([legacyClient.pid, mcpClient.pid, stdioClient.pid])
+    const { method, rssByPid } = await sampleProcessRssBytes(residents.map(client => client.pid))
     const wsLegacy = rssByPid.get(legacyClient.pid) ?? 0
     const wsMcp = rssByPid.get(mcpClient.pid) ?? 0
-    const wsStdio = rssByPid.get(stdioClient.pid) ?? 0
+    const wsStdio = servers.combined ? 0 : rssByPid.get(stdioClient.pid) ?? 0
 
     return {
       rssMeasuredBy: method,
@@ -830,7 +831,7 @@ async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRo
       },
     }
   } finally {
-    await Promise.allSettled([legacyClient.close(), mcpClient.close(), stdioClient.close()])
+    await Promise.allSettled(residents.map(client => client.close()))
   }
 }
 
@@ -852,10 +853,18 @@ export async function runLocalCodexPilot(opts = {}) {
     // Build companion plugin and verify < 4096 bytes
     const pluginBuilt = buildCodexLibraryPlugin(path.join(tempRoot, 'marketplace'), {
       repoRoot,
-      transport: 'stdio',
+      transport: opts.combined ? 'combined' : 'stdio',
       libraryHome: corpusRoot,
       mode: 'auto',
     })
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(pluginBuilt.pluginDir, '.mcp.json'), 'utf8'))
+    const libraryArgs = manifest.mcpServers['agent-memory-library'].args
+    const servers = {
+      combined: Boolean(opts.combined),
+      libraryArgs,
+      hookArgs: manifest.mcpServers.codex_library_events?.args ?? libraryArgs,
+    }
 
     // Seed isolated synthetic corpus
     const { rows, cases } = buildCorpusFixtures({ small, corpusSize: opts.corpusSize })
@@ -931,7 +940,7 @@ export async function runLocalCodexPilot(opts = {}) {
     let cursor = oneShotCount
     const pickCase = () => cases[cursor++ % cases.length]
 
-    const stdioClient = startJsonRpcClient(process.execPath, [CODEX_ADAPTER_PATH, '--stdio'], {
+    const stdioClient = startJsonRpcClient(process.execPath, servers.hookArgs, {
       env: corpusEnv,
       tracker,
     })
@@ -943,18 +952,23 @@ export async function runLocalCodexPilot(opts = {}) {
     let t1Delivered = false
     let t3Delivered = false
     let stopOk = false
+    let stopRoundTripMs
     let readOnlyErrAssertionDeliveryOk = false
     let negativeSamples = 0
     const errAssertionSid = 'pilot-readonly-err-assertion'
 
     try {
       const initRes = await stdioClient.request('initialize', { protocolVersion: '2025-11-25' })
-      if (initRes.error || initRes.result?.serverInfo?.name !== 'codex_library_events') {
+      const serverName = servers.combined ? 'agent-memory-library' : 'codex_library_events'
+      if (initRes.error || initRes.result?.serverInfo?.name !== serverName) {
         throw new Error(`Unexpected codex --stdio initialize response: ${JSON.stringify(initRes)}`)
       }
       stdioClient.notify('notifications/initialized')
       const listRes = await stdioClient.request('tools/list', {})
-      stdioHookToolListCount = Array.isArray(listRes.result?.tools) ? listRes.result.tools.length : -1
+      const listed = listRes.result?.tools?.map(tool => tool.name).sort()
+      const expected = servers.combined ? EXPECTED_LIBRARY_TOOLS : []
+      if (JSON.stringify(listed) !== JSON.stringify(expected)) throw new Error('Unexpected tools on hook server')
+      stdioHookToolListCount = listed.length
       const pingRes = await stdioClient.request('ping', {})
       if (pingRes.error) throw new Error(`codex --stdio ping failed: ${JSON.stringify(pingRes)}`)
 
@@ -1099,6 +1113,7 @@ export async function runLocalCodexPilot(opts = {}) {
         cwd: workspace,
         last_assistant_message: 'completed',
       })
+      stopRoundTripMs = round2(stopRes.elapsedMs)
       stopOk = !stopRes.output?.hookSpecificOutput
 
       // 7. Negative cases: Repo B same-name file, excluded file, mutating command, basename-only collision
@@ -1175,10 +1190,10 @@ export async function runLocalCodexPilot(opts = {}) {
     // -----------------------------------------------------------------------
     // Check 2: Live MCP library_read + SQLite Delete/Rebuild Recovery
     // -----------------------------------------------------------------------
-    const check2 = await runCheck2RecoveryAndMcp(tempRoot, tracker)
+    const check2 = await runCheck2RecoveryAndMcp(tempRoot, tracker, servers)
 
     // -----------------------------------------------------------------------
-    // Check 3: Real Windows Coexistence RSS Measurement (3 simultaneous procs)
+    // Check 3: Sample the working sets of distinct resident processes.
     // -----------------------------------------------------------------------
     const coexistCase = pickCase()
     const check3 = await runCheck3CoexistenceRss(
@@ -1187,11 +1202,14 @@ export async function runLocalCodexPilot(opts = {}) {
       { recallFile: cases[0].file, stdioFile: coexistCase.file },
       repoRoot,
       tracker,
+      servers,
     )
 
     const t2DeliveryRate = t2Total > 0 ? round4(t2Delivered / t2Total) : 0
     const metrics = {
       small,
+      transport: servers.combined ? 'combined' : 'stdio',
+      stopRoundTripMs,
       l0Rows,
       l2Cards,
       pluginBytes: pluginBuilt.totalBytes,
@@ -1233,7 +1251,7 @@ export async function runLocalCodexPilot(opts = {}) {
       readOnlyErrAssertion: metrics.readOnlyWithErrAssertionClassifiedAsRead === true,
       recoveryConsistency: metrics.recoveryConsistency === 1,
       mcpToolCount: metrics.mcpToolCount === 7,
-      stdioHookToolListCount: metrics.stdioHookToolListCount === 0,
+      stdioHookToolListCount: metrics.stdioHookToolListCount === (servers.combined ? EXPECTED_LIBRARY_TOOLS.length : 0),
       stdioT2P95Ms: metrics.stdioT2P95Ms < 30,
     }
 
@@ -1252,7 +1270,7 @@ export async function runLocalCodexPilot(opts = {}) {
 // Real codex.exe CLI Pilot (only runs when invoked with an existing codexExe)
 // ---------------------------------------------------------------------------
 
-async function runCodexCli(codexExe, args, { cwd, env, tracker, timeoutMs = 30_000 }) {
+export async function runCodexCli(codexExe, args, { cwd, env, tracker, timeoutMs = 30_000 }) {
   const child = tracker.spawnTracked(codexExe, args, {
     cwd,
     env,
@@ -1290,7 +1308,7 @@ async function runCodexCli(codexExe, args, { cwd, env, tracker, timeoutMs = 30_0
   return { stdout, stderr }
 }
 
-async function trustPluginHooks(codexExe, codexHome, cwd, env, pluginIds, tracker) {
+export async function trustPluginHooks(codexExe, codexHome, cwd, env, pluginIds, tracker) {
   const targetIds = new Set(pluginIds)
 
   async function inspectHooks() {
@@ -1376,6 +1394,17 @@ function sendSseResponse(res, responseId, output, deltaText) {
     res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`)
   }
   res.end()
+}
+
+// Inspect decoded request blocks. Serializing input again escapes the quotes in library_read.
+export function hasDeliveredSlip(input, cardId) {
+  if (!Array.isArray(input)) return false
+  return input.some(item => item?.type === 'message' && item.role === 'developer' &&
+    Array.isArray(item.content) && item.content.some(part => {
+      if (part?.type !== 'input_text' || typeof part.text !== 'string') return false
+      return part.text.split('[记忆索书单 #').slice(1).some(slip =>
+        slip.startsWith(cardId + ' |') && slip.includes('library_read("' + cardId + '")'))
+    }))
 }
 
 export async function runRealCodexCliPilot(opts = {}) {
@@ -1508,7 +1537,7 @@ export async function runRealCodexCliPilot(opts = {}) {
     const libMarketRoot = path.join(tempRoot, 'lib-marketplace')
     buildCodexLibraryPlugin(libMarketRoot, {
       repoRoot: resolvedRepo,
-      transport: 'stdio',
+      transport: opts.combined ? 'combined' : 'stdio',
       libraryHome,
       mode: 'auto',
     })
@@ -1579,13 +1608,9 @@ export async function runRealCodexCliPilot(opts = {}) {
       { reqIndex: 1, card: cardA },
       { reqIndex: 2, card: cardB },
     ]
-    let deliveredCount = 0
-    for (const { reqIndex, card } of expectedDeliveries) {
-      const nextPayload = JSON.stringify(scenario.requests[reqIndex]?.input ?? '')
-      if (nextPayload.includes(`[记忆索书单 #${card.id}`) && nextPayload.includes(`library_read("${card.id}")`)) {
-        deliveredCount++
-      }
-    }
+    const deliveries = expectedDeliveries.map(({ reqIndex, card }) =>
+      hasDeliveredSlip(scenario.requests[reqIndex]?.input, card.id))
+    const deliveredCount = deliveries.filter(Boolean).length
     const actualHttpDeliveryRate = round4(deliveredCount / expectedDeliveries.length)
 
     // 3. Dual-Plugin Coexistence Check (legacy codex-memory + new codex-memory-library)
@@ -1627,18 +1652,20 @@ export async function runRealCodexCliPilot(opts = {}) {
       [...baseExecArgs('read-only'), 'Dual-plugin coexistence check. Reply PILOT_PROBE_OK.'],
       { cwd: projectCwd, env: coexistEnv, tracker, timeoutMs: 45_000 },
     )
-    const coexistNextPayload = JSON.stringify(scenario.requests[1]?.input ?? '')
-    const coexistDelivered = coexistNextPayload.includes(`[记忆索书单 #${cardB.id}`) &&
-      coexistNextPayload.includes(`library_read("${cardB.id}")`)
+    const coexistDelivered = hasDeliveredSlip(scenario.requests[1]?.input, cardB.id)
     const legacyStreamPath = path.join(coexistHome, 'legacy-ledger', 'stream.jsonl')
     const legacyCaptured = fs.existsSync(legacyStreamPath) &&
       fs.readFileSync(legacyStreamPath, 'utf8').includes('Dual-plugin coexistence check.')
-    const exposedToolsJson = JSON.stringify(scenario.requests[0]?.tools ?? [])
+    const exposedTools = scenario.requests[0]?.tools ?? []
+    const libraryTools = exposedTools.flatMap(tool => tool.tools ?? [tool])
+      .map(tool => tool.name).filter(name => name?.startsWith('library_')).sort()
+    const libraryVisible = JSON.stringify(libraryTools) === JSON.stringify(EXPECTED_LIBRARY_TOOLS)
+    const exposedToolsJson = JSON.stringify(exposedTools)
     const hookServersHidden = !exposedToolsJson.includes('codex_library_events') &&
-      !exposedToolsJson.includes('codex_memory_events')
+      !exposedToolsJson.includes('codex_memory_events') && !exposedToolsJson.includes('"name":"dispatch"')
     const hasConflictError = /conflict|duplicate.*server|failed to start mcp/i.test(coexistRun.stderr)
     coexistenceOk = !scenario.providerError && legacyTrusted && libraryTrusted &&
-      coexistDelivered && legacyCaptured && hookServersHidden && !hasConflictError
+      coexistDelivered && legacyCaptured && libraryVisible && hookServersHidden && !hasConflictError
 
     const passed = (
       coldStartDeltaP95Ms <= 150 &&
@@ -1653,8 +1680,10 @@ export async function runRealCodexCliPilot(opts = {}) {
       coldStartEnabledMs,
       coldStartDeltaMs,
       coldStartDeltaP95Ms,
+      deliveries,
       actualHttpDeliveryRate,
       coexistenceOk,
+      coexistence: { legacyTrusted, libraryTrusted, coexistDelivered, legacyCaptured, libraryTools, hookServersHidden, hasConflictError },
     }
   } finally {
     try { server.closeAllConnections() } catch {}
@@ -1670,12 +1699,15 @@ export async function runRealCodexCliPilot(opts = {}) {
 
 function parseCliArgs(argv) {
   let small = false
+  let combined = false
   let codexExe = null
   let pairs = 3
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === '--small') {
       small = true
+    } else if (arg === '--combined') {
+      combined = true
     } else if (arg === '--codex-exe') {
       codexExe = argv[++i] ?? ''
     } else if (arg.startsWith('--codex-exe=')) {
@@ -1688,15 +1720,15 @@ function parseCliArgs(argv) {
       throw new Error(`Unknown argument: ${arg}`)
     }
   }
-  return { small, codexExe, pairs }
+  return { small, combined, codexExe, pairs }
 }
 
 if (import.meta.main) {
   try {
-    const { small, codexExe, pairs } = parseCliArgs(process.argv.slice(2))
-    const local = await runLocalCodexPilot({ small })
+    const { small, combined, codexExe, pairs } = parseCliArgs(process.argv.slice(2))
+    const local = await runLocalCodexPilot({ small, combined })
     if (codexExe !== null) {
-      const realCodex = await runRealCodexCliPilot({ codexExe, pairs })
+      const realCodex = await runRealCodexCliPilot({ codexExe, pairs, combined })
       const passed = local.passed && realCodex.passed
       console.log(JSON.stringify({ passed, local, realCodex }, null, 2))
       if (!passed) process.exitCode = 1
