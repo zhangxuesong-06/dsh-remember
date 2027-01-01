@@ -35,8 +35,10 @@ export const LIBRARY_TOOLS = [
     pinned: { type: 'boolean' }, ...keys,
   }, ['kind', 'title', 'summary']),
   tool('library_remember', '快捷记录一条决策。', { text: string, title: string, cwd: string, scope, anchors, ...keys }, ['text']),
-  tool('library_stats', '查看来源、索引覆盖、注入模式和近七天打开率。', {}),
-  tool('library_shelves', '书架预留入口，当前返回空目录。', {}),
+  tool('library_stats', '查看来源、卡片与书架数、ONNX 启用状态、注入模式和近七天打开率。', {}),
+  tool('library_shelves', '按 cwd 浏览当前项目和全局书架的主题、常见锚点、卡片数与代表标题。可将书架 id 传给 library_recall 的 shelf。', {
+    ...searchScope, scope, limit,
+  }),
 ]
 
 export const CODEX_HOOK_TOOL = tool('library_hook', 'Codex 内部标准事件分发。', {

@@ -443,11 +443,9 @@ export function canReadCard(db, card, dshStores, visiting = new Set()) {
   return allowed
 }
 
-// Both interactive recall and automatic ranking use the same scoped posting
-// lists. Filter before LIMIT so another repository cannot crowd out a match.
-export function searchCards(db, {
-  anchors, text, cwd, kind, scope, shelf, statuses = ['active'], allWorkspaces = false, dshStores, evidenceRefs = [],
-}) {
+// Shared by lexical, shelf and vector lookups. Callers must also check the
+// physical evidence grants with canReadCard before ranking or applying a limit.
+export function cardFilter({ cwd, kind, scope, shelf, statuses = ['active'], allWorkspaces = false } = {}) {
   const { wsHash, wsName } = workspaceInfo(cwd)
   const filters = ['c.status IN (SELECT value FROM json_each(?))',
     'NOT EXISTS (SELECT 1 FROM card_evidence e WHERE e.card_id=c.id AND e.stale=1)']
@@ -462,7 +460,12 @@ export function searchCards(db, {
       args.push(value)
     }
   }
-  const where = filters.join(' AND ')
+  return { where: filters.join(' AND '), args, hasWorkspace: Boolean(wsHash || wsName) }
+}
+
+export function searchCards(db, options) {
+  const { anchors, text, dshStores, evidenceRefs = [], semantic } = options
+  const { where, args, hasWorkspace } = cardFilter(options)
   const matches = new Map()
   function candidate(row) {
     if (!matches.has(row.id)) matches.set(row.id, { id: row.id, hits: [], fts: 0, anchor: 0 })
@@ -472,7 +475,7 @@ export function searchCards(db, {
     WHERE a.anchor_type=? AND a.anchor_key=? AND (a.anchor_type!='basename' OR c.scope='workspace')
       AND ${where}`)
   for (const anchor of anchors.slice(0, 48)) {
-    if (anchor.type === 'basename' && !wsName && !wsHash) continue
+    if (anchor.type === 'basename' && !hasWorkspace) continue
     for (const row of lookup.all(anchor.type, anchor.key, ...args)) {
       if (!canReadCard(db, row, dshStores)) continue
       const hit = candidate(row)
@@ -506,6 +509,13 @@ export function searchCards(db, {
       WHERE e.ref IN (SELECT value FROM json_each(?)) AND ${where}`)
     for (const row of linked.iterate(JSON.stringify(evidenceRefs), ...args)) {
       if (canReadCard(db, row, dshStores)) candidate(row)
+    }
+  }
+  if (semantic?.size) {
+    const ranked = db.prepare(`SELECT c.id, c.source, c.evidence_json FROM cards c
+      WHERE c.id IN (SELECT value FROM json_each(?)) AND ${where}`)
+    for (const row of ranked.iterate(JSON.stringify([...semantic.keys()]), ...args)) {
+      if (canReadCard(db, row, dshStores)) candidate(row).semantic = semantic.get(row.id)
     }
   }
   return [...matches.values()]

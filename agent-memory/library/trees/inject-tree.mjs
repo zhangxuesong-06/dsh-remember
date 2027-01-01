@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { tok } from '../../../tools/mem-tokenize.mjs'
-import { getCard, searchCards } from '../catalog/cards.mjs'
+import { canReadCard, cardFilter, getCard, searchCards } from '../catalog/cards.mjs'
 import { extractAnchorsFromText, extractAnchorsFromTool } from '../catalog/anchors.mjs'
 import { renderCallSlip } from './call-slip.mjs'
 
@@ -98,6 +98,14 @@ function dedupeKey(trigger, input, blocked) {
   return createHash('sha256').update(JSON.stringify([keys, blocked])).digest('hex').slice(0, 24)
 }
 
+function priorShelves(db, cwd, seen) {
+  const { where, args } = cardFilter({ cwd })
+  const hits = db.prepare(`SELECT c.id,c.shelf_id,c.source,c.evidence_json FROM cards c
+    WHERE c.id IN (SELECT value FROM json_each(?)) AND c.shelf_id IS NOT NULL AND ${where}`)
+    .all(JSON.stringify([...seen]), ...args)
+  return new Set(hits.filter(row => canReadCard(db, row)).map(row => row.shelf_id))
+}
+
 export function evaluateInjection(db, ctx, { config = {}, record = false } = {}) {
   const trigger = ctx.trigger ?? TRIGGERS[ctx.eventType]
   if (!trigger || config.mode === 'off') return empty('disabled')
@@ -122,16 +130,25 @@ export function evaluateInjection(db, ctx, { config = {}, record = false } = {})
   const anchors = trigger === 'T2_read' && !input.text
     ? input.anchors.filter(a => a.type === 'file' || a.type === 'symbol') : input.anchors
   const candidates = searchCards(db, { anchors, text: input.text, cwd: ctx.cwd ?? '' })
-  const seen = db.prepare('SELECT 1 FROM injection_log WHERE adapter=? AND sid=? AND card_id=? AND id>? LIMIT 1')
-  let best
+  if (!candidates.length) return empty('no_match')
+  // Reuse the session lookup for deduplication and skip shelf joins on a fresh session.
+  const previous = db.prepare('SELECT DISTINCT card_id FROM injection_log WHERE adapter=? AND sid=? AND id>?')
+    .all(adapter, sid, ctx.afterId ?? 0)
+  const seen = new Set(previous.map(row => row.card_id))
+  let best, sessionShelves
   for (const match of candidates) {
     if (!match.anchor || ctx.blocked?.includes(match.id)) continue
     if (!match.fts && match.anchor < 0.85) continue
     if (trigger.startsWith('T3') && !match.hits.some(a => a.type === 'cmd' || a.type === 'error')) continue
-    if (trigger !== 'T3_failure' && seen.get(adapter, sid, match.id, ctx.afterId ?? 0)) continue
+    if (trigger !== 'T3_failure' && seen.has(match.id)) continue
     const card = getCard(db, match.id)
-    const relevance = scoreCandidate(match, card, trigger)
+    let relevance = scoreCandidate(match, card, trigger)
     if (!relevance || veto(card, ctx, input)) continue
+    // Shelf affinity may reorder qualified cards, never admit a weak or excluded hit.
+    if (card.shelf_id && sid && seen.size) {
+      sessionShelves ??= priorShelves(db, ctx.cwd, seen)
+      if (sessionShelves.has(card.shelf_id)) relevance += 0.08 * card.confidence
+    }
     const score = relevance * computeUtility(card)
     if (best && (score < best.score || (score === best.score && best.card.id < card.id))) continue
     const hitKey = match.hits.sort((a, b) => b.weight - a.weight)[0].key

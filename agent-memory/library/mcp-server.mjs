@@ -1,4 +1,4 @@
-import { fstatSync, realpathSync, writeSync } from 'node:fs'
+import { existsSync, fstatSync, realpathSync, writeSync } from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import { CODEX_HOOK_TOOL, LIBRARY_TOOLS } from './mcp-tools.mjs'
@@ -44,10 +44,10 @@ function indexHint(cards) {
 }
 
 async function openRuntime(opts) {
-  const [config, catalog, cards, anchors, sync, reader, sources] = await Promise.all([
+  const [config, catalog, cards, anchors, sync, reader, sources, shelves] = await Promise.all([
     import('./config.mjs'), import('./catalog/db.mjs'), import('./catalog/cards.mjs'),
     import('./catalog/anchors.mjs'), import('./catalog/sync.mjs'),
-    import('./ledger/reader.mjs'), import('./ledger/sources.mjs'),
+    import('./ledger/reader.mjs'), import('./ledger/sources.mjs'), import('./catalog/shelves.mjs'),
   ])
   const paths = config.resolvePaths(opts)
   const db = catalog.openLibraryDb(paths.dbPath, { busyTimeoutMs: config.loadConfig(opts).writeBusyTimeoutMs })
@@ -93,9 +93,35 @@ async function openRuntime(opts) {
     return { card: cards.recordCardOpened(db, id, paths), evidence, hint: readHint }
   }
 
-  function search(args, literal, dshStores) {
+  // One-shot CLI commands reuse this handler. Only the resident server opts in.
+  const modelDir = opts.resident ? (opts.env ?? process.env).AGENT_MEMORY_ONNX_MODEL_DIR?.trim() : null
+  let semantic
+  const modelAvailable = () => modelDir && (opts.loadModel || existsSync(modelDir))
+  async function getSemantic() {
+    if (!modelAvailable()) {
+      semantic = null
+      return null
+    }
+    const { createSemanticChannel, semanticRows } = await import('./catalog/semantic.mjs')
+    semantic ??= createSemanticChannel({ modelDir, loadModel: opts.loadModel })
+    return { channel: semantic, semanticRows }
+  }
+
+  async function search(args, literal, dshStores) {
     const { query, cwd, source, kind, scope, shelf, limit = 8, all_workspaces: allWorkspaces } = args
     if (!query.trim()) throw new Error('请输入查询内容')
+    const statuses = args.include_demoted === false ? ['active', 'draft'] : ['active', 'draft', 'demoted']
+    const selection = { cwd, scope, kind, shelf, statuses, allWorkspaces }
+    let scores
+    if (!literal && modelDir) {
+      const model = await getSemantic()
+      if (model) {
+        const visible = model.semanticRows(db, { ...selection, dshStores })
+        scores = await model.channel.rank(db, query, visible)
+        // Inference can outlive a DSH grant. Recheck before materializing any results.
+        dshStores = await authorizedDshStores(opts, sources)
+      }
+    }
     const { wsHash } = config.workspaceInfo(cwd)
     // The L0 projection of cards.jsonl only stores the card ID in meta_json.
     // Resolve its owner for old and new databases alike, before applying limits.
@@ -116,6 +142,14 @@ async function openRuntime(opts) {
       filters.push('l.source=?')
       parameters.push(source)
     }
+    if (shelf) {
+      const { where, args } = cards.cardFilter(selection)
+      const members = db.prepare(`SELECT c.id,c.source,c.evidence_json FROM cards c WHERE ${where}`).all(...args)
+        .filter(row => cards.canReadCard(db, row, dshStores))
+      filters.push('(owner.id IN (SELECT value FROM json_each(?)) OR l.ref IN (SELECT value FROM json_each(?)))')
+      parameters.push(JSON.stringify(members.map(row => row.id)),
+        JSON.stringify(members.flatMap(row => JSON.parse(row.evidence_json))))
+    }
     const terms = literal ? query : cards.ftsQuery(query)
     const rows = []
     if (terms) {
@@ -135,15 +169,26 @@ async function openRuntime(opts) {
       }
     }
     if (literal) return rows.length ? { matches: rows } : { matches: [], ...noMatches }
-    const statuses = args.include_demoted === false ? ['active', 'draft'] : ['active', 'draft', 'demoted']
     const candidates = cards.searchCards(db, {
-      anchors: anchors.extractAnchorsFromText(query, { cwd }), text: query, cwd, scope, kind, shelf, statuses,
-      allWorkspaces, dshStores, evidenceRefs: rows.map(row => row.ref),
+      ...selection, anchors: anchors.extractAnchorsFromText(query, { cwd }), text: query,
+      dshStores, evidenceRefs: rows.map(row => row.ref), semantic: scores,
     })
-    candidates.sort((a, b) => b.anchor + b.fts - a.anchor - a.fts || a.id.localeCompare(b.id))
+    // A paraphrase can add a candidate but cannot outweigh an exact anchor on its own.
+    const score = row => row.anchor + row.fts + 0.35 * (row.semantic ?? 0)
+    candidates.sort((a, b) => score(b) - score(a) || a.id.localeCompare(b.id))
     const recall = candidates.slice(0, limit).map(({ id }) => cards.getCard(db, id))
     const guidance = recall.length || rows.length ? { hint: indexHint(recall) } : noMatches
     return { cards: recall, chunks: rows, ...guidance }
+  }
+
+  // A busy projection can wait for the next refresh without failing a durable archive.
+  function refreshIfDue() {
+    try {
+      return shelves.refreshShelves(db).refreshed
+    } catch (error) {
+      opts.onError?.(error)
+      return false
+    }
   }
 
   function stats() {
@@ -155,7 +200,8 @@ async function openRuntime(opts) {
       sources: stores, mode: config.loadConfig(opts).mode,
       chunks: db.prepare('SELECT count(*) AS n FROM current_chunks').get().n,
       cards: db.prepare('SELECT count(*) AS n FROM cards').get().n,
-      shelves: 0, onnx: false, autoInjections7d: log.n, openRate7d: log.rate,
+      shelves: db.prepare('SELECT count(*) AS n FROM shelves').get().n,
+      onnx: Boolean(semantic?.enabled && modelAvailable()), autoInjections7d: log.n, openRate7d: log.rate,
     }
   }
 
@@ -175,9 +221,22 @@ async function openRuntime(opts) {
         if (input.evidence_refs?.some(ref => !cards.canReadRef(db, ref, dshStores))) {
           throw new Error('原始记录不可用或来源未授权')
         }
-        return cards.archiveCard(db, paths.cardsLogPath, { ...input, source: opts.agent ?? 'mcp' }, { ...opts, dshStores })
+        const saved = cards.archiveCard(db, paths.cardsLogPath, { ...input, source: opts.agent ?? 'mcp' }, { ...opts, dshStores })
+        if (refreshIfDue()) saved.card = cards.getCard(db, saved.card.id)
+        if (name === 'library_archive' && modelDir) {
+          const model = await getSemantic()
+          if (model) await model.channel.index(db, [saved.card])
+          const grants = await authorizedDshStores(opts, sources)
+          if (!cards.canReadCard(db, saved.card, grants)) throw new Error('归档来源未授权')
+        }
+        return saved
       }
       sync.syncSources(db, opts)
+      if (name === 'library_shelves') {
+        shelves.refreshShelves(db, { force: true })
+        return { shelves: shelves.listShelves(db, { ...args, allWorkspaces: args.all_workspaces, limit: args.limit ?? 20 }) }
+      }
+      if (name === 'library_stats' || name === 'library_recall') refreshIfDue()
       if (name === 'library_stats') return stats()
       return search(args, name === 'library_trace', dshStores)
     },
@@ -208,7 +267,13 @@ export function createMcpHandler(opts = {}) {
   const tools = opts.codexHooks && !codexDispatch ? [...LIBRARY_TOOLS, CODEX_HOOK_TOOL] : LIBRARY_TOOLS
   let runtime, loading, codexServer
   async function invoke(name, args) {
-    if (name === 'library_shelves') return { shelves: [], message: '书架将在 P5 接通。' }
+    if (!runtime && name === 'library_shelves') {
+      const { resolvePaths } = await import('./config.mjs')
+      if (!existsSync(resolvePaths(opts).libraryDir)) {
+        const { discoverSources } = await import('./ledger/sources.mjs')
+        if (!discoverSources(opts).length) return { shelves: [] }
+      }
+    }
     if (name === CODEX_HOOK_TOOL.name) {
       const { handleHookEvent } = await import('./hook-core.mjs')
       return handleHookEvent({ ...args.event, adapter: 'codex' }, opts)
@@ -272,10 +337,21 @@ function isWindowsProbe(msg) {
 async function serve() {
   const flag = process.argv.indexOf('--agent')
   const handler = createMcpHandler({
+    resident: true,
     agent: flag > 0 ? process.argv[flag + 1] : undefined,
     codexHooks: process.argv.includes('--codex-hooks'),
     codexDispatch: process.argv.includes('--codex-dispatch'),
   })
+  async function respond(msg) {
+    const reply = await handler.handleMessage(msg)
+    if (!reply) return
+    const buf = Buffer.from(JSON.stringify(reply) + '\n')
+    let sent = 0
+    while (sent < buf.length) sent += writeSync(1, buf, sent, buf.length - sent)
+  }
+  const separateHooks = process.env.AGENT_MEMORY_ONNX_MODEL_DIR?.trim() &&
+    (process.argv.includes('--codex-dispatch') || process.argv.includes('--codex-hooks'))
+  let pending = Promise.resolve()
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   let first = true
   try {
@@ -286,17 +362,18 @@ async function serve() {
         writeSync(1, '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}\n')
         continue
       }
-      const reply = await handler.handleMessage(msg)
-      if (reply) {
-        const buf = Buffer.from(JSON.stringify(reply) + '\n')
-        let sent = 0
-        while (sent < buf.length) sent += writeSync(1, buf, sent, buf.length - sent)
+      const tool = msg?.params?.name
+      if (separateHooks && msg?.method === 'tools/call' && tool !== 'dispatch' && tool !== CODEX_HOOK_TOOL.name) {
+        // Keep ordinary calls ordered without holding a hook behind asynchronous inference.
+        pending = pending.then(() => respond(msg))
+      } else {
+        await respond(msg)
       }
       if (first && isWindowsProbe(msg)) process.exit(0)
       first = false
     }
   } finally {
-    handler.close()
+    await pending.finally(() => handler.close())
   }
 }
 
