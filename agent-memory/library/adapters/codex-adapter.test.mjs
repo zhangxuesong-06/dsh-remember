@@ -609,6 +609,10 @@ test('codex-plugin: builds < 4 KiB stdio companion plugin and live MCP + stdio s
   assert.ok(skillText.includes('library_recall'))
   assert.ok(skillText.includes('library_trace'))
   assert.ok(skillText.includes('library_archive'))
+  assert.ok(skillText.includes('NONE'), 'SKILL.md should clarify NONE when rejecting an old decision')
+  assert.ok(skillText.includes('cwd'), 'SKILL.md should instruct passing cwd on recall/trace')
+  assert.ok(skillText.includes('直接依据当前源码'), 'SKILL.md should include empty-result convergence guidance')
+  assert.ok(skillText.includes('无论此前是否已从'), 'SKILL.md should require library_read even after recall snippets')
 
   const marketplace = JSON.parse(fs.readFileSync(path.join(built.marketplaceRoot, '.agents', 'plugins', 'marketplace.json'), 'utf8'))
   assert.equal(marketplace.name, 'local-agent-memory-library')

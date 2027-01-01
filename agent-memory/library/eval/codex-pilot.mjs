@@ -835,6 +835,193 @@ async function runCheck3CoexistenceRss(tempRoot, corpusRoot, sampleFiles, repoRo
   }
 }
 
+async function runCheck4ConcurrentAndLongSync(tempRoot, tracker, servers, { small }) {
+  const concRoot = path.join(tempRoot, 'concurrent-longsync')
+  const concOpts = {
+    repoRoot: concRoot,
+    home: path.join(tempRoot, 'isolated-home'),
+    includeLegacy: false,
+    env: { AGENT_MEMORY_INJECT_MODE: 'auto' },
+  }
+  const { dbPath, cardsLogPath } = resolvePaths(concOpts)
+  const concEnv = createIsolatedEnv(tempRoot, concRoot)
+  const syntheticDir = path.join(concRoot, 'synthetic')
+  const streamPath = path.join(syntheticDir, 'stream.jsonl')
+  fs.mkdirSync(syntheticDir, { recursive: true })
+  fs.writeFileSync(
+    streamPath,
+    JSON.stringify({ who: 'user', workspace, sid: 'conc-seed', ts: 1, text: '并发排队验证基线记录' }) + '\n',
+    'utf8',
+  )
+
+  const rounds = small ? 6 : 16
+  const targets = []
+  let longSyncTarget
+  {
+    using db = openLibraryDb(dbPath)
+    for (let i = 0; i < rounds; i++) {
+      const file = `src/conc-${i}.mjs`
+      const id = archiveCard(db, cardsLogPath, {
+        cwd: workspace,
+        kind: 'playbook',
+        title: `并发目标 ${i}`,
+        summary: `并发读取 ${file} 前须核对锁策略。`,
+        anchors: { file: [file] },
+      }, concOpts).card.id
+      targets.push({ file, id })
+    }
+    const lsFile = 'src/longsync-target.mjs'
+    const lsId = archiveCard(db, cardsLogPath, {
+      cwd: workspace,
+      kind: 'playbook',
+      title: '长同步排队目标',
+      summary: '长同步排队期间 T2 索书单仍须准时送达。',
+      anchors: { file: [lsFile] },
+    }, concOpts).card.id
+    longSyncTarget = { file: lsFile, id: lsId }
+  }
+
+  const mcpClient = startJsonRpcClient(process.execPath, servers.libraryArgs, { env: concEnv, tracker })
+  const hookClient = servers.combined
+    ? mcpClient
+    : startJsonRpcClient(process.execPath, servers.hookArgs, { env: concEnv, tracker })
+  const clients = [...new Set([mcpClient, hookClient])]
+
+  try {
+    await mcpClient.request('initialize', { protocolVersion: '2025-11-25' })
+    mcpClient.notify('notifications/initialized')
+    if (!servers.combined) {
+      await hookClient.request('initialize', { protocolVersion: '2025-11-25' })
+      hookClient.notify('notifications/initialized')
+    }
+
+    // Warm up both paths once before timing concurrent/long-sync queueing
+    await mcpClient.request('tools/call', {
+      name: 'library_recall',
+      arguments: { query: '并发排队验证', cwd: workspace },
+    })
+    await hookClient.request('tools/call', {
+      name: 'dispatch',
+      _meta: { threadId: 'conc-warmup' },
+      arguments: {
+        hook_event_name: 'UserPromptSubmit',
+        session_id: 'conc-warmup',
+        turn_id: 'turn-warmup',
+        cwd: workspace,
+        prompt: '好',
+      },
+    })
+
+    // 4A. Steady-state concurrent library_recall + simultaneous T2 dispatch
+    let concurrentFirstDelivered = 0
+    let concurrentErrors = 0
+    const concurrentT2TimesMs = []
+
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i]
+      const sid = `conc-burst-${i}`
+      const recallPromise = mcpClient.request('tools/call', {
+        name: 'library_recall',
+        arguments: { query: `并发目标 ${i}`, cwd: workspace },
+      })
+      const t2Started = performance.now()
+      const hookPromise = hookClient.request('tools/call', {
+        name: 'dispatch',
+        _meta: { threadId: sid },
+        arguments: {
+          hook_event_name: 'PostToolUse',
+          session_id: sid,
+          turn_id: `turn-conc-${i}`,
+          cwd: workspace,
+          tool_use_id: `call-conc-${i}`,
+          tool_name: 'Bash',
+          tool_input: { command: `Get-Content ${target.file}` },
+          tool_response: `export const target${i} = true\n`,
+        },
+      }).then(res => ({ res, elapsedMs: performance.now() - t2Started }))
+
+      const [recallRes, { res: hookRes, elapsedMs }] = await Promise.all([recallPromise, hookPromise])
+      concurrentT2TimesMs.push(elapsedMs)
+      if (recallRes.error || recallRes.result?.isError || hookRes.error || hookRes.result?.isError) {
+        concurrentErrors++
+        continue
+      }
+      const parsed = safeJsonParse(hookRes.result?.content?.[0]?.text)
+      if (parsed === null) {
+        concurrentErrors++
+        continue
+      }
+      if (checkSlipMatches(parsed, 'PostToolUse', target.id).ok) {
+        concurrentFirstDelivered++
+      }
+    }
+
+    // 4B. Long-sync queueing: append a fresh multi-hundred-row L0 burst so library_recall triggers real syncSources
+    const burstCount = small ? 180 : 400
+    const burstLines = []
+    for (let i = 0; i < burstCount; i++) {
+      burstLines.push(JSON.stringify({
+        who: 'user',
+        workspace,
+        sid: 'longsync-burst',
+        ts: 1000 + i,
+        text: `长同步排队测试记录 #${i}：检查 ${'streaming-chunk-token-'.repeat(8)} 增量同步与排队响应延迟。`,
+      }))
+    }
+    fs.appendFileSync(streamPath, burstLines.join('\n') + '\n', 'utf8')
+
+    const recallStart = performance.now()
+    const longRecallPromise = mcpClient.request('tools/call', {
+      name: 'library_recall',
+      arguments: { query: '长同步排队测试记录', cwd: workspace },
+    }).then(res => ({ res, elapsedMs: performance.now() - recallStart }))
+
+    const lsSid = 'longsync-queued-t2'
+    const t2Start = performance.now()
+    const longHookPromise = hookClient.request('tools/call', {
+      name: 'dispatch',
+      _meta: { threadId: lsSid },
+      arguments: {
+        hook_event_name: 'PostToolUse',
+        session_id: lsSid,
+        turn_id: 'turn-longsync',
+        cwd: workspace,
+        tool_use_id: 'call-longsync',
+        tool_name: 'Bash',
+        tool_input: { command: `Get-Content ${longSyncTarget.file}` },
+        tool_response: 'export const queued = true\n',
+      },
+    }).then(res => ({ res, elapsedMs: performance.now() - t2Start }))
+
+    const pingPromise = hookClient.request('ping', {})
+    const [longRecall, longHook, pingRes] = await Promise.all([longRecallPromise, longHookPromise, pingPromise])
+
+    const longHookOut = safeJsonParse(longHook.res.result?.content?.[0]?.text)
+    const longSyncT2Delivered = !longHook.res.error && !longHook.res.result?.isError &&
+      checkSlipMatches(longHookOut, 'PostToolUse', longSyncTarget.id).ok
+    const longSyncRecallOk = !longRecall.res.error && !longRecall.res.result?.isError
+    const longSyncPingOk = !pingRes.error
+    const longSyncZeroStderr = clients.every(c => c.stderr.trim() === '')
+
+    return {
+      concurrentTotal: targets.length,
+      concurrentFirstDelivered,
+      concurrentFirstDeliveryRate: round4(concurrentFirstDelivered / targets.length),
+      concurrentErrors,
+      concurrentT2P95Ms: percentile(concurrentT2TimesMs, 0.95),
+      longSyncBurstRows: burstCount,
+      longSyncRecallOk,
+      longSyncRecallMs: round2(longRecall.elapsedMs),
+      longSyncQueuedT2Ms: round2(longHook.elapsedMs),
+      longSyncT2Delivered,
+      longSyncPingOk,
+      longSyncZeroStderr,
+    }
+  } finally {
+    await Promise.allSettled(clients.map(client => client.close()))
+  }
+}
+
 export async function runLocalCodexPilot(opts = {}) {
   const small = Boolean(opts.small)
   const repoRoot = path.resolve(opts.repoRoot ?? DEFAULT_REPO_ROOT)
@@ -1205,6 +1392,11 @@ export async function runLocalCodexPilot(opts = {}) {
       servers,
     )
 
+    // -----------------------------------------------------------------------
+    // Check 4: Concurrent library_recall + T2 dispatch & long-sync queueing
+    // -----------------------------------------------------------------------
+    const check4 = await runCheck4ConcurrentAndLongSync(tempRoot, tracker, servers, { small })
+
     const t2DeliveryRate = t2Total > 0 ? round4(t2Delivered / t2Total) : 0
     const metrics = {
       small,
@@ -1237,8 +1429,18 @@ export async function runLocalCodexPilot(opts = {}) {
       stdioHookToolListCount,
       rssMeasuredBy: check3.rssMeasuredBy,
       rssMb: check3.rssMb,
+      concurrent: check4,
       spawnedPids: tracker.getPids(),
     }
+
+    const longSyncQueueOk = (
+      check4.concurrentErrors === 0 &&
+      check4.longSyncRecallOk === true &&
+      check4.longSyncPingOk === true &&
+      check4.longSyncZeroStderr === true &&
+      check4.longSyncQueuedT2Ms < 1500 &&
+      (!servers.combined || (check4.concurrentFirstDeliveryRate === 1 && check4.longSyncT2Delivered === true))
+    )
 
     const gates = {
       pluginBytes: metrics.pluginBytes < 4096,
@@ -1253,6 +1455,7 @@ export async function runLocalCodexPilot(opts = {}) {
       mcpToolCount: metrics.mcpToolCount === 7,
       stdioHookToolListCount: metrics.stdioHookToolListCount === (servers.combined ? EXPECTED_LIBRARY_TOOLS.length : 0),
       stdioT2P95Ms: metrics.stdioT2P95Ms < 30,
+      longSyncQueueOk,
     }
 
     return {

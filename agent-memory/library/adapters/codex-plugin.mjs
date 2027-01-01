@@ -15,8 +15,10 @@ name: memory-library
 description: 按记忆索书单核验并读写跨会话记忆图书馆卡片。
 ---
 
-- 收到 \`[记忆索书单 #C-...]\` 时，对照当前条件与排除项，复用前先调 \`library_read("C-...")\` 核验原文。
-- 主动查经验用 \`library_recall\`，按原字查证用 \`library_trace\`，确认结论后用 \`library_archive\` 归档。
+- 收到 \`[记忆索书单 #C-...]\` 时，无论此前是否已从 \`library_recall\` 看到摘录，采用或排除旧结论前都须先调 \`library_read("C-...")\` 核对 L0 原文与适用边界。
+- 核对后若因当前条件不符或命中排除项而拒绝旧方案，须区分“采用的决议编号”（未采用填 \`NONE\`）与“已核验并排除的旧记录”，不得把被拒绝的编号填入采用编号。
+- 优先使用 \`library_*\` 工具（查经验 \`library_recall\`、按原字查证 \`library_trace\`、确认结论后归档 \`library_archive\`），无需同时轮询旧记忆库；调用 \`library_recall\` / \`library_trace\` 时务必传入当前目录 \`cwd\`，仅在明确需要跨项目参考其他仓库时再显式开启跨项目范围。
+- 经 \`library_read\` 核验已足以裁决时直接作答，不必追加 \`library_recall\`；若当前工作区无命中结果，不要在多个记忆库间反复换词重试，直接依据当前源码独立判断。
 `
 
 function buildHooksManifest(repoRoot, transport) {

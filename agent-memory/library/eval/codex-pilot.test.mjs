@@ -85,6 +85,14 @@ test('runLocalCodexPilot({ small: true }) passes all local gates and metrics', a
   }
   assert.ok(m.rssMb.combinedTotal >= m.rssMb.newLibraryTotal)
   assert.ok(m.rssMb.newLibraryTotal >= m.rssMb.libraryMcp)
+
+  // Concurrent & long-sync queueing check recorded cleanly without errors
+  assert.ok(m.concurrent && typeof m.concurrent === 'object')
+  assert.equal(m.concurrent.concurrentErrors, 0)
+  assert.equal(m.concurrent.longSyncRecallOk, true)
+  assert.equal(m.concurrent.longSyncPingOk, true)
+  assert.equal(m.concurrent.longSyncZeroStderr, true)
+  assert.ok(m.concurrent.longSyncQueuedT2Ms > 0 && m.concurrent.longSyncQueuedT2Ms < 1500)
 })
 
 test('runLocalCodexPilot leaves zero temp directory leaks and zero lingering child processes', async () => {
@@ -131,11 +139,14 @@ test('CLI smoke test: codex-pilot.mjs --small exits 0 and emits valid JSON with 
   assert.equal(parsed.metrics.stdioHookToolListCount, 0)
 })
 
-test('combined pilot counts the shared server once and keeps the seven public tools', async () => {
+test('combined pilot counts the shared server once, keeps seven tools, and delivers 100% under concurrent/long-sync queueing', async () => {
   const { stdout } = await execFileAsync(process.execPath, [PILOT_ENTRY, '--small', '--combined'], {
     encoding: 'utf8', timeout: 60_000, windowsHide: true,
   })
-  const { metrics } = JSON.parse(stdout)
+  const parsed = JSON.parse(stdout)
+  const { metrics, gates } = parsed
+  assert.equal(parsed.passed, true, `Expected combined pilot to pass: ${stdout}`)
+  assert.equal(gates.longSyncQueueOk, true)
   assert.equal(metrics.transport, 'combined')
   assert.equal(metrics.stdioHookToolListCount, 7)
   assert.equal(metrics.mcpToolCount, 7)
@@ -145,6 +156,12 @@ test('combined pilot counts the shared server once and keeps the seven public to
   assert.equal(metrics.t2DeliveryRate, 1)
   assert.equal(metrics.recoveryConsistency, 1)
   assert.ok(metrics.stopRoundTripMs > 0)
+  assert.equal(metrics.concurrent.concurrentErrors, 0)
+  assert.equal(metrics.concurrent.concurrentFirstDeliveryRate, 1)
+  assert.equal(metrics.concurrent.longSyncT2Delivered, true)
+  assert.equal(metrics.concurrent.longSyncPingOk, true)
+  assert.equal(metrics.concurrent.longSyncZeroStderr, true)
+  assert.ok(metrics.concurrent.longSyncQueuedT2Ms < 1500)
 })
 
 test('buildRealCodexEnv isolates profile/temp dirs, strips secrets/legacy vars, and pins Git/recall flags', () => {
